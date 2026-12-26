@@ -315,11 +315,74 @@ async function commandShow(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+function parseVerificationFlags(args: readonly string[]): Record<string, unknown> | null {
+  const kind = flagValue(args, "--kind");
+  const revision = flagValue(args, "--revision");
+  const base = flagValue(args, "--base");
+  const mode = flagValue(args, "--mode");
+  const engine = flagValue(args, "--browser-engine");
+  const freshRaw = hasFlag(args, "--fresh-targets")
+    ? true
+    : hasFlag(args, "--no-fresh-targets")
+      ? false
+      : undefined;
+  const shellRaw = hasFlag(args, "--shell")
+    ? true
+    : hasFlag(args, "--no-shell")
+      ? false
+      : undefined;
+  const provided =
+    kind !== null ||
+    revision !== null ||
+    base !== null ||
+    mode !== null ||
+    engine !== null ||
+    freshRaw !== undefined ||
+    shellRaw !== undefined;
+  if (!provided) {
+    return null;
+  }
+  assert(provided, "verification flags must be present");
+  const verification: Record<string, unknown> = {};
+  if (kind !== null) {
+    verification["kind"] = kind;
+  }
+  if (revision !== null) {
+    verification["revision"] = revision;
+  }
+  if (base !== null) {
+    verification["base"] = base;
+  }
+  if (mode !== null) {
+    verification["mode"] = mode;
+  }
+  if (freshRaw !== undefined) {
+    verification["freshTargets"] = freshRaw;
+  }
+  if (engine !== null || shellRaw !== undefined) {
+    const driverConfig: Record<string, unknown> = {};
+    if (engine !== null) {
+      driverConfig["browser"] = { driver: "playwright", engine };
+    }
+    if (shellRaw !== undefined) {
+      driverConfig["shell"] = { driver: "target-exec", enabled: shellRaw };
+    }
+    verification["driverConfig"] = driverConfig;
+  }
+  return verification;
+}
+
 async function commandRun(args: readonly string[]): Promise<number> {
   const url = flagValue(args, "--url");
+  const targetRoot = flagValue(args, "--target-root");
   const instruction = flagValue(args, "--instruction");
-  if (url === null || instruction === null) {
-    throw new CliError("run needs --url and --instruction", 2);
+  const verification = parseVerificationFlags(args);
+  const freshRun = verification !== null &&
+    verification["kind"] !== undefined &&
+    verification["kind"] !== "explore" &&
+    targetRoot !== null;
+  if (instruction === null || (url === null && !freshRun)) {
+    throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
   }
   const directions = parsePositiveInt(flagValue(args, "--directions"), "--directions", 1, 4) ?? 1;
   const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
@@ -327,13 +390,14 @@ async function commandRun(args: readonly string[]): Promise<number> {
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
     WAIT_TIMEOUT_DEFAULT_SEC;
   const body: Record<string, unknown> = {
-    targetUrl: url,
+    targetUrl: url ?? undefined,
     instruction,
     directions,
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     maxSteps: maxSteps ?? undefined,
-    targetRoot: flagValue(args, "--target-root"),
+    targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
+    verification: verification ?? undefined,
   };
   await ensureChromiumForRun();
   const started = await request("POST", "/api/sessions", body);
@@ -390,6 +454,9 @@ Session commands:
   run --url URL --instruction TEXT         Start an agent run
       [--directions 1..4] [--max-steps 1..60] [--fast]
       [--target-root DIR] [--target-instance NAME]
+      [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
+      [--revision REF] [--base REF] [--mode ID]
+      [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
       [--wait] [--timeout seconds] [--json]
   stop <id>                                Stop a running session
   settings [--json]                        Show model provider settings

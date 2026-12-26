@@ -42,6 +42,15 @@ import {
   SCENARIO_STEPS_MAX,
 } from "../src/verifier/scenario.ts";
 import { TargetShellDriver } from "../src/verifier/shell-driver.ts";
+import {
+  FreshTargetError,
+  FreshTargetPool,
+  freshInstanceName,
+} from "../src/verifier/orchestrator.ts";
+import {
+  parseVerificationRequest,
+  VerificationRequestError,
+} from "../src/verifier/verification-request.ts";
 import { deriveVerdict, type VerdictInput } from "../src/verifier/verdict.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-invariants-"));
@@ -606,6 +615,112 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
     expect(() => deriveVerdict({ ...base, requiredClaimsFailed: 1 })).toThrow();
     expect(() => deriveVerdict({ ...base, confirmedFindings: 1.5 })).toThrow();
     expect(() => deriveVerdict({ ...base, coverageMet: "yes" as never })).toThrow();
+  });
+});
+
+describe("INV-TARGET-4 verification requests and fresh target pool", () => {
+  test("parses verification requests with safe defaults and rejects invalid input", () => {
+    const explore = parseVerificationRequest(undefined);
+    expect(explore.kind).toBe("explore");
+    expect(explore.freshTargets).toBe(false);
+    expect(explore.browserEngine).toBe("chromium");
+    const commit = parseVerificationRequest({
+      kind: "commit",
+      revision: "HEAD~1",
+      base: "main",
+      mode: "full",
+      driverConfig: {
+        browser: { driver: "playwright", engine: "webkit" },
+        shell: { driver: "target-exec", enabled: false },
+      },
+    });
+    expect(commit.freshTargets).toBe(true);
+    expect(commit.browserEngine).toBe("webkit");
+    expect(commit.shellEnabled).toBe(false);
+    expect(commit.requestedRevision).toBe("HEAD~1");
+    for (const bad of [
+      { kind: "bogus" },
+      { kind: "commit", freshTargets: false },
+      { kind: "explore", resetPolicy: "snapshot" },
+      { kind: "explore", extra: true },
+      { kind: "explore", revision: "-bad" },
+      { kind: "explore", revision: "bad ref" },
+      { kind: "explore", mode: "Bad Mode" },
+      { kind: "explore", driverConfig: { browser: { driver: "selenium" } } },
+      { kind: "explore", driverConfig: { browser: { engine: "edge" } } },
+      { kind: "explore", driverConfig: { shell: { driver: "host-shell" } } },
+      { kind: "explore", driverConfig: { extra: {} } },
+      { kind: "explore", driverConfig: { shell: { enabled: "yes" } } },
+    ]) {
+      expect(() => parseVerificationRequest(bad)).toThrow(VerificationRequestError);
+    }
+  });
+
+  test("derives valid unique deterministic fresh instance names", () => {
+    const first = freshInstanceName("s-abcd-1234567890abcdef");
+    const second = freshInstanceName("s-abcd-fedcba0987654321");
+    expect(first).toBe(freshInstanceName("s-abcd-1234567890abcdef"));
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^[a-z0-9][a-z0-9-]{0,31}$/);
+    expect(second).toMatch(/^[a-z0-9][a-z0-9-]{0,31}$/);
+    expect(() => freshInstanceName("")).toThrow();
+  });
+
+  test("bounds pool concurrency, queues and aborts without leaking slots", async () => {
+    const pool = new FreshTargetPool(2);
+    await pool.acquire();
+    await pool.acquire();
+    expect(pool.activeCount).toBe(2);
+    let thirdResolved = false;
+    const third = pool.acquire().then(() => {
+      thirdResolved = true;
+    });
+    await Promise.resolve();
+    expect(pool.waiterCount).toBe(1);
+    expect(thirdResolved).toBe(false);
+    pool.release();
+    await third;
+    expect(thirdResolved).toBe(true);
+    expect(pool.activeCount).toBe(2);
+    const controller = new AbortController();
+    const waiting = pool.acquire(controller.signal);
+    await Promise.resolve();
+    expect(pool.waiterCount).toBe(1);
+    controller.abort();
+    await expect(waiting).rejects.toThrow("session stopped");
+    expect(pool.waiterCount).toBe(0);
+    pool.release();
+    pool.release();
+    expect(pool.activeCount).toBe(0);
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(pool.acquire(aborted.signal)).rejects.toThrow("session stopped");
+    expect(() => new FreshTargetPool(0)).toThrow();
+    expect(() => new FreshTargetPool(9)).toThrow();
+    expect(() => pool.release()).toThrow();
+    const overflow = new FreshTargetPool(1);
+    await overflow.acquire();
+    const signals: AbortController[] = [];
+    const waiters: Promise<void>[] = [];
+    for (let index = 0; index < 32; index += 1) {
+      const signal = new AbortController();
+      signals.push(signal);
+      waiters.push(overflow.acquire(signal.signal));
+    }
+    await Promise.resolve();
+    expect(overflow.waiterCount).toBe(32);
+    const extraController = new AbortController();
+    await expect(overflow.acquire(extraController.signal)).rejects.toBeInstanceOf(
+      FreshTargetError,
+    );
+    for (const signal of signals) {
+      signal.abort();
+    }
+    const settled = await Promise.allSettled(waiters);
+    expect(settled.every((item) => item.status === "rejected")).toBe(true);
+    expect(overflow.waiterCount).toBe(0);
+    overflow.release();
+    expect(overflow.activeCount).toBe(0);
   });
 });
 

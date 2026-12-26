@@ -29,6 +29,58 @@ export interface Finding {
 export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
 
+export type VerificationKind = "bootstrap" | "commit" | "pr" | "explore";
+export type BrowserEngineName = "chromium" | "firefox" | "webkit";
+
+export interface VerificationRequest {
+  readonly kind?: VerificationKind;
+  readonly revision?: string | null;
+  readonly base?: string | null;
+  readonly freshTargets?: boolean;
+  readonly resetPolicy?: "fresh";
+  readonly mode?: string | null;
+  readonly driverConfig?: {
+    readonly browser?: {
+      readonly driver?: "playwright";
+      readonly engine?: BrowserEngineName;
+    };
+    readonly shell?: {
+      readonly driver?: "target-exec";
+      readonly enabled?: boolean;
+    };
+  };
+}
+
+export interface NormalizedVerification {
+  readonly kind: VerificationKind;
+  readonly requestedRevision: string | null;
+  readonly revision: string;
+  readonly base: string | null;
+  readonly freshTargets: boolean;
+  readonly resetPolicy: "fresh";
+  readonly mode: string | null;
+  readonly driverConfig: {
+    readonly browser: {
+      readonly driver: "playwright";
+      readonly engine: BrowserEngineName;
+    };
+    readonly shell: {
+      readonly driver: "target-exec";
+      readonly enabled: boolean | null;
+    };
+  };
+}
+
+export interface TargetBinding {
+  readonly fresh: boolean;
+  readonly instance: string;
+  readonly entryUrl: string;
+  readonly mode: string;
+  readonly revision: string;
+  readonly imageId: string | null;
+  readonly imageFingerprint: string | null;
+}
+
 export interface SessionArtifacts {
   readonly video: string | null;
   readonly trace: string | null;
@@ -71,6 +123,8 @@ export interface SessionRecord {
   readonly groupId?: string | null;
   readonly direction?: string | null;
   readonly recording?: "full" | "fast";
+  readonly verification?: NormalizedVerification | null;
+  readonly targetBinding?: TargetBinding | null;
   readonly model: string;
   readonly status: SessionStatus;
   readonly verdict: SessionVerdict;
@@ -104,6 +158,7 @@ export interface StartSessionRequest {
   readonly model?: string | null;
   readonly directions?: number;
   readonly recording?: "full" | "fast";
+  readonly verification?: VerificationRequest;
 }
 
 export interface StartSessionsResponse {
