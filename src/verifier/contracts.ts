@@ -13,6 +13,7 @@ export const BROWSER_ACTIONS = [
   "navigate",
   "scroll",
   "back",
+  "reload",
 ] as const;
 export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
 

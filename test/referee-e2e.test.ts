@@ -235,6 +235,44 @@ describe("referee fresh-state reproduction e2e", () => {
       expect(failed.report.claims[0]?.outcome).toBe("failed");
       expect(failed.report.confirmedFindings).toBe(0);
 
+      const extendedProfile = parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["target"] },
+        claims: [
+          {
+            id: "persist-marker",
+            title: "Marker persists after reload",
+            steps: [],
+            oracle: { kind: "persists_after_reload", text: "BUG_MARKER" },
+          },
+          {
+            id: "meta-unchanged",
+            title: "Shell output unchanged by scenario steps",
+            steps: [],
+            oracle: { kind: "metamorphic_unchanged", command: "echo stable" },
+          },
+        ],
+      });
+      const extended = await runReferee({
+        sessionId: "s-referee-12345685",
+        artifactsDir: join(artifactsDir, "extended-oracles"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: extendedProfile,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(extended.verdict).toBe("passed");
+      expect(extended.report.claims.map((claim) => claim.outcome)).toEqual([
+        "passed",
+        "passed",
+      ]);
+
       const shrinkScenario = [
         { driver: "browser" as const, action: "snapshot", args: {}, evidence: [] },
         {

@@ -99,7 +99,7 @@ function normalizeEvidence(raw: unknown): string[] {
 
 function validateBrowserStep(action: BrowserActionName, args: Record<string, unknown>): void {
   assert(BROWSER_ACTIONS.includes(action), "browser step action must be declared");
-  if (action === "snapshot" || action === "back") {
+  if (action === "snapshot" || action === "back" || action === "reload") {
     return;
   }
   if (action === "click") {

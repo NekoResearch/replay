@@ -105,7 +105,7 @@ describe("INV-DRIVER-1 declared driver actions and engines", () => {
   });
 
   test("accepts every declared action and rejects unknown actions", () => {
-    expect(BROWSER_ACTIONS.length).toBe(7);
+    expect(BROWSER_ACTIONS.length).toBe(8);
     for (const action of BROWSER_ACTIONS) {
       expect(assertBrowserAction(action)).toBe(action);
     }
@@ -1025,6 +1025,51 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
     expect(jsonFail.passed).toBe(false);
     const jsonBlocked = await evaluateOracle(jsonOracle, base);
     expect(jsonBlocked.blocked).toBe(true);
+    const parityEqual = parseOracle({
+      kind: "mode_parity",
+      referenceMode: "mock",
+      path: "/api",
+      field: "ok",
+    });
+    const parityPass = await evaluateOracle(parityEqual, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"ok":true,"source":"real"}' }),
+      fetchMode: async () => ({ status: 200, body: '{"ok":true,"source":"mock"}' }),
+    });
+    expect(parityPass.passed).toBe(true);
+    const parityDiff = parseOracle({
+      kind: "mode_parity",
+      referenceMode: "mock",
+      path: "/api",
+      field: "source",
+      relation: "different",
+    });
+    const parityDiffPass = await evaluateOracle(parityDiff, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"ok":true,"source":"real"}' }),
+      fetchMode: async () => ({ status: 200, body: '{"ok":true,"source":"mock"}' }),
+    });
+    expect(parityDiffPass.passed).toBe(true);
+    const parityBlocked = await evaluateOracle(parityEqual, base);
+    expect(parityBlocked.blocked).toBe(true);
+    const reloadOracle = parseOracle({
+      kind: "persists_after_reload",
+      text: "saved",
+    });
+    expect((await evaluateOracle(reloadOracle, base)).blocked).toBe(true);
+    const metamorphicOracle = parseOracle({
+      kind: "metamorphic_unchanged",
+      command: "echo stable",
+    });
+    expect((await evaluateOracle(metamorphicOracle, base)).blocked).toBe(true);
+    for (const bad of [
+      { kind: "persists_after_reload", text: "" },
+      { kind: "metamorphic_unchanged", command: "" },
+      { kind: "mode_parity", referenceMode: "Bad", path: "/api", field: "ok" },
+      { kind: "mode_parity", referenceMode: "mock", path: "no-slash", field: "ok" },
+    ]) {
+      expect(() => parseOracle(bad)).toThrow();
+    }
     for (const bad of [
       { kind: "http_status", path: "https://evil", expectStatus: 200 },
       { kind: "http_status", path: "/x", expectStatus: 99 },

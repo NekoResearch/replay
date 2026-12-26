@@ -21,6 +21,7 @@ import {
   MAX_CANDIDATE_FINDINGS,
   type CandidateFinding,
 } from "./findings.ts";
+import { fetchHttpOracle } from "./http-oracle.ts";
 import {
   detectorIssueCount,
   detectorIssuesFor,
@@ -28,6 +29,7 @@ import {
   type BrowserDetectors,
   type DetectorKind,
   type HttpOracleResponse,
+  type OracleEvaluation,
   type OracleSpec,
   type ShellOracleResult,
 } from "./oracle.ts";
@@ -66,6 +68,7 @@ export interface RefereeOptions {
   readonly budgetExhausted: boolean;
   readonly claimIds?: readonly string[] | null;
   readonly regressionScenarios?: readonly RegressionScenario[] | null;
+  readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
   readonly signal: AbortSignal;
 }
 
@@ -98,10 +101,6 @@ const MAX_FETCH_TIMEOUT_MS = 5_000;
 const MAX_ARTIFACT_CHARS = 1_000_000;
 const MAX_STEP_TEXT_CHARS = 2_000;
 const SHELL_REPLAY_TIMEOUT_MS = 20_000;
-const FETCH_ORACLE_TIMEOUT_MS = 5_000;
-const MAX_HTTP_BODY_CHARS = 16_000;
-const MAX_HTTP_BODY_BYTES = 65_536;
-const MAX_HTTP_READ_CHUNKS = 64;
 const ERROR_CHARS = 300;
 
 function truncate(value: string, limit: number): string {
@@ -223,59 +222,6 @@ function relevantEvidencePaths(
   return paths;
 }
 
-async function readBoundedHttpBody(response: Response): Promise<string> {
-  if (response.body === null) {
-    return "";
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let bytes = 0;
-  let chunks = 0;
-  while (chunks < MAX_HTTP_READ_CHUNKS && bytes < MAX_HTTP_BODY_BYTES) {
-    chunks += 1;
-    const chunk = await reader.read();
-    if (chunk.done) {
-      break;
-    }
-    bytes += chunk.value.byteLength;
-    text += decoder.decode(chunk.value, { stream: true });
-    if (text.length >= MAX_HTTP_BODY_CHARS || bytes >= MAX_HTTP_BODY_BYTES) {
-      await reader.cancel();
-      break;
-    }
-  }
-  text += decoder.decode();
-  const bounded = text.slice(0, MAX_HTTP_BODY_CHARS);
-  assert(bounded.length <= MAX_HTTP_BODY_CHARS, "HTTP oracle body must stay bounded");
-  return bounded;
-}
-
-async function fetchHttpOracle(
-  targetUrl: string,
-  path: string,
-): Promise<HttpOracleResponse | null> {
-  assert(path.startsWith("/"), "HTTP oracle path must be absolute");
-  const target = new URL(targetUrl);
-  const resolved = new URL(path, target.origin);
-  if (resolved.origin !== target.origin) {
-    return null;
-  }
-  assert(FETCH_ORACLE_TIMEOUT_MS > 0, "fetch oracle timeout must be positive");
-  try {
-    const response = await fetch(resolved.toString(), {
-      redirect: "manual",
-      signal: AbortSignal.timeout(FETCH_ORACLE_TIMEOUT_MS),
-    });
-    const status = response.status;
-    assert(status >= 100 && status <= 599, "HTTP status must be valid");
-    const body = await readBoundedHttpBody(response);
-    return { status, body };
-  } catch {
-    return null;
-  }
-}
-
 async function resetForAttempt(
   context: TargetContext,
   profile: VerificationProfile | null,
@@ -304,7 +250,7 @@ async function resetForAttempt(
       const response = await fetch(resetUrl, {
         method: "POST",
         redirect: "manual",
-        signal: AbortSignal.timeout(FETCH_ORACLE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(5_000),
       });
       try {
         await response.body?.cancel();
@@ -316,7 +262,7 @@ async function resetForAttempt(
       }
       const probe = await probeHttp(
         `${current.entryUrl}${context.manifest.health.path}`,
-        FETCH_ORACLE_TIMEOUT_MS,
+        5_000,
       );
       if (!probe.ok || probe.status !== context.manifest.health.expectStatus) {
         throw new Error("endpoint reset did not return the target to healthy state");
@@ -408,6 +354,76 @@ async function replaySteps(
   return { ok: true, reason: "steps replayed" };
 }
 
+async function replayShellCommand(
+  replay: ReplayState,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  artifactsDir: string,
+  signal: AbortSignal,
+  command: string,
+  service: string | null,
+): Promise<ShellOracleResult> {
+  if (signal.aborted) {
+    throw new Error("session stopped");
+  }
+  if (replay.shell === null) {
+    replay.shell = shellDriverFor(context, profile, artifactsDir);
+  }
+  const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
+  if (remainingMs <= 0) {
+    throw new Error("shell oracle budget exhausted");
+  }
+  const timeoutMs = Math.max(1_000, Math.min(SHELL_REPLAY_TIMEOUT_MS, remainingMs));
+  const args: Record<string, unknown> = { command, timeoutMs };
+  if (service !== null) {
+    args["service"] = service;
+  }
+  replay.shellCalls += 1;
+  const result = await replay.shell.execute("exec", args, replay.shellCalls);
+  replay.shellMs += Math.max(0, Math.round(result.durationMs));
+  if (result.exitCode === -1) {
+    throw new Error(result.error ?? "shell oracle rejected");
+  }
+  return {
+    exitCode: result.exitCode,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    timedOut: result.timedOut,
+    truncated: result.truncated,
+  };
+}
+
+async function evaluatePersistenceOracle(
+  replay: ReplayState,
+  oracle: Extract<OracleSpec, { readonly kind: "persists_after_reload" }>,
+  reloadSeq: number,
+): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  const matchOracle: OracleSpec = oracle.absent === true
+    ? { kind: "text_absent", text: oracle.text }
+    : { kind: "text_present", text: oracle.text };
+  const before = await evaluateOracle(matchOracle, {
+    snapshot: replay.snapshot,
+    detectors: replay.browser.detectors(),
+  });
+  if (!before.passed) {
+    return { passed: false, blocked: before.blocked, reason: `before reload: ${before.reason}` };
+  }
+  const reloaded = await replay.browser.execute("reload", {}, reloadSeq);
+  if (!reloaded.ok) {
+    return { passed: false, blocked: false, reason: `reload failed: ${reloaded.error ?? "error"}` };
+  }
+  replay.snapshot = reloaded.snapshot ?? replay.snapshot;
+  replay.lastScreenshot = reloaded.screenshot ?? replay.lastScreenshot;
+  const after = await evaluateOracle(matchOracle, {
+    snapshot: replay.snapshot,
+    detectors: replay.browser.detectors(),
+  });
+  if (!after.passed) {
+    return { passed: false, blocked: after.blocked, reason: `after reload: ${after.reason}` };
+  }
+  return { passed: true, blocked: false, reason: "text persisted after reload" };
+}
+
 async function evaluateReplayOracle(
   replay: ReplayState,
   context: TargetContext,
@@ -416,45 +432,63 @@ async function evaluateReplayOracle(
   oracle: OracleSpec,
   targetUrl: string,
   signal: AbortSignal,
+  reloadSeq: number,
+  probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
-  const runShell = async (command: string, service: string | null): Promise<ShellOracleResult> => {
-    if (signal.aborted) {
-      throw new Error("session stopped");
-    }
-    if (replay.shell === null) {
-      replay.shell = shellDriverFor(context, profile, artifactsDir);
-    }
-    const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
-    if (remainingMs <= 0) {
-      throw new Error("shell oracle budget exhausted");
-    }
-    const timeoutMs = Math.max(1_000, Math.min(SHELL_REPLAY_TIMEOUT_MS, remainingMs));
-    const args: Record<string, unknown> = { command, timeoutMs };
-    if (service !== null) {
-      args["service"] = service;
-    }
-    replay.shellCalls += 1;
-    const result = await replay.shell.execute("exec", args, replay.shellCalls);
-    replay.shellMs += Math.max(0, Math.round(result.durationMs));
-    if (result.exitCode === -1) {
-      throw new Error(result.error ?? "shell oracle rejected");
-    }
-    return {
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      timedOut: result.timedOut,
-      truncated: result.truncated,
-    };
-  };
+  if (oracle.kind === "persists_after_reload") {
+    return evaluatePersistenceOracle(replay, oracle, reloadSeq);
+  }
+  const runShell = (command: string, service: string | null): Promise<ShellOracleResult> =>
+    replayShellCommand(replay, context, profile, artifactsDir, signal, command, service);
   const evaluation = await evaluateOracle(oracle, {
     snapshot: replay.snapshot,
     detectors: replay.browser.detectors(),
     runShell,
     fetchHttp: (path) => fetchHttpOracle(targetUrl, path),
+    fetchMode: probeMode,
   });
   assert(evaluation.reason.length > 0, "oracle evaluation needs a reason");
   return evaluation;
+}
+
+async function evaluateMetamorphicOracle(
+  replay: ReplayState,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  artifactsDir: string,
+  signal: AbortSignal,
+  pre: ShellOracleResult | null,
+  oracle: Extract<OracleSpec, { readonly kind: "metamorphic_unchanged" }>,
+): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  if (pre === null) {
+    return { passed: false, blocked: true, reason: "metamorphic pre-command failed" };
+  }
+  if (pre.timedOut || pre.exitCode !== 0) {
+    return { passed: false, blocked: false, reason: "metamorphic pre-command exited nonzero" };
+  }
+  let post: ShellOracleResult;
+  try {
+    post = await replayShellCommand(
+      replay,
+      context,
+      profile,
+      artifactsDir,
+      signal,
+      oracle.command,
+      oracle.service ?? null,
+    );
+  } catch (error) {
+    return { passed: false, blocked: true, reason: `post-command failed: ${errorMessage(error)}` };
+  }
+  if (post.timedOut || post.exitCode !== 0) {
+    return { passed: false, blocked: false, reason: "metamorphic post-command exited nonzero" };
+  }
+  const passed = pre.stdout === post.stdout;
+  return {
+    passed,
+    blocked: false,
+    reason: passed ? "metamorphic stdout remained unchanged" : "metamorphic stdout changed",
+  };
 }
 
 async function openReplay(
@@ -509,6 +543,80 @@ async function closeReplayQuietly(
   }
 }
 
+async function preMetamorphicShell(
+  replay: ReplayState,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  replayDir: string,
+  signal: AbortSignal,
+  oracle: OracleSpec,
+): Promise<ShellOracleResult | null> {
+  if (oracle.kind !== "metamorphic_unchanged") {
+    return null;
+  }
+  try {
+    return await replayShellCommand(
+      replay,
+      context,
+      profile,
+      replayDir,
+      signal,
+      oracle.command,
+      oracle.service ?? null,
+    );
+  } catch {
+    return null;
+  }
+}
+
+function replayEvidence(
+  replayDirRelative: string,
+  replayState: ReplayState,
+): readonly string[] {
+  assert(replayDirRelative.length > 0, "replay evidence needs a directory");
+  return replayState.lastScreenshot === null
+    ? []
+    : [`${replayDirRelative}/${replayState.lastScreenshot}`];
+}
+
+interface ScenarioOracleInput {
+  readonly replay: ReplayState;
+  readonly context: TargetContext;
+  readonly profile: VerificationProfile | null;
+  readonly replayDir: string;
+  readonly oracle: OracleSpec;
+  readonly entryUrl: string;
+  readonly signal: AbortSignal;
+  readonly stepCount: number;
+  readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
+  readonly preShell: ShellOracleResult | null;
+}
+
+async function evaluateScenarioOracle(input: ScenarioOracleInput): Promise<OracleEvaluation> {
+  if (input.oracle.kind === "metamorphic_unchanged") {
+    return evaluateMetamorphicOracle(
+      input.replay,
+      input.context,
+      input.profile,
+      input.replayDir,
+      input.signal,
+      input.preShell,
+      input.oracle,
+    );
+  }
+  return evaluateReplayOracle(
+    input.replay,
+    input.context,
+    input.profile,
+    input.replayDir,
+    input.oracle,
+    input.entryUrl,
+    input.signal,
+    input.stepCount + 1,
+    input.probeMode,
+  );
+}
+
 async function runScenario(
   options: RefereeOptions,
   context: TargetContext,
@@ -531,6 +639,14 @@ async function runScenario(
     const opened = await openReplay(options, reset.state.entryUrl, replayDir, label, profile);
     browser = opened.browser;
     replayState = opened.replay;
+    const preShell = await preMetamorphicShell(
+      replayState,
+      context,
+      profile,
+      replayDir,
+      options.signal,
+      oracle,
+    );
     const replayed = await replaySteps(
       replayState,
       context,
@@ -539,21 +655,22 @@ async function runScenario(
       steps,
       options.signal,
     );
-    const evidence = replayState.lastScreenshot === null
-      ? []
-      : [`${replayDirRelative}/${replayState.lastScreenshot}`];
+    const evidence = replayEvidence(replayDirRelative, replayState);
     if (!replayed.ok) {
       return { outcome: "error", reason: replayed.reason, evidence };
     }
-    const evaluation = await evaluateReplayOracle(
-      replayState,
+    const evaluation = await evaluateScenarioOracle({
+      replay: replayState,
       context,
       profile,
       replayDir,
       oracle,
-      reset.state.entryUrl,
-      options.signal,
-    );
+      entryUrl: reset.state.entryUrl,
+      signal: options.signal,
+      stepCount: steps.length,
+      probeMode: options.probeMode,
+      preShell,
+    });
     if (evaluation.blocked) {
       return { outcome: "blocked", reason: evaluation.reason, evidence };
     }

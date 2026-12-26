@@ -38,6 +38,7 @@ import {
 } from "../verifier/export.ts";
 import { PauseGate } from "../verifier/human-control.ts";
 import { buildCoverageReport } from "../verifier/coverage.ts";
+import { TargetModeProbe } from "../verifier/mode-probe.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -1330,22 +1331,41 @@ export class SessionManager {
       const verified = (record.verification?.kind !== undefined &&
         record.verification.kind !== "explore") ||
         (profile !== null && profile.claims.length > 0);
-      const referee = await runReferee({
-        sessionId: id,
-        artifactsDir: this.store.artifactsDir(id),
-        mode: verified ? "verified" : "ad-hoc",
-        target,
-        profile,
-        scenario: result.scenario,
-        scenarioOverflow: result.scenarioOverflow,
-        candidates: result.candidates,
-        legacyFindings: result.findings,
-        detectors,
-        budgetExhausted: result.budgetExhausted,
-        claimIds: plan.selectedClaimIds,
-        regressionScenarios: selectedRegressions,
-        signal: controller.signal,
-      });
+      const usesModeProbe = profile?.claims.some(
+        (claim) => claim.oracle.kind === "mode_parity",
+      ) === true;
+      let modeProbe: TargetModeProbe | null = null;
+      if (usesModeProbe && record.targetRoot !== null && record.targetInstance !== null) {
+        const paths = targetPaths(record.targetRoot);
+        const manifest = readManifest(paths);
+        modeProbe = new TargetModeProbe(paths, manifest, record.targetInstance);
+      }
+      let referee: Awaited<ReturnType<typeof runReferee>>;
+      try {
+        referee = await runReferee({
+          sessionId: id,
+          artifactsDir: this.store.artifactsDir(id),
+          mode: verified ? "verified" : "ad-hoc",
+          target,
+          profile,
+          scenario: result.scenario,
+          scenarioOverflow: result.scenarioOverflow,
+          candidates: result.candidates,
+          legacyFindings: result.findings,
+          detectors,
+          budgetExhausted: result.budgetExhausted,
+          claimIds: plan.selectedClaimIds,
+          regressionScenarios: selectedRegressions,
+          probeMode: modeProbe === null
+            ? undefined
+            : (mode, path) => modeProbe.fetchMode(mode, path),
+          signal: controller.signal,
+        });
+      } finally {
+        if (modeProbe !== null) {
+          await modeProbe.close();
+        }
+      }
       state.verdict = referee.verdict;
       state.summary = result.summary;
       state.findings = referee.findings;

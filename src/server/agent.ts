@@ -123,7 +123,16 @@ const RUN_TIMEOUT_MS = 15 * 60_000;
 const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
 const MAX_ACTIONS_PER_STEP = 8;
-const BROWSER_TOOLS = ["snapshot", "click", "type", "press", "navigate", "scroll", "back"] as const;
+const BROWSER_TOOLS = [
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "navigate",
+  "scroll",
+  "back",
+  "reload",
+] as const;
 const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "note"];
 const VERDICTS: readonly SessionVerdict[] = ["passed", "failed", "blocked"];
 
@@ -214,7 +223,7 @@ function systemPrompt(
   const lines = [
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
-    "Use browser tools: snapshot, click, type, press, navigate, scroll, back.",
+    "Use browser tools: snapshot, click, type, press, navigate, scroll, back, reload.",
     "Use read_file only to inspect the attached source repository.",
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Rules:",
@@ -1215,7 +1224,7 @@ function createReadFileTool(state: RunState) {
 }
 
 function createTools(state: RunState) {
-  assert(BROWSER_TOOLS.length === 7, "browser tool registry must stay complete");
+  assert(BROWSER_TOOLS.length === 8, "browser tool registry must stay complete");
   assert(state.ctx.maxSteps >= 1, "tool creation needs a positive budget");
   const baseTools = {
     snapshot: createBrowserTool(
@@ -1258,6 +1267,12 @@ function createTools(state: RunState) {
       state,
       "back",
       "Go back in browser history.",
+      emptyObjectSchema,
+    ),
+    reload: createBrowserTool(
+      state,
+      "reload",
+      "Reload the current page.",
       emptyObjectSchema,
     ),
     read_file: createReadFileTool(state),

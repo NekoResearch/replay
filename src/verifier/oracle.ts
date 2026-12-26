@@ -86,6 +86,33 @@ export const oracleSchema = z.discriminatedUnion("kind", [
       value: z.union([z.string().max(500), z.number().finite(), z.boolean()]),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal("persists_after_reload"),
+      text: z.string().min(1).max(MAX_TEXT_CHARS),
+      absent: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("metamorphic_unchanged"),
+      command: z.string().min(1).max(MAX_COMMAND_CHARS),
+      service: serviceSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("mode_parity"),
+      referenceMode: z.string().min(1).max(40).regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
+      path: z.string().min(1).max(500).regex(PATH_PATTERN),
+      field: z
+        .string()
+        .min(1)
+        .max(200)
+        .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/),
+      relation: z.enum(["equal", "different"]).optional(),
+    })
+    .strict(),
 ]);
 
 export type OracleSpec = z.infer<typeof oracleSchema>;
@@ -172,6 +199,7 @@ export interface OracleContext {
   ) => Promise<ShellOracleResult>;
   readonly fetchStatus?: (path: string) => Promise<number | null>;
   readonly fetchHttp?: (path: string) => Promise<HttpOracleResponse | null>;
+  readonly fetchMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
 }
 
 export interface OracleEvaluation {
@@ -324,6 +352,45 @@ async function httpOracleEvaluation(
   };
 }
 
+async function modeParityEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: "mode_parity" }>,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.referenceMode.length > 0, "mode parity needs a reference mode");
+  if (ctx.fetchHttp === undefined || ctx.fetchMode === undefined) {
+    return { passed: false, blocked: true, reason: "mode parity probe is unavailable" };
+  }
+  const [current, reference] = await Promise.all([
+    ctx.fetchHttp(oracle.path),
+    ctx.fetchMode(oracle.referenceMode, oracle.path),
+  ]);
+  if (current === null || reference === null) {
+    return { passed: false, blocked: true, reason: "mode parity probe failed" };
+  }
+  if (
+    current.status < 200 || current.status >= 300 ||
+    reference.status < 200 || reference.status >= 300
+  ) {
+    return {
+      passed: false,
+      blocked: false,
+      reason: `mode responses were ${current.status} and ${reference.status}`,
+    };
+  }
+  const left = jsonFieldValue(current.body, oracle.field);
+  const right = jsonFieldValue(reference.body, oracle.field);
+  const equal = JSON.stringify(left) === JSON.stringify(right);
+  const wantEqual = oracle.relation !== "different";
+  const passed = wantEqual ? equal : !equal;
+  return {
+    passed,
+    blocked: false,
+    reason: passed
+      ? `mode parity ${wantEqual ? "matched" : "differed"} for ${oracle.field}`
+      : `mode parity mismatch for ${oracle.field}`,
+  };
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -374,6 +441,12 @@ export async function evaluateOracle(
   }
   if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
     return httpOracleEvaluation(oracle, ctx);
+  }
+  if (oracle.kind === "mode_parity") {
+    return modeParityEvaluation(oracle, ctx);
+  }
+  if (oracle.kind === "persists_after_reload" || oracle.kind === "metamorphic_unchanged") {
+    return { passed: false, blocked: true, reason: "oracle requires referee replay context" };
   }
   return shellEvaluation(oracle, ctx);
 }

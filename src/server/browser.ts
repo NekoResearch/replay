@@ -745,6 +745,11 @@ export class BrowserDriver implements BrowserCapability {
       await page.waitForTimeout(ACTION_WAIT_MS);
       return "Navigated back";
     }
+    if (name === "reload") {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return "Reloaded page";
+    }
     throw new Error(`unknown tool "${name}"`);
   }
 
