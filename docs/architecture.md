@@ -5,7 +5,7 @@ Replay verifies an application by running it in a disposable environment and dri
 - `replay` builds, starts, resets and destroys a **target**: a full-stack deployment of the application behind one loopback URL.
 - The Replay web app registers targets, runs an agent against one in a real browser, and records the run as a session with findings and evidence.
 
-The target and the web app share no process state. The target exposes an HTTP URL. The web app accepts that URL as a named target and starts browser sessions against it.
+The web app can run in two target modes. Ad-hoc exploration accepts a running URL and uses no target lifecycle. Fresh verification (`bootstrap`, `commit` or `pr`) calls the target runtime in process to build the requested revision once and allocate a disposable target instance per direction. Target state still lives under the target root; the web app does not share session state with the target process.
 
 ## The target runtime
 
@@ -73,40 +73,51 @@ Models use the string form `provider/model`, with an optional `#variant` suffix.
 
 When a client starts a session, the server:
 
-1. Validates the instruction, target reference, URL, model, direction count and recording mode.
-2. Resolves the target URL from the target store when `targetId` is present.
+1. Validates the instruction, target reference, URL, model, direction count, recording mode and optional `verification` request. A verification request can select the browser engine, shell availability, target mode, Git revision and fresh-target isolation.
+2. Resolves the target URL from the target store when `targetId` is present. For fresh verification, it resolves the target manifest and checks that the requested Git revision is the revision checked out at the target root.
 3. Resolves the model from the requested model or the configured default, and checks that its provider has a key.
 4. Checks the active-session limit. If there is capacity, it creates one session for each requested direction. A direction adds a short exploration lens to the instruction and runs as a separate session in the same group.
-5. Launches a Chromium context through `BrowserDriver` and captures the initial page snapshot and screenshot.
-6. Calls the AI SDK `generateText` loop with browser tools. The model reads a compact snapshot of the page, choosing an element by its `data-replay-ref` reference, and calls one tool per action: `snapshot`, `click`, `type`, `press`, `navigate`, `scroll`, `back` or `finish`.
-7. Emits each step, console, network, page-error and assistant event to `events.jsonl` and streams it over Server-Sent Events.
-8. Saves an agent checkpoint after each model step to `agent-state.json`. A server restart recovers unfinished sessions up to the recovery and concurrency limits.
-9. Finalizes the session when the agent calls `finish`. The result has a verdict, summary and findings. The browser driver closes the context and writes `video.webm` and `trace.zip` in full recording mode. The server optionally reads target telemetry for the attached target instance.
+5. For fresh verification, acquires a bounded fresh-target slot, builds the revision once per target root and revision, boots a dedicated target instance, verifies the instance revision, image identity and mode, and writes a `targetBinding` to the session. Each direction gets its own instance, port and volumes. The slot and instance are released on completion, error or stop.
+6. Creates a driver set for the session: a Playwright browser driver (Chromium by default, engine recorded in its descriptor) plus an optional target shell driver when `.replay/target/verify.json` enables it. The shell runs only inside an allow-listed target service through `captureInTarget`, with bounded command length, timeout and output.
+7. Launches the browser, emits a `driver` descriptor event and captures the initial snapshot and screenshot.
+8. Calls the AI SDK `generateText` loop with browser tools, optional `shell`, read-only `read_file`, `propose_finding` and `finish`. Browser and shell actions are recorded as a bounded scenario of up to 80 typed steps. Shell calls have separate counters and persist across checkpoints.
+9. Emits `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, assistant, usage and status events to `events.jsonl` and Server-Sent Events.
+10. Saves checkpoints after tool actions and model steps, including shell counters, scenario steps, candidate findings and budget exhaustion flags.
+11. Runs the referee after the agent finishes. The referee evaluates required claims from `.replay/target/verify.json`, adds always-on detector candidates, and replays each candidate scenario from fresh target state up to two times using deterministic typed oracles. It hashes linked evidence, writes `scenario.json`, and derives the final verdict. The acting agent's `finish` status, summary and findings are advisory and quarantined.
+12. Closes drivers, collects telemetry and target cleanup, then writes the final session record.
 
-A session can be `queued`, `running`, `completed`, `failed` or `stopped`. Its verdict is `passed`, `failed`, `blocked` or `unknown`. A finding records severity, title, steps, expected behavior and actual behavior. The session also records token and cost usage when the provider reports it.
+A session can be `queued`, `running`, `completed`, `failed` or `stopped`. Its derived verdict is `passed`, `failed`, `blocked` or `inconclusive`; `unknown` remains for legacy records. `passed` requires at least one required claim, all required claims passed, all detectors clean, coverage met, no quarantined findings and no exhausted budget. A finding records severity, title, steps, expected and actual behavior plus reproduction state and hashed evidence. Quarantined candidates are retained separately and never become confirmed findings.
+
+### Verification profile and oracles
+
+`.replay/target/verify.json` is optional and versioned. It contains no secret values. `shell` declares whether target shell is enabled, its default service and up to 16 allowed services. `claims` declares up to 200 deterministic checks. Each claim has an id, title, required flag, optional ordered scenario steps and a typed oracle.
+
+Phase 0 oracles cover visible page text presence or absence, URL text presence or absence, browser detector occurrences, target-relative HTTP status, shell exit zero and shell stdout contains or absent. Candidate findings are proposals until the referee replays their scenario from fresh state and the oracle matches. Unreproduced or blocked candidates stay quarantined with evidence.
 
 ### Branch verification context
 
-A target can store an absolute `repoRoot` pointing at its Git worktree. When a run starts against that target, the server resolves the current branch, detects a base branch (`master`, `main` or `origin/HEAD`), computes the merge base and captures the bounded diff, changed files and dirty state from the merge base to the working tree. The context is attached to every direction session in the run and shown on the session page.
+A target can store an absolute `repoRoot` pointing at its Git worktree, or a request can pass `targetRoot` (for example a PR worktree). When a run starts, the server resolves the current branch, detects a base branch (`master`, `main` or `origin/HEAD`), computes the merge base and captures the bounded diff, changed files and dirty state from the merge base to the working tree. The context is attached to every direction session in the run and shown on the session page.
 
-The default instruction is only `Verify the invariants for the feature branch.` The agent prompt includes the branch diff, tells the agent to derive invariants for the changed flows and requires browser evidence before reporting a finding. A read-only `read_file` tool lets the agent inspect up to 12 bounded slices of repository files; it rejects path escapes, symlinks outside the repository, `.git` files, binary files and oversized files. Source reads do not consume browser actions and are recorded in the session timeline. The invariants and their proof are model-driven; the server does not execute tests from the diff.
+For commit or PR verification, the requested revision must resolve to the commit checked out at the target root; otherwise the run is rejected before launch. Fresh target sessions record the resolved revision, mode, image id and instance in `targetBinding`, so a session cannot silently verify a stale deployment. A read-only `read_file` tool lets the agent inspect up to 12 bounded slices of repository files; it rejects path escapes, symlinks outside the repository, `.git` files, binary files and oversized files. Source reads do not consume browser actions and are recorded in the session timeline.
 
-The design limits, fault model and napkin math are in [design/branch-verification.md](design/branch-verification.md).
+The design limits, fault model and napkin math are in [design/branch-verification.md](design/branch-verification.md) and [design/verifier-v2.md](design/verifier-v2.md).
 
 ### Browser isolation and evidence
 
-The server owns one shared Chromium process per process lifetime. Each session gets its own browser context and page, so cookies and storage do not leak between sessions. The browser context blocks requests to origins other than the target origin. Navigation is restricted to the same origin. Console messages, page errors, failed network requests and HTTP error responses are emitted as log events. The agent also has a bounded read-only `read_file` tool for the target's repository branch; it never executes commands or writes files.
+The server owns one shared Playwright browser process per engine. Each session gets its own browser context and page, so cookies and storage do not leak through the browser. Fresh verification also isolates application state by running each direction on its own target instance. Ad-hoc exploration against a shared URL does not isolate application state.
 
-Full recording mode captures screenshots per step, a Playwright trace and a WebM video. Fast recording mode skips trace and video encoding while keeping screenshots, snapshots and logs. The UI shows the run timeline, screenshots, step details, page snapshots, logs, trace marks, video and findings. The `compare` page loads sessions that share a group id.
+The browser context blocks requests to origins other than the target origin. Navigation is restricted to the same origin. Console messages, page errors, failed network requests and HTTP 5xx responses feed always-on detectors. Shell execution uses `captureInTarget` inside an allow-listed target service; it never runs on the host. Missing profile, disallowed service, invalid command, timeout and output overflow are bounded and reported without host execution.
 
-The server validates JSON bodies and path inputs at the HTTP boundary. Session and artifact paths are confined to the session store. List sizes, body sizes, event reads, screenshots, snapshots, model responses and tool outputs all have explicit bounds. Agent run time is bounded by `REPLAY_WEB_RUN_TIMEOUT_MS`.
+Full recording mode captures screenshots per step, a Playwright trace and a WebM video. Fast recording mode skips trace and video encoding while keeping screenshots, snapshots and logs. The UI shows target binding, driver descriptors, run timeline, shell steps, screenshots, step details, logs, trace, video, referee claim coverage, candidate reproduction, finding evidence links and `scenario.json`. The `compare` page loads sessions that share a group id.
+
+The server validates JSON bodies and path inputs at the HTTP boundary. Session and artifact paths are confined to the session store. List sizes, body sizes, event reads, screenshots, snapshots, model responses, shell output, scenario steps, claims, evidence links and tool outputs all have explicit bounds. Agent run time is bounded by `REPLAY_WEB_RUN_TIMEOUT_MS`; referee time is bounded to five minutes; concurrent fresh targets are bounded by `REPLAY_FRESH_TARGETS_MAX` (default 4, range 1 to 8).
 
 ## Current boundaries
 
 Replay is local-first and single-user. The web server has no authentication or authorization, and the settings file stores provider keys in plaintext with mode `0600`. Bind the server to a trusted interface only.
 
-The web app registers target URLs; it does not build or boot targets. Target building and lifecycle stay in the target commands of `replay` and the `replay-target` skill. Compose resource limits remain the Compose file's responsibility.
+Fresh verification currently starts from the target root's checked-out revision; it rejects a revision that is not checked out instead of creating a worktree. Claim and candidate replay resets the target instance between reproductions, which is slower than endpoint or snapshot reset levels planned for later phases. The verifier does not yet support automatic base-versus-head differential runs, scenario shrinking, Playwright or pytest export, flake promotion, fault injection, device matrices or human browser takeover. Browsers other than Chromium are parameterized in the driver contract but require installing their Playwright engines and Phase 2 verification.
 
-A completed session records what the agent observed. It is not yet a deterministic scenario artifact that can be replayed without a model. The current version reads a branch diff and source slices through the agent, but it does not automatically check out or rebuild a target for a branch, run a deterministic diff-review gate, inject faults, test a multi-device matrix or run a host-wide admission controller or image garbage collector.
+The web app still supports ad-hoc URL exploration without a target lifecycle; such sessions report `inconclusive` unless deterministic checks prove otherwise. Target image garbage collection and multi-runtime adapters remain future work.
 
 See [Technical reference](technical-reference.md) for exact commands, fields, endpoints and limits.

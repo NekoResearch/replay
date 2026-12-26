@@ -50,11 +50,15 @@ import { cn } from "@/lib/utils";
 import type {
   BrowserSnapshot,
   Finding,
+  RefereeReport,
   SessionDetail,
   SessionEvent,
   SessionRecord,
   SourceContext,
 } from "@/types";
+
+type RefereeClaim = RefereeReport["claims"][number];
+type RefereeCandidate = RefereeReport["candidates"][number];
 
 interface StepData {
   readonly seq: number;
@@ -174,7 +178,64 @@ function DetailDisclosure({ title, text }: { readonly title: string; readonly te
   );
 }
 
-function FindingCard({ finding, index }: { readonly finding: Finding; readonly index: number }) {
+function ReproductionNote({ finding }: { readonly finding: Finding }) {
+  const reproduction = finding.reproduction ?? null;
+  if (reproduction === null) {
+    return null;
+  }
+  return (
+    <div className="rounded-md border border-border bg-background/60 px-2.5 py-2 text-xs">
+      <div className="font-medium text-foreground">
+        Reproduction: {reproduction.reproduced}/{reproduction.attempts} fresh attempts
+      </div>
+      <div className="mt-1 text-muted-foreground">{reproduction.reason}</div>
+    </div>
+  );
+}
+
+function EvidenceLinks({
+  finding,
+  sessionId,
+}: {
+  readonly finding: Finding;
+  readonly sessionId: string;
+}) {
+  const evidence = finding.evidence ?? [];
+  if (evidence.length === 0) {
+    return null;
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <span className="font-medium text-foreground">Evidence:</span>
+      {evidence.map((item) => {
+        const href = artifactUrl(sessionId, item.path);
+        return href !== null ? (
+          <a
+            className="underline decoration-border underline-offset-4 hover:text-foreground"
+            href={href}
+            key={item.path}
+            title={`sha256 ${item.sha256} · ${item.bytes} bytes`}
+          >
+            {item.path}
+          </a>
+        ) : (
+          <span key={item.path}>{item.path}</span>
+        );
+      })}
+    </div>
+  );
+}
+
+function FindingCard({
+  finding,
+  index,
+  sessionId,
+}: {
+  readonly finding: Finding;
+  readonly index: number;
+  readonly sessionId: string;
+}) {
+  const reproduction = finding.reproduction ?? null;
   return (
     <details className="group/finding rounded-lg border border-border bg-muted/20">
       <summary
@@ -191,6 +252,11 @@ function FindingCard({ finding, index }: { readonly finding: Finding; readonly i
           }
         />
         {severityBadge(finding.severity)}
+        {reproduction !== null ? (
+          <Badge variant={reproduction.outcome === "confirmed" ? "outline" : "secondary"}>
+            {reproduction.outcome}
+          </Badge>
+        ) : null}
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
           {finding.title}
         </span>
@@ -200,24 +266,162 @@ function FindingCard({ finding, index }: { readonly finding: Finding; readonly i
         <DetailDisclosure text={finding.steps} title="Steps" />
         <DetailDisclosure text={finding.expected} title="Expected" />
         <DetailDisclosure text={finding.actual} title="Actual" />
+        <ReproductionNote finding={finding} />
+        <EvidenceLinks finding={finding} sessionId={sessionId} />
       </div>
     </details>
   );
 }
 
-function FindingsList({ findings }: { readonly findings: readonly Finding[] }) {
+function FindingsList({
+  findings,
+  sessionId,
+  title = "Findings",
+}: {
+  readonly findings: readonly Finding[];
+  readonly sessionId: string;
+  readonly title?: string;
+}) {
   if (findings.length === 0) {
     return null;
   }
   return (
     <div className="mt-4 space-y-2.5">
       <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-        Findings ({findings.length})
+        {title} ({findings.length})
       </div>
       {findings.map((finding, index) => (
-        <FindingCard finding={finding} index={index} key={`${finding.title}-${index}`} />
+        <FindingCard
+          finding={finding}
+          index={index}
+          key={`${finding.id ?? finding.title}-${index}`}
+          sessionId={sessionId}
+        />
       ))}
     </div>
+  );
+}
+
+function RefereeClaimRows({ claims }: { readonly claims: readonly RefereeClaim[] }) {
+  if (claims.length === 0) {
+    return null;
+  }
+  return (
+    <div className="space-y-1.5">
+      <div className="font-medium uppercase tracking-wide text-muted-foreground">
+        Claim coverage
+      </div>
+      {claims.map((claim) => (
+        <div
+          className={
+            "flex flex-wrap items-center gap-2 rounded-md border border-border " +
+            "px-2.5 py-2"
+          }
+          key={claim.claimId}
+        >
+          <Badge
+            variant={
+              claim.outcome === "passed"
+                ? "outline"
+                : claim.outcome === "failed"
+                  ? "destructive"
+                  : "secondary"
+            }
+          >
+            {claim.outcome}
+          </Badge>
+          <span className="font-mono text-foreground">{claim.claimId}</span>
+          <Badge variant="secondary">{claim.required ? "required" : "optional"}</Badge>
+          <span className="text-muted-foreground">{claim.reason}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function RefereeCandidateRows({
+  candidates,
+}: {
+  readonly candidates: readonly RefereeCandidate[];
+}) {
+  if (candidates.length === 0) {
+    return null;
+  }
+  return (
+    <div className="space-y-1.5">
+      <div className="font-medium uppercase tracking-wide text-muted-foreground">
+        Candidate reproduction
+      </div>
+      {candidates.map((candidate) => (
+        <div
+          className={
+            "flex flex-wrap items-center gap-2 rounded-md border border-border " +
+            "px-2.5 py-2"
+          }
+          key={candidate.candidateId}
+        >
+          <Badge variant={candidate.outcome === "confirmed" ? "destructive" : "secondary"}>
+            {candidate.outcome}
+          </Badge>
+          <span className="font-medium text-foreground">{candidate.title}</span>
+          <span className="text-muted-foreground">
+            {candidate.reproduced}/{candidate.attempts} attempts · {candidate.reason}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function RefereeStats({
+  session,
+  referee,
+}: {
+  readonly session: SessionRecord;
+  readonly referee: RefereeReport;
+}) {
+  return (
+    <div className="flex flex-wrap gap-3 text-muted-foreground">
+      <span>Coverage met: {referee.coverageMet ? "yes" : "no"}</span>
+      <span>Detector issues: {referee.detectorIssues}</span>
+      <span>Quarantined: {referee.quarantinedFindings}</span>
+      <span>Budget exhausted: {referee.budgetExhausted ? "yes" : "no"}</span>
+      <span>Runtime blocked: {referee.runtimeBlocked ? "yes" : "no"}</span>
+      {session.artifacts.scenario ? (
+        <a
+          className="underline decoration-border underline-offset-4 hover:text-foreground"
+          href={artifactUrl(session.id, session.artifacts.scenario) ?? undefined}
+        >
+          scenario.json
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
+function RefereeCard({ session }: { readonly session: SessionRecord }) {
+  const referee = session.referee;
+  if (referee === undefined || referee === null) {
+    return null;
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+          Referee
+          <Badge className={verdictBadgeClass(referee.verdict)} variant="outline">
+            {verdictLabel(referee.verdict)}
+          </Badge>
+          <Badge variant="secondary">{referee.mode}</Badge>
+        </CardTitle>
+        <CardDescription>{referee.summary}</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-xs">
+        <RefereeClaimRows claims={referee.claims} />
+        <RefereeCandidateRows candidates={referee.candidates} />
+        <RefereeStats referee={referee} session={session} />
+      </CardContent>
+    </Card>
   );
 }
 
@@ -308,21 +512,101 @@ function SourceBadge({ source }: { readonly source: SourceContext }) {
   );
 }
 
+function SessionDriverBadges({
+  session,
+  events,
+}: {
+  readonly session: SessionRecord;
+  readonly events: readonly SessionEvent[];
+}) {
+  const drivers = events
+    .filter((event) => event.type === "driver")
+    .map((event) => recordOf(event.data)["descriptor"])
+    .filter((descriptor): descriptor is Record<string, unknown> => {
+      return typeof descriptor === "object" && descriptor !== null && !Array.isArray(descriptor);
+    })
+    .map((descriptor) => stringOf(descriptor, "id"))
+    .filter((id) => id.length > 0);
+  const binding = session.targetBinding ?? null;
+  return (
+    <>
+      {drivers.map((driver) => (
+        <Badge className="font-mono" key={driver} variant="outline">
+          {driver}
+        </Badge>
+      ))}
+      {binding !== null ? (
+        <Badge
+          className="font-mono"
+          title={`${binding.entryUrl} · image ${binding.imageId ?? "n/a"}`}
+          variant="outline"
+        >
+          fresh · {binding.instance} · {binding.revision}
+        </Badge>
+      ) : null}
+    </>
+  );
+}
+
+function SessionMetaContent({
+  session,
+  events,
+}: {
+  readonly session: SessionRecord;
+  readonly events: readonly SessionEvent[];
+}) {
+  return (
+    <CardContent
+      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground"
+    >
+      <span className="inline-flex items-center gap-1.5">
+        <Globe className="size-3.5" />
+        <span className="font-mono text-foreground">{session.targetUrl}</span>
+      </span>
+      <span className="inline-flex items-center gap-1.5">
+        <ProviderIcon className="size-3.5" providerId={session.model.split("/")[0] ?? ""} />
+        {session.model}
+      </span>
+      <SessionDriverBadges events={events} session={session} />
+      <SessionUsageMeta session={session} />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.trace)}
+        icon={<Download className="size-3.5" />}
+        label="trace.zip"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.video)}
+        icon={<Film className="size-3.5" />}
+        label="video.webm"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.scenario ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="scenario.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.telemetry)}
+        icon={<FileJson className="size-3.5" />}
+        label="telemetry.json"
+      />
+    </CardContent>
+  );
+}
+
 function SessionHeader({
   session,
+  events,
   stepCount,
   stopping,
   onStop,
 }: {
   readonly session: SessionRecord;
+  readonly events: readonly SessionEvent[];
   readonly stepCount: number;
   readonly stopping: boolean;
   readonly onStop: () => void;
 }) {
   const running = session.status === "running" || session.status === "queued";
-  const video = artifactUrl(session.id, session.artifacts.video);
-  const trace = artifactUrl(session.id, session.artifacts.trace);
-  const telemetry = artifactUrl(session.id, session.artifacts.telemetry);
   return (
     <Card>
       <CardHeader>
@@ -331,6 +615,9 @@ function SessionHeader({
           {session.verdict !== "unknown" ? verdictBadge(session.verdict) : null}
           {session.direction ? <Badge variant="secondary">{session.direction}</Badge> : null}
           {session.source ? <SourceBadge source={session.source} /> : null}
+          {session.verification ? (
+            <Badge variant="secondary">{session.verification.kind}</Badge>
+          ) : null}
           <SessionStarted session={session} stepCount={stepCount} />
         </CardTitle>
         <CardDescription
@@ -348,26 +635,7 @@ function SessionHeader({
           ) : null}
         </CardAction>
       </CardHeader>
-      <CardContent
-        className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground"
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <Globe className="size-3.5" />
-          <span className="font-mono text-foreground">{session.targetUrl}</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <ProviderIcon className="size-3.5" providerId={session.model.split("/")[0] ?? ""} />
-          {session.model}
-        </span>
-        <SessionUsageMeta session={session} />
-        <ArtifactLink href={trace} icon={<Download className="size-3.5" />} label="trace.zip" />
-        <ArtifactLink href={video} icon={<Film className="size-3.5" />} label="video.webm" />
-        <ArtifactLink
-          href={telemetry}
-          icon={<FileJson className="size-3.5" />}
-          label="telemetry.json"
-        />
-      </CardContent>
+      <SessionMetaContent events={events} session={session} />
     </Card>
   );
 }
@@ -422,7 +690,12 @@ function SummaryCard({ session }: { readonly session: SessionRecord }) {
         {session.error !== null ? (
           <p className="mt-2 whitespace-pre-wrap text-destructive">{session.error}</p>
         ) : null}
-        <FindingsList findings={session.findings} />
+        <FindingsList findings={session.findings} sessionId={session.id} />
+        <FindingsList
+          findings={session.quarantinedFindings ?? []}
+          sessionId={session.id}
+          title="Quarantined candidates"
+        />
       </CardContent>
     </Card>
   );
@@ -788,14 +1061,61 @@ function SourceEventRow({ event }: { readonly event: SessionEvent }) {
   );
 }
 
+function ShellTimelineRow({
+  event,
+  sessionId,
+}: {
+  readonly event: SessionEvent;
+  readonly sessionId: string;
+}) {
+  const data = recordOf(event.data);
+  const args = recordOf(data["args"]);
+  const command = truncate(stringOf(args, "command"), 140);
+  const service = stringOf(data, "service");
+  const artifact = stringOf(data, "artifact");
+  const href = artifact.length > 0 ? artifactUrl(sessionId, artifact) : null;
+  return (
+    <div className="rounded-lg border border-border p-2.5 text-xs">
+      <div className="flex items-center gap-2">
+        <Badge variant={data["ok"] === true ? "outline" : "destructive"}>
+          {stringOf(data, "callId") || "shell"}
+        </Badge>
+        <span className="font-mono text-foreground">shell</span>
+        {service.length > 0 ? <Badge variant="secondary">{service}</Badge> : null}
+        <span className="ml-auto text-[11px] text-muted-foreground">
+          exit {String(data["exitCode"] ?? "n/a")}
+          {data["timedOut"] === true ? " · timed out" : ""}
+        </span>
+      </div>
+      <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{command}</div>
+      {data["error"] !== null && data["error"] !== undefined ? (
+        <div className="mt-1 text-destructive">{stringOf(data, "error")}</div>
+      ) : null}
+      {href !== null ? (
+        <a
+          className={
+            "mt-1 inline-block text-[11px] underline decoration-border " +
+            "underline-offset-4 hover:text-foreground"
+          }
+          href={href}
+        >
+          {artifact}
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
 function TimelinePanel({
   events,
   steps,
+  sessionId,
   selectedSeq,
   onSelectSeq,
 }: {
   readonly events: readonly SessionEvent[];
   readonly steps: readonly StepData[];
+  readonly sessionId: string;
   readonly selectedSeq: number;
   readonly onSelectSeq: (seq: number) => void;
 }) {
@@ -810,6 +1130,15 @@ function TimelinePanel({
           url={initialUrl}
         />
         {events.map((event) => {
+          if (event.type === "shell") {
+            return (
+              <ShellTimelineRow
+                event={event}
+                key={`shell-${event.seq}`}
+                sessionId={sessionId}
+              />
+            );
+          }
           if (event.type === "assistant") {
             return (
               <div
@@ -1324,6 +1653,23 @@ function TraceTimeline({
   );
 }
 
+function RunningNotice({ running }: { readonly running: boolean }) {
+  if (!running) {
+    return null;
+  }
+  return (
+    <div
+      className={
+        "mt-3 flex items-center gap-2 border-t border-border pt-3 text-xs " +
+        "text-muted-foreground"
+      }
+    >
+      <Loader2 className="size-3 animate-spin" />
+      Live session is recording. Steps appear as the agent acts.
+    </div>
+  );
+}
+
 function SessionTabs({
   session,
   events,
@@ -1363,6 +1709,7 @@ function SessionTabs({
               events={events}
               onSelectSeq={selectSeq}
               selectedSeq={selectedSeq}
+              sessionId={session.id}
               steps={steps}
             />
           </TabsContent>
@@ -1379,17 +1726,7 @@ function SessionTabs({
             <LogsPanel events={events} />
           </TabsContent>
         </Tabs>
-        {running ? (
-          <div
-            className={
-              "mt-3 flex items-center gap-2 border-t border-border pt-3 text-xs " +
-              "text-muted-foreground"
-            }
-          >
-            <Loader2 className="size-3 animate-spin" />
-            Live session is recording. Steps appear as the agent acts.
-          </div>
-        ) : null}
+        <RunningNotice running={running} />
       </CardContent>
     </Card>
   );
@@ -1426,6 +1763,7 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
   return (
     <div className="space-y-4">
       <SessionHeader
+        events={events}
         onStop={() => void onStop()}
         session={session}
         stepCount={Math.max(session.stepCount, data.steps.length)}
@@ -1433,6 +1771,7 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
       />
       {video !== null ? <VideoCard src={video} /> : null}
       <SummaryCard session={session} />
+      <RefereeCard session={session} />
       {session.source ? <SourceCard source={session.source} /> : null}
       <div
         className={

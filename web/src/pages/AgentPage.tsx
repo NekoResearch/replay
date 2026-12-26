@@ -78,6 +78,36 @@ function useRecentSessions(): [SessionRecord[], () => Promise<void>] {
   return [query.data?.sessions ?? [], query.refresh];
 }
 
+function VerificationModeField({
+  kind,
+  setKind,
+}: {
+  readonly kind: RunFormState["verificationKind"];
+  readonly setKind: (value: RunFormState["verificationKind"]) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor="verification-kind">Verification mode</Label>
+      <select
+        className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
+        id="verification-kind"
+        onChange={(event) => setKind(event.target.value as RunFormState["verificationKind"])}
+        value={kind}
+      >
+        <option value="explore">Explore shared target URL</option>
+        <option value="bootstrap">Bootstrap fresh isolated targets</option>
+        <option value="commit">Verify commit on fresh isolated targets</option>
+      </select>
+      {kind !== "explore" ? (
+        <p className="text-xs text-muted-foreground">
+          Builds the target from the selected repository revision and allocates one fresh target
+          per direction. The target must have a repoRoot or a target root path below.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function TelemetryFields({
   targetRoot,
   setTargetRoot,
@@ -127,6 +157,8 @@ interface RunFormState {
   readonly setTargetRoot: (value: string) => void;
   readonly targetInstance: string;
   readonly setTargetInstance: (value: string) => void;
+  readonly verificationKind: "explore" | "bootstrap" | "commit";
+  readonly setVerificationKind: (value: "explore" | "bootstrap" | "commit") => void;
   readonly busy: boolean;
   readonly error: string | null;
   readonly submit: () => Promise<void>;
@@ -141,6 +173,9 @@ function useRunForm(
   const [fast, setFast] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
   const [targetInstance, setTargetInstance] = useState("");
+  const [verificationKind, setVerificationKind] = useState<"explore" | "bootstrap" | "commit">(
+    "explore",
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async (): Promise<void> => {
@@ -155,6 +190,9 @@ function useRunForm(
     }
     setBusy(true);
     try {
+      const verification = verificationKind === "explore"
+        ? undefined
+        : { kind: verificationKind, freshTargets: true, mode: null };
       const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", {
         instruction: instruction.trim(),
         targetId: selectedTargetId,
@@ -162,7 +200,8 @@ function useRunForm(
         directions: AUTOMATIC_DIRECTIONS,
         recording: fast ? "fast" : "full",
         targetRoot: targetRoot.trim() || null,
-        targetInstance: targetInstance.trim() || null,
+        targetInstance: verification === undefined ? targetInstance.trim() || null : null,
+        verification,
       });
       onStarted(result.sessions);
     } catch (caught) {
@@ -173,7 +212,8 @@ function useRunForm(
   };
   return {
     instruction, setInstruction, fast, setFast, targetRoot, setTargetRoot,
-    targetInstance, setTargetInstance, busy, error, submit,
+    targetInstance, setTargetInstance, verificationKind, setVerificationKind,
+    busy, error, submit,
   };
 }
 
@@ -366,6 +406,7 @@ function RunFormFields({
         setModel={setModel}
       />
       <InstructionField onChange={form.setInstruction} value={form.instruction} />
+      <VerificationModeField kind={form.verificationKind} setKind={form.setVerificationKind} />
       <FastModeField fast={form.fast} setFast={form.setFast} />
       <TelemetryFields
         targetInstance={form.targetInstance}

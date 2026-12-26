@@ -229,6 +229,7 @@ Default listen address: `127.0.0.1:4174`.
 | `REPLAY_WEB_SETTINGS_FILE` | `<data-root>/web-settings.json` | Provider key and model settings file. |
 | `REPLAY_WEB_MODEL_CACHE_FILE` | `<data-root>/web-models-cache.json` | Provider model cache file. |
 | `REPLAY_WEB_MAX_ACTIVE` | `5` | Maximum active sessions. Range `1` to `12`. |
+| `REPLAY_FRESH_TARGETS_MAX` | `4` | Maximum concurrent fresh target instances across all sessions. Range `1` to `8`. |
 | `REPLAY_WEB_RUN_TIMEOUT_MS` | `900000` | Per-session agent timeout. Range `10000` to `3600000`. |
 | `REPLAY_WEB_URL` | `http://127.0.0.1:4174` | Server URL used by `replay` session commands. |
 
@@ -297,12 +298,26 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `maxSteps` | Integer `1` to `60`. Default `40`. |
 | `directions` | Integer `1` to `4`. Default `1`. |
 | `recording` | `full` or `fast`. Default `full`. |
-| `targetRoot` | Optional local target root path, up to 500 characters, used to collect telemetry at session end. |
-| `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. |
+| `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |
+| `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. Not allowed with fresh targets. |
+| `verification` | Optional object: `kind` (`bootstrap`, `commit`, `pr`, `explore`), `revision`, `base`, `freshTargets`, `resetPolicy: "fresh"`, `mode` and `driverConfig`. `bootstrap`, `commit` and `pr` require fresh targets; `explore` defaults to shared URL. `driverConfig.browser` accepts `{ driver: "playwright", engine: "chromium" | "firefox" | "webkit" }`; `driverConfig.shell` accepts `{ driver: "target-exec", enabled }`. |
+
+Fresh verification requires `targetRoot` or a saved target with `repoRoot`. It builds the target once per target root, target id and revision, allocates one dedicated target instance per direction, and verifies revision, image id, mode and loopback entry URL before launching the browser. The revision must match the checked-out HEAD of the target root; a different revision is rejected before launch. Each fresh lease is released on completion, failure or stop.
 
 When `directions` is greater than one, the server creates one session per run with these lenses: Primary flows, Edge cases, Navigation and stubs, State and reliability. All sessions share a `groupId`. Starting a group needs capacity for every session before any session starts.
 
-If a session is active and the server has capacity, the response is immediate. Session events continue on the SSE stream. A server restart recovers unfinished sessions from their records and checkpoints, up to the active limit and at most 20 sessions.
+If a session is active and the server has capacity, the response is immediate. Session events continue on the SSE stream. A server restart recovers unfinished sessions from their records and checkpoints, up to the active limit and at most 20 sessions. Recovered fresh sessions must re-provision their bound target and fail as blocked if the revision no longer matches.
+
+### Verification profile
+
+An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell` and optional `claims`. No secret values are allowed.
+
+- `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
+- `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `steps` and a typed `oracle`.
+- Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions.
+- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent` and `http_status` with a target-relative path and expected status.
+
+The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined.
 
 ### Session record
 
@@ -331,17 +346,67 @@ interface SessionRecord {
   groupId?: string | null;
   direction?: string | null;
   recording?: "full" | "fast";
+  verification?: {
+    kind: "bootstrap" | "commit" | "pr" | "explore";
+    requestedRevision: string | null;
+    revision: string;
+    base: string | null;
+    freshTargets: boolean;
+    resetPolicy: "fresh";
+    mode: string | null;
+    driverConfig: {
+      browser: { driver: "playwright"; engine: "chromium" | "firefox" | "webkit" };
+      shell: { driver: "target-exec"; enabled: boolean | null };
+    };
+  } | null;
+  targetBinding?: {
+    fresh: boolean;
+    instance: string;
+    entryUrl: string;
+    mode: string;
+    revision: string;
+    imageId: string | null;
+    imageFingerprint: string | null;
+  } | null;
   model: string;
   status: "queued" | "running" | "completed" | "failed" | "stopped";
-  verdict: "passed" | "failed" | "blocked" | "unknown";
+  verdict: "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
   summary: string | null;
   findings: Finding[];
+  quarantinedFindings?: Finding[];
+  referee?: {
+    version: 1;
+    mode: "ad-hoc" | "verified";
+    verdict: "passed" | "failed" | "blocked" | "inconclusive";
+    summary: string;
+    claims: { claimId: string; required: boolean; outcome: string; reason: string }[];
+    candidates: {
+      candidateId: string;
+      title: string;
+      severity: "blocker" | "major" | "minor" | "note";
+      outcome: "confirmed" | "quarantined";
+      attempts: number;
+      reproduced: number;
+      reason: string;
+    }[];
+    confirmedFindings: number;
+    quarantinedFindings: number;
+    detectorIssues: number;
+    coverageMet: boolean;
+    budgetExhausted: boolean;
+    runtimeBlocked: boolean;
+  } | null;
   error: string | null;
   startedAt: number;
   finishedAt: number | null;
   durationMs: number | null;
   stepCount: number;
-  artifacts: { video: string | null; trace: string | null; telemetry: string | null };
+  artifacts: {
+    video: string | null;
+    trace: string | null;
+    telemetry: string | null;
+    scenario?: string | null;
+  };
   usage?: {
     inputTokens: number;
     outputTokens: number;
@@ -353,21 +418,23 @@ interface SessionRecord {
 }
 ```
 
-A `Finding` has `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected` and `actual`.
+A `Finding` has optional `id`, `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected`, `actual`, optional `reproduction` (`attempts`, `reproduced`, `outcome`, `reason`) and optional hashed `evidence` links (`path`, `sha256`, `bytes`).
 
-Session event types include `initial_state`, `source`, `step`, `log`, `assistant`, `usage`, `finish`, `result`, `error`, `artifacts`, `session.status` and `session.done`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
+Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `session.status` and `session.done`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
 
-### Browser tools and recording
+### Browser and shell tools and recording
 
-Tool names: `snapshot`, `click`, `type`, `press`, `navigate`, `scroll`, `back`, `read_file` and `finish`.
+Tool names: `snapshot`, `click`, `type`, `press`, `navigate`, `scroll`, `back`, `shell` (when enabled), `read_file`, `propose_finding` and `finish`.
 
-- Snapshots include the URL, title, up to 90 interactive elements and up to 5,000 characters of visible text. Element references match `^e\d{1,4}$`. Snapshots are truncated at 12,000 characters.
+- Browser snapshots include the URL, title, up to 90 interactive elements and up to 5,000 characters of visible text. Element references match `^e\d{1,4}$`. Snapshots are truncated at 12,000 characters.
 - Click and fill actions use a 5-second timeout. Navigation waits for `domcontentloaded` with a 15-second timeout. Scroll accepts `up`, `down`, `left`, `right`, `top` or `bottom` and clamps `amount` to `[50, 2000]`.
 - Requests to origins outside the target origin are aborted and logged. Navigate accepts same-origin URLs or relative paths only.
+- Shell runs only inside an allow-listed target service through the target runtime. Command strings are 1 to 2,000 characters, timeout is 1,000 to 60,000 ms with default 20,000 ms, returned output is capped at 16,000 characters and each artifact at 32,768 bytes. A session is capped at 30 shell calls and 120,000 ms total shell time; counters persist across checkpoints. Shell execution never runs on the host.
+- `propose_finding` records a candidate with a typed oracle and the number of recorded scenario steps. It does not confirm a finding.
 - Full recording captures video, a Playwright trace and per-step screenshots. Fast recording skips video and trace and keeps screenshots, snapshots and logs.
-- Console warnings and errors, page errors, failed fetch, XHR or document requests and HTTP error responses are emitted as log events.
+- Console warnings and errors, page errors, failed fetch, XHR or document requests and HTTP 5xx responses feed browser detectors and log events.
 
-Agent limits: each tool result is truncated to 16,000 characters. Source reads are bounded to 12 calls, 240 lines and 12,000 characters per call; initial user prompts are capped at 48,000 characters. Findings are capped at 30. A checkpoint keeps up to 200 messages, 1,200,000 characters and the source read count, and keeps up to 12 source reads across recovery. Each model step has at most 8 model iterations beyond `maxSteps`. The model retries up to two times. If the action budget is reached without `finish`, the session finishes with verdict `unknown` and a summary that states the limit was reached.
+Agent limits: each tool result is truncated to 16,000 characters. Source reads are bounded to 12 calls, 240 lines and 12,000 characters per call; initial user prompts are capped at 48,000 characters. Candidate proposals are capped at 30, scenario steps at 80 and evidence links at 32 per finding. A checkpoint keeps up to 200 messages, 1,200,000 characters, shell counters, scenario steps, candidates and budget flags. Each model step has at most 8 model iterations beyond `maxSteps`. The model retries up to two times. If the action budget is reached without `finish`, the referee treats the budget as exhausted and cannot return `passed`. Referee time is capped at five minutes and each candidate has at most two fresh reproduction attempts.
 
 ## Web routes
 
@@ -395,7 +462,7 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `health` | | Print `/api/health`. |
 | `list` | `--json` | List sessions. |
 | `show <id>` | `--json` | Show one session and its step events. |
-| `run` | `--url URL`, `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
 | `stop <id>` | | Stop a running session. |
 | `settings` | `--json` | Print public settings. |
 
@@ -426,8 +493,11 @@ data/web-sessions/<session-id>/
   events.jsonl
   agent-state.json
   artifacts/
+    scenario.json
     steps/0000.png
     steps/<step>.png
+    shell/shell-0001.txt
+    repro/<candidate-or-claim>/steps/<step>.png
     video.webm
     trace.zip
     telemetry.json

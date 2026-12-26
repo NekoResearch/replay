@@ -1,7 +1,8 @@
 # Verifier v2: architecture, diagnosis and plan
 
-Status: design proposal, 2026-12-27. No code changes yet. This is the design note
-that precedes implementation of the verifier work.
+Status: design proposal, 2026-12-27. Phase 0 units P0.1 to P0.5 are
+implemented locally. The accepted decisions and invariant catalog are in
+`workingdocs/VERIFIER_V2_DECISIONS.md`.
 
 ## 1. Problem
 

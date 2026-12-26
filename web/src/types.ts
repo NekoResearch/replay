@@ -80,6 +80,30 @@ export interface SourceContext {
   readonly truncated: boolean;
 }
 
+export interface TargetBinding {
+  readonly fresh: boolean;
+  readonly instance: string;
+  readonly entryUrl: string;
+  readonly mode: string;
+  readonly revision: string;
+  readonly imageId: string | null;
+  readonly imageFingerprint: string | null;
+}
+
+export interface VerificationRecord {
+  readonly kind: "bootstrap" | "commit" | "pr" | "explore";
+  readonly requestedRevision: string | null;
+  readonly revision: string;
+  readonly base: string | null;
+  readonly freshTargets: boolean;
+  readonly resetPolicy: "fresh";
+  readonly mode: string | null;
+  readonly driverConfig: {
+    readonly browser: { readonly driver: "playwright"; readonly engine: string };
+    readonly shell: { readonly driver: "target-exec"; readonly enabled: boolean | null };
+  };
+}
+
 export interface SessionRecord {
   readonly id: string;
   readonly instruction: string;
@@ -94,6 +118,8 @@ export interface SessionRecord {
   readonly groupId?: string | null;
   readonly direction?: string | null;
   readonly recording?: "full" | "fast";
+  readonly verification?: VerificationRecord | null;
+  readonly targetBinding?: TargetBinding | null;
   readonly model: string;
   readonly status: SessionStatus;
   readonly verdict: SessionVerdict;

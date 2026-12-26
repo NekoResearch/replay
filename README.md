@@ -10,25 +10,28 @@
 
 </div>
 
-Replay boots an application in a disposable, hermetic deployment, drives it in a real browser with an agent, and records the evidence. Every run becomes a session with steps, screenshots, logs, findings and optional video.
+Replay boots an application in a disposable, hermetic deployment, drives it in a real browser and an optional target shell with an agent, and records reproducible evidence. Every run becomes a session with derived verdicts, typed claims, scenarios, screenshots, logs and optional video.
 
 ## How it works
 
-Replay has two layers that share no process state:
+Replay has two layers:
 
 - **Target runtime** — `replay` builds, boots, resets, observes and destroys a *target*: an application behind one loopback URL, defined by `.replay/target.json` and files under `.replay/target/`.
-- **Verification web app** — stores named targets, runs a browser agent against one, and records each run as a session.
+- **Verification web app** — stores named targets, runs verifier sessions with browser and shell drivers, and records each run as a session. For `bootstrap`, `commit` and `pr` runs it uses the target runtime to build once per revision and allocate a fresh isolated target instance per direction.
 
 ```text
   .replay/target.json
           │
           ▼
-  ┌──────────────────┐     loopback URL     ┌─────────────────────┐
-  │  Target runtime  │ ───────────────────▶ │  Browser agent      │
-  │  replay build/up │                      │  Replay web app     │
-  │  reset/down      │ ◀─────────────────── │  target → session   │
-  └──────────────────┘   telemetry, reset    └─────────────────────┘
+  ┌──────────────────┐   fresh target per    ┌──────────────────────────┐
+  │  Target runtime  │ ────────────────────▶ │  Verifier session        │
+  │  build/up/reset  │ ◀──────────────────── │  browser + shell drivers │
+  └──────────────────┘   build, bind, clean   │  explorer → referee      │
+                                              │  evidence + scenarios    │
+                                              └──────────────────────────┘
 ```
+
+A target can also define an optional `.replay/target/verify.json` with allowed shell services and deterministic claims. The acting agent proposes findings with typed oracles; a referee replays each candidate from fresh target state and derives `passed`, `failed`, `blocked` or `inconclusive`.
 
 A target can be a single Dockerfile container or a full Docker Compose stack with a database, API, frontend, cache, worker or stubs. Modes switch services and environment variables over the same stack, so one target can run a `full` stack and a `mock` backend.
 
@@ -102,9 +105,9 @@ Source checkouts store sessions and traces under `<repo>/data`. Installed packag
 Start the app with `replay web` from an installed package, or `bun run web` from a source checkout. It listens on `http://127.0.0.1:4174` by default.
 
 1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenRouter or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
-2. Add a running target URL on **Targets**. A target can also store an absolute `repoRoot`; when it does, runs inspect the current feature branch, attach its bounded diff and let the agent read repository files with a bounded read-only tool.
-3. Start a run on **Agent**. The default instruction is `Verify the invariants for the feature branch.` A run can fan out into up to four exploration directions.
-4. Inspect the session: findings, steps, screenshots, page snapshots, console and network logs, optional video and Playwright trace. Sessions live under the data root.
+2. Add a running target URL on **Targets**, or store a target with an absolute `repoRoot` for fresh verification. For fresh targets, add optional `.replay/target/verify.json` with allowed shell services and deterministic claims.
+3. Start a run on **Agent**. Choose shared URL exploration, bootstrap or commit verification, and up to four exploration directions. Fresh verification builds the checked-out revision and gives every direction its own isolated target instance.
+4. Inspect the session: derived verdict, driver descriptors, fresh target binding, referee claim coverage and reproduction results, confirmed and quarantined findings with evidence links, shell steps, screenshots, page snapshots, console and network logs, optional video, Playwright trace and `scenario.json`. Sessions live under the data root.
 
 Browser runs need Chromium. When it is missing, `replay run` checks server health first. On an interactive local terminal it offers to install Chromium for the server's Playwright version. Non-interactive runs and remote servers exit with the exact install command.
 
@@ -117,20 +120,24 @@ replay run --url http://127.0.0.1:55861 \
   --instruction "Verify the invariants for the feature branch." \
   --directions 3 --wait --json
 
+replay run --target-root /path/to/repo --kind commit \
+  --instruction "Verify this commit." --directions 2 --wait --json
+
 replay list --json
 replay show <session-id> --json
 replay stop <session-id>
 replay health
 ```
 
-Use `--fast` to skip video and trace encoding. Use `--target-root DIR --target-instance NAME` to attach target telemetry to a session. `REPLAY_WEB_URL` overrides the server URL (default `http://127.0.0.1:4174`).
+Use `--fast` to skip video and trace encoding. Use `--target-root DIR --target-instance NAME` to attach target telemetry to a shared-URL session. Fresh verification flags include `--kind bootstrap|commit|pr|explore`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium|firefox|webkit` and `--shell|--no-shell`. `REPLAY_WEB_URL` overrides the server URL (default `http://127.0.0.1:4174`).
 
 ## Documentation
 
 | Document | What it covers |
 | --- | --- |
-| [Architecture](docs/architecture.md) | How the target runtime and web app fit together, and the trade-offs behind their design. |
-| [Technical reference](docs/technical-reference.md) | Manifest schema, CLI commands, HTTP API, providers, storage and limits. |
+| [Architecture](docs/architecture.md) | How the target runtime, drivers, referee and web app fit together, and the trade-offs behind their design. |
+| [Technical reference](docs/technical-reference.md) | Manifest schema, verification profile, CLI commands, HTTP API, providers, storage and limits. |
+| [Verifier v2 design](docs/design/verifier-v2.md) | Diagnosis, proposed verifier architecture, limits, fault model and phased plan. |
 | [Target skill](skills/replay-target/SKILL.md) | How an agent analyzes a repository and authors a target. |
 | [Development](DEVELOPMENT.md) | Local setup, skill installation and checks. |
 
