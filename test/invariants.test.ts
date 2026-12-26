@@ -1,12 +1,20 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assert } from "../src/manifest.ts";
+import { assert, parseManifest } from "../src/manifest.ts";
+import { parseAgentCheckpoint } from "../src/server/agent.ts";
 import { BrowserDriver } from "../src/server/browser.ts";
+import { targetPaths } from "../src/state.ts";
+import type { CaptureExecOptions, CaptureExecResult } from "../src/target.ts";
 import {
   BROWSER_ACTIONS,
   BROWSER_ENGINES,
+  SHELL_CALLS_MAX,
+  SHELL_OUTPUT_CHARS_MAX,
+  SHELL_TIMEOUT_DEFAULT_MS,
+  SHELL_TIMEOUT_MAX_MS,
+  SHELL_TOTAL_MS_MAX,
   assertBrowserAction,
   assertBrowserEngine,
   assertShellAction,
@@ -15,6 +23,12 @@ import {
   type BrowserCapability,
   type DriverLifecycleState,
 } from "../src/verifier/contracts.ts";
+import {
+  parseVerificationProfile,
+  readVerificationProfile,
+  VerificationProfileError,
+} from "../src/verifier/profile.ts";
+import { TargetShellDriver } from "../src/verifier/shell-driver.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-invariants-"));
 
@@ -106,6 +120,215 @@ describe("INV-DRIVER-2 lifecycle monotonicity", () => {
     expect(active.close()).toBe(true);
     expect(active.close()).toBe(false);
     expect(() => active.assertActive()).toThrow();
+  });
+});
+
+describe("INV-SHELL-1 profile service allowlist", () => {
+  const manifest = parseManifest({
+    version: 1,
+    id: "shell-fixture",
+    name: "Shell fixture",
+    build: {
+      kind: "dockerfile",
+      dockerfile: ".replay/target/Dockerfile",
+      context: ".",
+    },
+    entryPort: 8080,
+    health: { path: "/", expectStatus: 200 },
+    limits: { readyTimeoutMs: 1_000 },
+  });
+  const profile = parseVerificationProfile({
+    version: 1,
+    shell: {
+      enabled: true,
+      defaultService: "app",
+      allowedServices: ["app", "postgres"],
+    },
+  });
+
+  function makeDriver(
+    capture: (options: CaptureExecOptions) => Promise<CaptureExecResult>,
+  ): TargetShellDriver {
+    return new TargetShellDriver({
+      paths: targetPaths(tempRoot),
+      manifest,
+      instanceName: "agent",
+      profile,
+      artifactsDir: join(tempRoot, "shell-artifacts"),
+      capture: async (_paths, _manifest, _name, options) => capture(options),
+    });
+  }
+
+  test("rejects malformed or secret-bearing profiles", () => {
+    expect(parseVerificationProfile({ version: 1 }).shell.enabled).toBe(false);
+    expect(() => parseVerificationProfile({ version: 2 })).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: [] },
+      }),
+    ).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["app", "app"] },
+      }),
+    ).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, defaultService: "db", allowedServices: ["app"] },
+      }),
+    ).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["-bad"] },
+      }),
+    ).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["app"], password: "nope" },
+      }),
+    ).toThrow(VerificationProfileError);
+    expect(() =>
+      parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["app"] },
+        secretToken: "nope",
+      }),
+    ).toThrow(VerificationProfileError);
+  });
+
+  test("reads missing and valid profile files from a target root", () => {
+    const root = mkdtempSync(join(tmpdir(), "replay-profile-"));
+    expect(readVerificationProfile(root)).toBeNull();
+    mkdirSync(join(root, ".replay", "target"), { recursive: true });
+    const file = join(root, ".replay", "target", "verify.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ version: 1, shell: { enabled: true, allowedServices: ["app"] } }),
+    );
+    const loaded = readVerificationProfile(root);
+    expect(loaded?.shell.enabled).toBe(true);
+    expect(loaded?.shell.defaultService).toBe("app");
+    writeFileSync(file, "{bad json");
+    expect(() => readVerificationProfile(root)).toThrow(VerificationProfileError);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("executes only allowed services with bounded command and timeout", async () => {
+    const calls: CaptureExecOptions[] = [];
+    const driver = makeDriver(async (options) => {
+      calls.push(options);
+      return {
+        code: 0,
+        stdout: "healthy",
+        stderr: "",
+        timedOut: false,
+        truncated: false,
+        durationMs: 4,
+      };
+    });
+    expect(() => driver.execute("exec", { command: "true" }, 1)).toThrow();
+    driver.start();
+    const observation = await driver.execute(
+      "exec",
+      { command: "curl -fsS http://127.0.0.1:8080/healthz" },
+      1,
+    );
+    expect(observation.ok).toBe(true);
+    expect(observation.exitCode).toBe(0);
+    expect(observation.artifact).toBe("shell/shell-0001.txt");
+    expect(existsSync(join(tempRoot, "shell-artifacts", "shell", "shell-0001.txt"))).toBe(true);
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.service).toBe("app");
+    expect(calls[0]?.command).toEqual(["sh", "-c", "curl -fsS http://127.0.0.1:8080/healthz"]);
+    expect(calls[0]?.timeoutMs).toBe(SHELL_TIMEOUT_DEFAULT_MS);
+    expect(calls[0]?.outputCharsMax).toBe(SHELL_OUTPUT_CHARS_MAX);
+    const blocked = await driver.execute("exec", { command: "true", service: "host" }, 2);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain("not allowed");
+    expect(calls.length).toBe(1);
+    for (const bad of [
+      { command: "" },
+      { command: "x".repeat(2_001) },
+      { command: "echo \u0000" },
+      { command: "true", timeoutMs: 999 },
+      { command: "true", timeoutMs: 60_001 },
+      { command: "true", timeoutMs: 1.5 },
+    ]) {
+      const result = await driver.execute("exec", bad, 3);
+      expect(result.ok).toBe(false);
+    }
+    expect(calls.length).toBe(1);
+    const timedOutDriver = makeDriver(async () => ({
+      code: 124,
+      stdout: "partial",
+      stderr: "",
+      timedOut: true,
+      truncated: true,
+      durationMs: 60_000,
+    }));
+    timedOutDriver.start();
+    const timedOut = await timedOutDriver.execute("exec", { command: "sleep 30" }, 1);
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.timedOut).toBe(true);
+    expect(timedOut.truncated).toBe(true);
+    expect(timedOut.error).toContain("timed out");
+    await driver.close();
+    await driver.close();
+    expect(driver.lifecycleState()).toBe("closed");
+    expect(() => driver.execute("exec", { command: "true" }, 4)).toThrow();
+  });
+});
+
+describe("INV-BUDGET-1 and INV-BUDGET-2 shell budgets", () => {
+  function checkpoint(shellCalls: unknown, shellMs: unknown) {
+    return {
+      version: 1,
+      messages: [{ role: "user", content: "verify" }],
+      actions: 1,
+      sourceReads: 0,
+      shellCalls,
+      shellMs,
+      finish: null,
+    };
+  }
+
+  test("parses and preserves monotonic shell counters across checkpoints", () => {
+    let calls = 0;
+    let ms = 0;
+    for (let index = 0; index < 64; index += 1) {
+      const nextCalls = Number(checkpoint(calls, ms)["shellCalls"]);
+      const nextMs = Number(checkpoint(calls, ms)["shellMs"]);
+      expect(nextCalls).toBe(calls);
+      expect(nextMs).toBe(ms);
+      const parsed = parseAgentCheckpoint(checkpoint(calls, ms));
+      expect(parsed?.shellCalls).toBe(calls);
+      expect(parsed?.shellMs).toBe(ms);
+      const callStep = index % 3 === 0 ? 1 : 0;
+      const msStep = index % 5 === 0 ? 7_500 : 1_000;
+      calls = Math.min(SHELL_CALLS_MAX, calls + callStep);
+      ms = Math.min(SHELL_TOTAL_MS_MAX, ms + msStep);
+      expect(calls).toBeGreaterThanOrEqual(nextCalls);
+      expect(ms).toBeGreaterThanOrEqual(nextMs);
+    }
+  });
+
+  test("rejects counters outside bounds and defaults legacy checkpoints to zero", () => {
+    expect(parseAgentCheckpoint(checkpoint(undefined, undefined))?.shellCalls).toBe(0);
+    expect(parseAgentCheckpoint(checkpoint(undefined, undefined))?.shellMs).toBe(0);
+    for (const bad of [-1, 1.5, SHELL_CALLS_MAX + 1, "2", null]) {
+      expect(parseAgentCheckpoint(checkpoint(bad, 0))).toBeNull();
+    }
+    for (const bad of [-1, 1.5, SHELL_TOTAL_MS_MAX + 1, "2", null]) {
+      expect(parseAgentCheckpoint(checkpoint(0, bad))).toBeNull();
+    }
+    expect(parseAgentCheckpoint(checkpoint(SHELL_CALLS_MAX, SHELL_TOTAL_MS_MAX))).not.toBeNull();
+    expect(SHELL_TIMEOUT_DEFAULT_MS).toBeLessThanOrEqual(SHELL_TIMEOUT_MAX_MS);
+    expect(SHELL_CALLS_MAX * SHELL_TIMEOUT_MAX_MS).toBeGreaterThan(SHELL_TOTAL_MS_MAX);
   });
 });
 

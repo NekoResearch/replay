@@ -5,6 +5,9 @@ import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
 import { chromiumStatus } from "./chromium.ts";
+import { readManifest, targetPaths } from "../state.ts";
+import { TargetShellDriver } from "../verifier/shell-driver.ts";
+import { readVerificationProfile } from "../verifier/profile.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -657,6 +660,7 @@ export class SessionManager {
     if (active !== undefined) {
       active.browser = browser;
     }
+    emit("driver", { kind: "browser", descriptor: browser.descriptor });
     const snapshot = await browser.launch();
     assert(snapshot.url.length > 0, "initial snapshot must include URL");
     emit("initial_state", {
@@ -666,6 +670,35 @@ export class SessionManager {
       snapshot,
     });
     return { browser, snapshot };
+  }
+
+  private async launchShell(
+    id: string,
+    record: SessionRecord,
+    emit: (type: string, data: Record<string, unknown>) => void,
+  ): Promise<{ readonly driver: TargetShellDriver; readonly services: readonly string[] } | null> {
+    assert(id.length > 0, "shell session id must be set");
+    assert(record.targetRoot === null || record.targetRoot.length > 0, "target root must be valid");
+    if (record.targetRoot === null || record.targetInstance === null) {
+      return null;
+    }
+    const profile = readVerificationProfile(record.targetRoot);
+    if (profile === null || !profile.shell.enabled) {
+      return null;
+    }
+    const paths = targetPaths(record.targetRoot);
+    const manifest = readManifest(paths);
+    const driver = new TargetShellDriver({
+      paths,
+      manifest,
+      instanceName: record.targetInstance,
+      profile,
+      artifactsDir: this.store.artifactsDir(id),
+    });
+    driver.start();
+    emit("driver", { kind: "shell", descriptor: driver.descriptor });
+    assert(driver.lifecycleState() === "active", "shell driver must be active after start");
+    return { driver, services: profile.shell.allowedServices };
   }
 
   private async closeBrowser(browser: BrowserDriver | null): Promise<{
@@ -696,9 +729,17 @@ export class SessionManager {
     emit: (type: string, data: Record<string, unknown>) => void,
     state: RunState,
     browser: BrowserDriver | null,
+    shell: TargetShellDriver | null,
   ): Promise<void> {
     assert(id.length > 0, "finalize needs a session id");
     assert(state.stepCount >= 0, "final step count must be non-negative");
+    if (shell !== null) {
+      try {
+        await shell.close();
+      } catch {
+        state.error = state.error ?? "shell driver close failed";
+      }
+    }
     const closed = await this.closeBrowser(browser);
     state.error = state.error ?? closed.error;
     state.artifacts = { ...state.artifacts, ...closed.artifacts };
@@ -805,6 +846,7 @@ export class SessionManager {
     controller: AbortController,
   ): Promise<void> {
     let browser: BrowserDriver | null = null;
+    let shell: TargetShellDriver | null = null;
     const state: RunState = {
       status: "completed",
       verdict: "unknown",
@@ -832,6 +874,8 @@ export class SessionManager {
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
       }
+      const launchedShell = await this.launchShell(id, queued, emit);
+      shell = launchedShell?.driver ?? null;
       const result = await runAgent({
         sessionId: id,
         instruction: queued.instruction,
@@ -843,6 +887,8 @@ export class SessionManager {
         model: queued.model,
         signal: controller.signal,
         browser,
+        shell,
+        shellServices: launchedShell?.services ?? [],
         initialSnapshot: launched.snapshot,
         state: {
           load: () => this.store.readAgentState(id),
@@ -864,7 +910,7 @@ export class SessionManager {
         emit("error", { message: state.error });
       }
     } finally {
-      await this.finalizeRun(id, queued, emit, state, browser);
+      await this.finalizeRun(id, queued, emit, state, browser, shell);
     }
     assert(state.stepCount >= 0, "run state must stay valid");
   }

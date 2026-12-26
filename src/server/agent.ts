@@ -10,8 +10,13 @@ import { z } from "zod";
 import { assert } from "../manifest.ts";
 import { formatSnapshot } from "./browser.ts";
 import {
+  SHELL_CALLS_MAX,
+  SHELL_TIMEOUT_DEFAULT_MS,
+  SHELL_TIMEOUT_MAX_MS,
+  SHELL_TOTAL_MS_MAX,
   type BrowserCapability,
   type BrowserObservation,
+  type ShellCapability,
 } from "../verifier/contracts.ts";
 import { createLanguageModel, pricingForModel } from "./providers.ts";
 import { readSourceFile, SourceContextError } from "./source.ts";
@@ -41,6 +46,8 @@ export interface AgentCheckpoint {
   readonly messages: ModelMessage[];
   readonly actions: number;
   readonly sourceReads: number;
+  readonly shellCalls: number;
+  readonly shellMs: number;
   readonly finish: AgentResult | null;
 }
 
@@ -60,6 +67,8 @@ export interface AgentContext {
   readonly model: string;
   readonly signal: AbortSignal;
   readonly browser: BrowserCapability;
+  readonly shell: ShellCapability | null;
+  readonly shellServices?: readonly string[];
   readonly initialSnapshot: BrowserSnapshot;
   readonly state: AgentStateStore;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
@@ -103,6 +112,11 @@ const scrollSchema = z.object({
 const readFileSchema = z.object({
   path: z.string().describe("Path relative to the repository root"),
   offset: z.number().int().min(1).max(100000).optional(),
+});
+const shellSchema = z.object({
+  command: z.string().describe("Shell command to run inside an allowed target service"),
+  service: z.string().describe("Optional allowed target compose service").optional(),
+  timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
 });
 const findingSchema = z.object({
   title: z.string(),
@@ -148,9 +162,14 @@ function runTimeoutMs(): number {
   return value;
 }
 
-function systemPrompt(maxSteps: number, hasSource: boolean): string {
+function systemPrompt(
+  maxSteps: number,
+  hasSource: boolean,
+  hasShell: boolean,
+  shellServices: readonly string[],
+): string {
   const lines = [
-    "You are Replay, an autonomous end-to-end QA agent for web applications.",
+    "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
     "Use browser tools: snapshot, click, type, press, navigate, scroll, back.",
     "Use read_file only to inspect the attached source repository, and finish to end the session.",
@@ -168,12 +187,23 @@ function systemPrompt(maxSteps: number, hasSource: boolean): string {
     "- You must call finish before the action budget is exhausted. Reserve an action for finish.",
     "- Finish by calling the finish tool with status, summary and findings.",
   ];
+  if (hasShell) {
+    lines.push(
+      "- Use shell for bounded API, backend, database or CLI checks inside the target.",
+      "- Shell commands execute only inside the isolated target container, never on the host.",
+      `- You have at most ${SHELL_CALLS_MAX} shell calls and ` +
+        `${SHELL_TOTAL_MS_MAX / 1_000} seconds total shell execution.`,
+    );
+    if (shellServices.length > 0) {
+      lines.push(`- Allowed shell services: ${shellServices.join(", ")}.`);
+    }
+  }
   if (hasSource) {
     lines.push(
       "- Branch context describes changes on the current code branch.",
       "- Derive concrete invariants from the changed code, then verify every affected flow.",
       "- Use read_file to inspect files in the attached repository when the diff is not enough.",
-      "- Do not report a finding from code inspection alone; confirm it in the browser.",
+      "- Do not report a finding from code inspection alone; confirm it in the running app.",
     );
   }
   const prompt = lines.join("\n");
@@ -225,6 +255,16 @@ function buildUserPrompt(ctx: AgentContext): string {
   if (ctx.targetDescription !== null && ctx.targetDescription.trim().length > 0) {
     targetLines.push(`Target notes: ${truncate(ctx.targetDescription.trim(), 1_000)}`);
   }
+  const budgetLines = [
+    `You have ${ctx.maxSteps} browser actions and up to ${MAX_SOURCE_READS} source reads. ` +
+      "Begin testing and call finish when done.",
+  ];
+  if (ctx.shell !== null) {
+    budgetLines.push(
+      `Shell budget: ${SHELL_CALLS_MAX} calls and ${SHELL_TOTAL_MS_MAX / 1_000} seconds total. ` +
+        "Use shell for backend, API or database checks.",
+    );
+  }
   const prompt = [
     `Target application: ${ctx.targetUrl}`,
     ...targetLines,
@@ -236,15 +276,19 @@ function buildUserPrompt(ctx: AgentContext): string {
     "Initial page state:",
     initial,
     "",
-    `You have ${ctx.maxSteps} browser actions and up to ${MAX_SOURCE_READS} source reads. ` +
-      "Begin testing and call finish when done.",
+    ...budgetLines,
   ].join("\n");
   assert(prompt.includes(ctx.instruction), "user prompt must include instruction");
   assert(prompt.length <= MAX_USER_PROMPT_CHARS, "user prompt must stay bounded");
   return prompt;
 }
 
-function buildResumePrompt(ctx: AgentContext, actions: number): string {
+function buildResumePrompt(
+  ctx: AgentContext,
+  actions: number,
+  shellCalls: number,
+  shellMs: number,
+): string {
   const remaining = Math.max(0, ctx.maxSteps - actions);
   const sourceLines = ctx.source === null
     ? []
@@ -252,6 +296,9 @@ function buildResumePrompt(ctx: AgentContext, actions: number): string {
         `Branch under verification: ${ctx.source.branch} (${ctx.source.revision})`,
         `Changed files: ${ctx.source.changedFiles.length}`,
       ];
+  const shellLine = ctx.shell === null
+    ? []
+    : [`Shell used: ${shellCalls}/${SHELL_CALLS_MAX} calls, ${shellMs}/${SHELL_TOTAL_MS_MAX} ms.`];
   const prompt = [
     "The Replay server restarted and this session is resuming.",
     "Continue the same instruction using the current page state below.",
@@ -265,6 +312,7 @@ function buildResumePrompt(ctx: AgentContext, actions: number): string {
     formatSnapshot(ctx.initialSnapshot),
     "",
     `Budget used: ${actions}/${ctx.maxSteps}. Remaining actions: ${remaining}.`,
+    ...shellLine,
     "Call finish when done or blocked.",
   ].join("\n");
   assert(prompt.length > 0, "resume prompt must not be empty");
@@ -320,6 +368,20 @@ function parseCheckpointSourceReads(raw: unknown): number | null {
   return raw;
 }
 
+function parseCheckpointCounter(raw: unknown, key: string, max: number): number | null {
+  assert(key.length > 0, "checkpoint counter key must not be empty");
+  assert(max > 0, "checkpoint counter max must be positive");
+  if (raw === undefined) {
+    return 0;
+  }
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > max) {
+    return null;
+  }
+  assert(raw >= 0, `${key} must be non-negative`);
+  assert(raw <= max, `${key} must stay bounded`);
+  return raw;
+}
+
 export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(MAX_CHECKPOINT_MESSAGES > 0, "checkpoint message limit must be positive");
   if (!isRecord(raw) || raw["version"] !== 1) {
@@ -345,6 +407,14 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   }
   const sourceReads = parseCheckpointSourceReads(raw["sourceReads"]);
   if (sourceReads === null) {
+    return null;
+  }
+  const shellCalls = parseCheckpointCounter(raw["shellCalls"], "shell calls", SHELL_CALLS_MAX);
+  if (shellCalls === null) {
+    return null;
+  }
+  const shellMs = parseCheckpointCounter(raw["shellMs"], "shell ms", SHELL_TOTAL_MS_MAX);
+  if (shellMs === null) {
     return null;
   }
   let finish: AgentResult | null = null;
@@ -382,11 +452,15 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(actionCount >= 0, "checkpoint actions must be non-negative");
   assert(finish === null || finish.summary.length > 0, "checkpoint finish must have summary");
   assert(sourceReads >= 0 && sourceReads <= MAX_SOURCE_READS, "checkpoint reads bounded");
+  assert(shellCalls >= 0 && shellCalls <= SHELL_CALLS_MAX, "checkpoint shell calls bounded");
+  assert(shellMs >= 0 && shellMs <= SHELL_TOTAL_MS_MAX, "checkpoint shell ms bounded");
   return {
     version: 1,
     messages: messages as ModelMessage[],
     actions: actionCount,
     sourceReads,
+    shellCalls,
+    shellMs,
     finish,
   };
 }
@@ -401,6 +475,8 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   const serialized = JSON.stringify(candidate);
   assert(candidate.messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint message count");
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
+  assert(candidate.shellCalls >= 0 && candidate.shellCalls <= SHELL_CALLS_MAX, "shell calls");
+  assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
   assert(serialized.length <= MAX_CHECKPOINT_CHARS, "checkpoint must stay bounded");
   return candidate;
 }
@@ -571,6 +647,8 @@ function usageFromStep(
 interface RunState {
   readonly actions: { value: number };
   readonly sourceReads: { value: number };
+  readonly shellCalls: { value: number };
+  readonly shellMs: { value: number };
   finish: AgentResult | null;
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
@@ -612,6 +690,113 @@ function createBrowserTool(
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
       const budget = `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]`;
       return `${outcome.text}${budget}`;
+    },
+  });
+}
+
+function emitShellEvent(
+  ctx: AgentContext,
+  seq: number,
+  args: Record<string, unknown>,
+  observation: {
+    readonly ok: boolean;
+    readonly summary: string;
+    readonly error: string | null;
+    readonly durationMs: number;
+    readonly callId: string;
+    readonly service: string;
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+    readonly timedOut: boolean;
+    readonly truncated: boolean;
+    readonly artifact: string | null;
+  },
+): void {
+  assert(seq >= 1, "shell event sequence must be positive");
+  assert(observation.callId.length > 0, "shell event needs a call id");
+  ctx.onEvent("shell", {
+    seq,
+    tool: "shell",
+    action: "exec",
+    args: {
+      command: truncate(String(args["command"] ?? ""), 1_000),
+      service: observation.service,
+    },
+    ok: observation.ok,
+    summary: observation.summary,
+    error: observation.error,
+    durationMs: observation.durationMs,
+    callId: observation.callId,
+    service: observation.service,
+    exitCode: observation.exitCode,
+    timedOut: observation.timedOut,
+    truncated: observation.truncated,
+    stdoutPreview: truncate(observation.stdout, 1_000),
+    stderrPreview: truncate(observation.stderr, 1_000),
+    artifact: observation.artifact,
+  });
+}
+
+function shellBudgetText(state: RunState): string {
+  return (
+    `[Budget: ${state.shellCalls.value}/${SHELL_CALLS_MAX} shell calls, ` +
+    `${state.shellMs.value}/${SHELL_TOTAL_MS_MAX} ms; ` +
+    `${state.actions.value}/${state.ctx.maxSteps} browser actions used.]`
+  );
+}
+
+function createShellTool(state: RunState) {
+  assert(state.ctx.shell !== null, "shell tool requires a shell driver");
+  assert(state.ctx.maxSteps >= 1, "shell tool needs a valid browser budget");
+  return tool({
+    description:
+      "Run a bounded shell command inside an allowed target service for API, backend, CLI or " +
+      "database checks.",
+    inputSchema: shellSchema,
+    execute: async (input: unknown): Promise<string> => {
+      if (state.ctx.signal.aborted) {
+        throw new SessionStoppedError();
+      }
+      if (state.finish !== null) {
+        return "Session already finished.";
+      }
+      if (state.ctx.shell === null) {
+        return "Shell is not available for this target.";
+      }
+      const parsed = shellSchema.safeParse(input);
+      if (!parsed.success) {
+        return "Invalid shell arguments.";
+      }
+      if (state.shellCalls.value >= SHELL_CALLS_MAX) {
+        return `Shell call limit reached (${SHELL_CALLS_MAX}). Continue with browser verification.`;
+      }
+      const remainingMs = SHELL_TOTAL_MS_MAX - state.shellMs.value;
+      if (remainingMs <= 0) {
+        return "Shell time limit reached. Continue with browser verification.";
+      }
+      const requested = parsed.data.timeoutMs ?? SHELL_TIMEOUT_DEFAULT_MS;
+      const effectiveTimeout = Math.max(1_000, Math.min(requested, remainingMs));
+      const args: Record<string, unknown> = {
+        command: parsed.data.command,
+        timeoutMs: effectiveTimeout,
+      };
+      if (parsed.data.service !== undefined) {
+        args["service"] = parsed.data.service;
+      }
+      const seq = state.shellCalls.value + 1;
+      state.shellCalls.value = seq;
+      saveCheckpoint(state);
+      const observation = await state.ctx.shell.execute("exec", args, seq);
+      state.shellMs.value = Math.min(
+        SHELL_TOTAL_MS_MAX,
+        state.shellMs.value + Math.max(0, Math.round(observation.durationMs)),
+      );
+      emitShellEvent(state.ctx, seq, args, observation);
+      saveCheckpoint(state);
+      const body = `${observation.text}\n\n${shellBudgetText(state)}`;
+      assert(body.length <= MAX_TOOL_OUTPUT_CHARS + 1_000, "shell tool output must stay bounded");
+      return truncate(body, MAX_TOOL_OUTPUT_CHARS);
     },
   });
 }
@@ -702,7 +887,7 @@ function createReadFileTool(state: RunState) {
 function createTools(state: RunState) {
   assert(BROWSER_TOOLS.length === 7, "browser tool registry must stay complete");
   assert(state.ctx.maxSteps >= 1, "tool creation needs a positive budget");
-  return {
+  const baseTools = {
     snapshot: createBrowserTool(
       state,
       "snapshot",
@@ -748,6 +933,10 @@ function createTools(state: RunState) {
     read_file: createReadFileTool(state),
     finish: createFinishTool(state),
   };
+  if (state.ctx.shell === null) {
+    return baseTools;
+  }
+  return { ...baseTools, shell: createShellTool(state) };
 }
 
 function saveCheckpoint(state: RunState): void {
@@ -755,11 +944,15 @@ function saveCheckpoint(state: RunState): void {
   assert(state.actions.value >= 0, "checkpoint actions must be non-negative");
   assert(state.sourceReads.value >= 0, "source read count must be non-negative");
   assert(state.sourceReads.value <= MAX_SOURCE_READS, "source read count must be bounded");
+  assert(state.shellCalls.value >= 0 && state.shellCalls.value <= SHELL_CALLS_MAX, "shell calls");
+  assert(state.shellMs.value >= 0 && state.shellMs.value <= SHELL_TOTAL_MS_MAX, "shell ms");
   const checkpoint = boundCheckpoint({
     version: 1,
     messages: state.messages,
     actions: state.actions.value,
     sourceReads: state.sourceReads.value,
+    shellCalls: state.shellCalls.value,
+    shellMs: state.shellMs.value,
     finish: state.finish,
   });
   state.ctx.state.save(checkpoint);
@@ -775,7 +968,15 @@ function initialMessages(
   assert(checkpoint.actions >= 0, "checkpoint actions must be non-negative");
   return [
     ...checkpoint.messages,
-    { role: "user", content: buildResumePrompt(ctx, checkpoint.actions) },
+    {
+      role: "user",
+      content: buildResumePrompt(
+        ctx,
+        checkpoint.actions,
+        checkpoint.shellCalls,
+        checkpoint.shellMs,
+      ),
+    },
   ];
 }
 
@@ -801,7 +1002,12 @@ async function generateWithAgent(
   };
   const result = await generateText({
     model,
-    system: systemPrompt(ctx.maxSteps, ctx.source !== null),
+    system: systemPrompt(
+      ctx.maxSteps,
+      ctx.source !== null,
+      ctx.shell !== null,
+      ctx.shellServices ?? [],
+    ),
     messages: [...messages],
     tools,
     toolCallConcurrency: 1,
@@ -846,12 +1052,18 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   const runState: RunState = {
     actions: { value: checkpoint?.actions ?? 0 },
     sourceReads: { value: checkpoint?.sourceReads ?? 0 },
+    shellCalls: { value: checkpoint?.shellCalls ?? 0 },
+    shellMs: { value: checkpoint?.shellMs ?? 0 },
     finish: null,
     messages,
     ctx,
   };
   assert(runState.sourceReads.value >= 0, "resumed source reads must be non-negative");
   assert(runState.sourceReads.value <= MAX_SOURCE_READS, "resumed source reads bounded");
+  assert(runState.shellCalls.value >= 0, "resumed shell calls must be non-negative");
+  assert(runState.shellCalls.value <= SHELL_CALLS_MAX, "resumed shell calls bounded");
+  assert(runState.shellMs.value >= 0, "resumed shell ms must be non-negative");
+  assert(runState.shellMs.value <= SHELL_TOTAL_MS_MAX, "resumed shell ms bounded");
   const tools = createTools(runState);
   const model = createLanguageModel(ctx.model);
   const controller = new AbortController();

@@ -78,6 +78,13 @@ const MAX_PORT_ATTEMPTS = 5;
 const HEALTH_POLL_MS = 250;
 const PROBE_BODY_LIMIT_BYTES = 262_144;
 const EXEC_TIMEOUT_FLOOR_MS = 120_000;
+const SHELL_TIMEOUT_MIN_MS = 1_000;
+const SHELL_TIMEOUT_MAX_MS = 60_000;
+const SHELL_OUTPUT_CHARS_MAX = 16_000;
+const SHELL_ARGS_MAX = 64;
+const SHELL_ARG_CHARS_MAX = 4_000;
+const SHELL_GRACE_MS = 5_000;
+const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 
 function dockerArgs(args: readonly string[]): string[] {
   assert(args.length > 0, "docker args must not be empty");
@@ -1535,6 +1542,151 @@ export async function execInTarget(
     stream: "stdout",
   });
   return result.code;
+}
+
+export interface CaptureExecOptions {
+  readonly service: string | null;
+  readonly command: readonly string[];
+  readonly timeoutMs: number;
+  readonly outputCharsMax: number;
+}
+
+export interface CaptureExecResult {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly durationMs: number;
+}
+
+function assertCaptureExecOptions(options: CaptureExecOptions): void {
+  assert(options.command.length >= 1, "capture exec needs a command");
+  assert(options.command.length <= SHELL_ARGS_MAX, "capture exec argv must stay bounded");
+  for (const arg of options.command) {
+    assert(arg.length <= SHELL_ARG_CHARS_MAX, "capture exec argument must stay bounded");
+    assert(!arg.includes("\u0000"), "capture exec argument must not contain NUL");
+  }
+  assert(Number.isInteger(options.timeoutMs), "capture exec timeout must be an integer");
+  assert(
+    options.timeoutMs >= SHELL_TIMEOUT_MIN_MS && options.timeoutMs <= SHELL_TIMEOUT_MAX_MS,
+    "capture exec timeout out of range",
+  );
+  assert(Number.isInteger(options.outputCharsMax), "capture exec output limit must be an integer");
+  assert(
+    options.outputCharsMax >= 1 && options.outputCharsMax <= SHELL_OUTPUT_CHARS_MAX,
+    "capture exec output limit out of range",
+  );
+  if (options.service !== null) {
+    assert(SERVICE_PATTERN.test(options.service), "capture exec service name must be safe");
+  }
+}
+
+function clipStream(text: string, maxChars: number): string {
+  assert(maxChars >= 0, "clip budget must be non-negative");
+  if (text.length <= maxChars) {
+    return text;
+  }
+  if (maxChars === 0) {
+    return "";
+  }
+  const dropped = text.length - maxChars;
+  const marker = `\n...[truncated ${dropped} chars]\n`;
+  if (marker.length >= maxChars) {
+    return text.slice(0, maxChars);
+  }
+  const keep = maxChars - marker.length;
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  const clipped = `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
+  assert(clipped.length <= maxChars, "clipped stream must respect budget");
+  assert(clipped.length > 0, "clipped stream must not be empty when budget is positive");
+  return clipped;
+}
+
+function boundCaptureOutput(
+  stdout: string,
+  stderr: string,
+  limit: number,
+): { readonly stdout: string; readonly stderr: string; readonly truncated: boolean } {
+  assert(limit >= 1, "output limit must be positive");
+  assert(stdout.length >= 0, "stdout length must be non-negative");
+  if (stdout.length + stderr.length <= limit) {
+    return { stdout, stderr, truncated: false };
+  }
+  let stdoutBudget = Math.min(stdout.length, Math.floor(limit * 0.7));
+  let stderrBudget = Math.min(stderr.length, limit - stdoutBudget);
+  stdoutBudget = Math.min(stdout.length, limit - stderrBudget);
+  const boundedStdout = clipStream(stdout, stdoutBudget);
+  const boundedStderr = clipStream(stderr, stderrBudget);
+  assert(boundedStdout.length + boundedStderr.length <= limit, "bounded output must fit limit");
+  assert(boundedStdout.length + boundedStderr.length > 0 || limit === 0, "bounded output shape");
+  return { stdout: boundedStdout, stderr: boundedStderr, truncated: true };
+}
+
+function timeoutWrappedCommand(command: readonly string[], timeoutMs: number): string[] {
+  assert(command.length >= 1, "timeout wrapper needs a command");
+  assert(timeoutMs >= SHELL_TIMEOUT_MIN_MS, "timeout wrapper needs bounded time");
+  const seconds = Math.ceil(timeoutMs / 1_000);
+  return ["timeout", "--kill-after=2s", `${seconds}s`, ...command];
+}
+
+export async function captureInTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  options: CaptureExecOptions,
+): Promise<CaptureExecResult> {
+  assertCaptureExecOptions(options);
+  assert(paths.root.length > 0, "capture exec needs a target root");
+  assert(name.length > 0, "capture exec needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  const wrapped = timeoutWrappedCommand(options.command, options.timeoutMs);
+  let cmd: string[];
+  let env: Record<string, string> | undefined;
+  if (state.mode === "container") {
+    if (state.containerName === null) {
+      throw new TargetError(`instance ${name} has no container`);
+    }
+    cmd = dockerArgs(["exec", state.containerName, ...wrapped]);
+  } else {
+    if (manifest.build.kind !== "compose") {
+      throw new TargetError(`instance ${name} is compose but manifest is not compose`);
+    }
+    if (options.service === null) {
+      throw new TargetError("exec against a compose target needs an allowed service");
+    }
+    const composeFile = resolve(paths.root, manifest.build.file);
+    const project = state.projectName ?? "";
+    const profiles = modeProfilesById(manifest, state.targetMode);
+    env = {
+      ...manifest.env,
+      ...modeEnvById(manifest, state.targetMode),
+      TARGET_ENTRY_PORT: String(state.entryPort),
+      TARGET_INSTANCE: state.name,
+    };
+    const subArgs = ["exec", "-T", options.service, ...wrapped];
+    cmd = dockerArgs(composeArgs(composeFile, project, profiles, subArgs));
+  }
+  const result = await runCapture(cmd, {
+    timeoutMs: options.timeoutMs + SHELL_GRACE_MS,
+    env,
+  });
+  const timedOut = result.timedOut || result.code === 124 || result.code === 137;
+  const bounded = boundCaptureOutput(result.stdout, result.stderr, options.outputCharsMax);
+  assert(bounded.stdout.length + bounded.stderr.length <= options.outputCharsMax, "output cap");
+  assert(result.durationMs >= 0, "capture exec duration must be non-negative");
+  return {
+    code: result.code,
+    stdout: bounded.stdout,
+    stderr: bounded.stderr,
+    timedOut,
+    truncated: bounded.truncated || result.stdout.includes("...[truncated "),
+    durationMs: Math.round(result.durationMs),
+  };
 }
 
 export function loadPaths(root: string): TargetPaths {
