@@ -1,0 +1,207 @@
+import { assert } from "../manifest.ts";
+import type { BrowserSnapshot } from "../server/types.ts";
+
+export const BROWSER_ENGINES = ["chromium", "firefox", "webkit"] as const;
+export type BrowserEngine = (typeof BROWSER_ENGINES)[number];
+
+export const BROWSER_ACTIONS = [
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "navigate",
+  "scroll",
+  "back",
+] as const;
+export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
+
+export const SHELL_ACTIONS = ["exec"] as const;
+export type ShellActionName = (typeof SHELL_ACTIONS)[number];
+
+export const DRIVER_KINDS = ["browser", "shell"] as const;
+export type DriverKind = (typeof DRIVER_KINDS)[number];
+
+export const DRIVER_LIFECYCLE_STATES = ["created", "active", "closed"] as const;
+export type DriverLifecycleState = (typeof DRIVER_LIFECYCLE_STATES)[number];
+
+export interface DriverDescriptor {
+  readonly id: string;
+  readonly kind: DriverKind;
+  readonly version: string;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+export interface DriverObservation {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly text: string;
+  readonly durationMs: number;
+}
+
+export interface BrowserToolArtifacts {
+  readonly video: string | null;
+  readonly trace: string | null;
+}
+
+export interface BrowserObservation extends DriverObservation {
+  readonly screenshot: string | null;
+  readonly snapshot: BrowserSnapshot | null;
+}
+
+export interface BrowserCapability {
+  readonly descriptor: DriverDescriptor;
+  launch(): Promise<BrowserSnapshot>;
+  execute(
+    name: string,
+    args: Record<string, unknown>,
+    stepSeq: number,
+  ): Promise<BrowserObservation>;
+  close(): Promise<BrowserToolArtifacts>;
+  blockedCount(): number;
+  errorCount(): number;
+  lifecycleState(): DriverLifecycleState;
+}
+
+export interface ShellObservation extends DriverObservation {
+  readonly callId: string;
+  readonly service: string;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly artifact: string | null;
+}
+
+export interface ShellCapability {
+  readonly descriptor: DriverDescriptor;
+  execute(
+    action: string,
+    args: Record<string, unknown>,
+    callSeq: number,
+  ): Promise<ShellObservation>;
+  close(): Promise<void>;
+  lifecycleState(): DriverLifecycleState;
+}
+
+export interface DriverSet {
+  readonly browser: BrowserCapability | null;
+  readonly shell: ShellCapability | null;
+}
+
+export class DriverLifecycle {
+  private state: DriverLifecycleState = "created";
+
+  get current(): DriverLifecycleState {
+    assert(DRIVER_LIFECYCLE_STATES.includes(this.state), "driver lifecycle state must be valid");
+    return this.state;
+  }
+
+  activate(): void {
+    assert(this.state === "created", "driver can only activate from created state");
+    assert(DRIVER_LIFECYCLE_STATES.includes("active"), "active state must be declared");
+    this.state = "active";
+  }
+
+  close(): boolean {
+    if (this.state === "closed") {
+      assert(this.current === "closed", "closed driver lifecycle must agree");
+      return false;
+    }
+    assert(this.transitionAllowed(this.state, "closed"), "driver close transition must be legal");
+    assert(this.current === this.state, "driver lifecycle must remain consistent");
+    this.state = "closed";
+    return true;
+  }
+
+  assertActive(): void {
+    assert(this.state === "active", "driver must be active");
+    assert(this.current === "active", "driver lifecycle current must agree");
+  }
+
+  transitionAllowed(from: DriverLifecycleState, to: DriverLifecycleState): boolean {
+    assert(DRIVER_LIFECYCLE_STATES.includes(from), "source lifecycle state must be valid");
+    assert(DRIVER_LIFECYCLE_STATES.includes(to), "target lifecycle state must be valid");
+    if (from === "created") {
+      return to === "active" || to === "closed";
+    }
+    if (from === "active") {
+      return to === "closed";
+    }
+    return false;
+  }
+}
+
+const DESCRIPTOR_ID_PATTERN = /^[a-z0-9][a-z0-9_.:-]{0,79}$/;
+const DESCRIPTOR_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/;
+const MAX_DESCRIPTOR_METADATA_KEYS = 16;
+const MAX_DESCRIPTOR_VALUE_CHARS = 200;
+
+function assertDescriptorMetadata(metadata: Readonly<Record<string, string>>): void {
+  const entries = Object.entries(metadata);
+  assert(entries.length <= MAX_DESCRIPTOR_METADATA_KEYS, "descriptor metadata must stay bounded");
+  for (const [key, value] of entries) {
+    assert(DESCRIPTOR_ID_PATTERN.test(key), "descriptor metadata key must be simple");
+    assert(value.length <= MAX_DESCRIPTOR_VALUE_CHARS, "descriptor metadata value must be bounded");
+  }
+}
+
+export function createDriverDescriptor(
+  id: string,
+  kind: DriverKind,
+  version: string,
+  metadata: Readonly<Record<string, string>> = {},
+): DriverDescriptor {
+  assert(DESCRIPTOR_ID_PATTERN.test(id), "driver descriptor id must be valid");
+  assert(DRIVER_KINDS.includes(kind), "driver descriptor kind must be valid");
+  assert(DESCRIPTOR_VERSION_PATTERN.test(version), "driver descriptor version must be valid");
+  assertDescriptorMetadata(metadata);
+  const descriptor: DriverDescriptor = { id, kind, version, metadata: { ...metadata } };
+  assert(descriptor.id === id, "descriptor id must round-trip");
+  assert(descriptor.kind === kind, "descriptor kind must round-trip");
+  return descriptor;
+}
+
+export function createBrowserDescriptor(
+  engine: BrowserEngine,
+  version: string,
+): DriverDescriptor {
+  assert(BROWSER_ENGINES.includes(engine), "browser engine must be declared");
+  assert(version.length > 0, "browser driver version must not be empty");
+  const descriptor = createDriverDescriptor(
+    `playwright:${engine}`,
+    "browser",
+    version,
+    { engine, provider: "playwright" },
+  );
+  assert(descriptor.metadata["engine"] === engine, "browser descriptor must record engine");
+  return descriptor;
+}
+
+export function assertBrowserEngine(value: unknown): BrowserEngine {
+  if (typeof value !== "string" || !BROWSER_ENGINES.includes(value as BrowserEngine)) {
+    throw new Error(`browser engine must be one of ${BROWSER_ENGINES.join(", ")}`);
+  }
+  assert(BROWSER_ENGINES.includes(value as BrowserEngine), "browser engine must be valid");
+  assert(value.length > 0, "browser engine must be non-empty");
+  return value as BrowserEngine;
+}
+
+export function assertBrowserAction(value: unknown): BrowserActionName {
+  if (typeof value !== "string" || !BROWSER_ACTIONS.includes(value as BrowserActionName)) {
+    throw new Error(`unknown browser action`);
+  }
+  assert(BROWSER_ACTIONS.includes(value as BrowserActionName), "browser action must be declared");
+  assert(value.length > 0, "browser action must be non-empty");
+  return value as BrowserActionName;
+}
+
+export function assertShellAction(value: unknown): ShellActionName {
+  if (typeof value !== "string" || !SHELL_ACTIONS.includes(value as ShellActionName)) {
+    throw new Error("unknown shell action");
+  }
+  assert(SHELL_ACTIONS.includes(value as ShellActionName), "shell action must be declared");
+  assert(value.length > 0, "shell action must be non-empty");
+  return value as ShellActionName;
+}

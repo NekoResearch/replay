@@ -8,7 +8,11 @@ import {
 } from "ai";
 import { z } from "zod";
 import { assert } from "../manifest.ts";
-import { formatSnapshot, type BrowserDriver, type BrowserToolOutcome } from "./browser.ts";
+import { formatSnapshot } from "./browser.ts";
+import {
+  type BrowserCapability,
+  type BrowserObservation,
+} from "../verifier/contracts.ts";
 import { createLanguageModel, pricingForModel } from "./providers.ts";
 import { readSourceFile, SourceContextError } from "./source.ts";
 import type {
@@ -55,7 +59,7 @@ export interface AgentContext {
   readonly maxSteps: number;
   readonly model: string;
   readonly signal: AbortSignal;
-  readonly browser: BrowserDriver;
+  readonly browser: BrowserCapability;
   readonly initialSnapshot: BrowserSnapshot;
   readonly state: AgentStateStore;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
@@ -458,7 +462,7 @@ function emitStep(
   seq: number,
   toolName: string,
   args: Record<string, unknown>,
-  outcome: BrowserToolOutcome,
+  outcome: BrowserObservation,
 ): void {
   assert(seq >= 1, "step sequence must be positive");
   assert(toolName.length > 0, "step tool name must not be empty");
