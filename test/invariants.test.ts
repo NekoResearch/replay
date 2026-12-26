@@ -36,6 +36,10 @@ import {
   VerificationProfileError,
 } from "../src/verifier/profile.ts";
 import {
+  buildVerificationPlan,
+  serializePlan,
+} from "../src/verifier/planner.ts";
+import {
   createScenarioRecorder,
   parseScenarioStep,
   recordScenarioStep,
@@ -304,6 +308,151 @@ describe("INV-SHELL-1 profile service allowlist", () => {
     await driver.close();
     expect(driver.lifecycleState()).toBe("closed");
     expect(() => driver.execute("exec", { command: "true" }, 4)).toThrow();
+  });
+});
+
+describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
+  test("parses roles, reset, flows and gaps without secret values", () => {
+    const profile = parseVerificationProfile({
+      version: 1,
+      shell: { enabled: true, allowedServices: ["app"] },
+      roles: [
+        {
+          id: "admin",
+          description: "Local admin",
+          username_env: "VERIFY_ADMIN_USER",
+          password_env: "VERIFY_ADMIN_PASSWORD",
+        },
+      ],
+      reset: { strategy: "fresh" },
+      flows: ["login", "create bookmark"],
+      gaps: ["email stub"],
+      claims: [
+        {
+          id: "health",
+          title: "Health check",
+          required: true,
+          steps: [],
+          oracle: { kind: "shell_exit_zero", command: "true" },
+        },
+      ],
+    });
+    expect(profile.roles.length).toBe(1);
+    expect(profile.roles[0]?.passwordEnv).toBe("VERIFY_ADMIN_PASSWORD");
+    expect(profile.reset.strategy).toBe("fresh");
+    expect(profile.flows).toEqual(["login", "create bookmark"]);
+    expect(profile.gaps).toEqual(["email stub"]);
+    for (const bad of [
+      { version: 1, roles: [{ id: "admin", password: "plain" }] },
+      { version: 1, roles: [{ id: "admin", password_env: "lowercase" }] },
+      { version: 1, roles: [{ id: "admin" }, { id: "admin" }] },
+      { version: 1, reset: { strategy: "snapshot" } },
+      { version: 1, reset: { strategy: "fresh", extra: true } },
+      { version: 1, flows: [""] },
+      { version: 1, gaps: ["x".repeat(501)] },
+      { version: 1, roles: "admin" },
+      { version: 1, flows: "login" },
+    ]) {
+      expect(() => parseVerificationProfile(bad)).toThrow(VerificationProfileError);
+    }
+  });
+
+  test("selects impacted claims plus smoke and falls back safely", () => {
+    const profile = parseVerificationProfile({
+      version: 1,
+      shell: { enabled: true, allowedServices: ["app"] },
+      claims: [
+        {
+          id: "smoke-health",
+          title: "Health smoke check",
+          steps: [],
+          oracle: { kind: "shell_exit_zero", command: "true" },
+        },
+        {
+          id: "bookmark-save",
+          title: "Save a bookmark",
+          steps: [],
+          oracle: { kind: "text_present", text: "bookmark" },
+        },
+        {
+          id: "profile-edit",
+          title: "Edit user profile",
+          required: false,
+          steps: [],
+          oracle: { kind: "text_present", text: "profile" },
+        },
+      ],
+    });
+    const impacted = buildVerificationPlan({
+      profile,
+      kind: "commit",
+      revision: "abc123",
+      base: "main",
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: ["bookmarks/views/bookmarks.py"],
+    });
+    expect(impacted.impactedClaims).toEqual(["bookmark-save"]);
+    expect(impacted.selectedClaimIds).toEqual(["smoke-health", "bookmark-save"]);
+    expect(impacted.selectionReason).toContain("impact map");
+    const fallback = buildVerificationPlan({
+      profile,
+      kind: "pr",
+      revision: "abc123",
+      base: "main",
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: ["static/unrelated.css"],
+    });
+    expect(fallback.selectedClaimIds).toEqual(["smoke-health"]);
+    expect(fallback.impactedClaims).toEqual([]);
+    const noSmokeProfile = parseVerificationProfile({
+      version: 1,
+      claims: [
+        {
+          id: "bookmark-save",
+          title: "Save a bookmark",
+          steps: [],
+          oracle: { kind: "text_present", text: "bookmark" },
+        },
+        {
+          id: "profile-edit",
+          title: "Edit user profile",
+          steps: [],
+          oracle: { kind: "text_present", text: "profile" },
+        },
+      ],
+    });
+    const safeFallback = buildVerificationPlan({
+      profile: noSmokeProfile,
+      kind: "commit",
+      revision: "abc123",
+      base: "main",
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: ["static/unrelated.css"],
+    });
+    expect(safeFallback.selectedClaimIds).toEqual(["bookmark-save", "profile-edit"]);
+    expect(safeFallback.selectionReason).toContain("full-smoke fallback");
+    const bootstrap = buildVerificationPlan({
+      profile,
+      kind: "bootstrap",
+      revision: "abc123",
+      base: null,
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: [],
+      manifestGaps: ["mock mode missing"],
+    });
+    expect(bootstrap.selectedClaimIds).toEqual([
+      "smoke-health",
+      "bookmark-save",
+      "profile-edit",
+    ]);
+    expect(bootstrap.gaps).toContain("mock mode missing");
+    const text = serializePlan(bootstrap);
+    expect(JSON.parse(text).selectionReason).toBe(bootstrap.selectionReason);
+    expect(text.length).toBeLessThanOrEqual(200_000);
   });
 });
 

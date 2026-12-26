@@ -57,6 +57,8 @@ export interface SessionArtifacts {
   readonly trace: string | null;
   readonly telemetry: string | null;
   readonly scenario?: string | null;
+  readonly plan?: string | null;
+  readonly report?: string | null;
 }
 
 export interface SessionUsage {

@@ -53,6 +53,7 @@ export interface RefereeOptions {
   readonly legacyFindings: readonly Finding[];
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
+  readonly claimIds?: readonly string[] | null;
   readonly signal: AbortSignal;
 }
 
@@ -750,7 +751,14 @@ async function evaluateAllClaims(
   budget: { exhausted: boolean },
 ): Promise<ClaimOutcome[]> {
   const outcomes: ClaimOutcome[] = [];
-  for (const claim of options.profile?.claims ?? []) {
+  const allClaims = options.profile?.claims ?? [];
+  const selected = options.claimIds === undefined || options.claimIds === null
+    ? null
+    : new Set(options.claimIds);
+  const claims = selected === null
+    ? allClaims
+    : allClaims.filter((claim) => selected.has(claim.id));
+  for (const claim of claims) {
     if (options.signal.aborted) {
       throw new Error("session stopped");
     }

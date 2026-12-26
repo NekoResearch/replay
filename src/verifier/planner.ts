@@ -1,0 +1,237 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { assert } from "../manifest.ts";
+import type { VerificationKind } from "../server/types.ts";
+import type { VerificationClaim, VerificationProfile } from "./profile.ts";
+
+export interface PlanInput {
+  readonly profile: VerificationProfile | null;
+  readonly kind: VerificationKind;
+  readonly revision: string | null;
+  readonly base: string | null;
+  readonly targetMode: string | null;
+  readonly freshTargets: boolean;
+  readonly changedFiles: readonly string[];
+  readonly manifestGaps?: readonly string[];
+}
+
+export interface VerificationPlan {
+  readonly version: 1;
+  readonly kind: VerificationKind;
+  readonly revision: string | null;
+  readonly base: string | null;
+  readonly targetMode: string | null;
+  readonly freshTargets: boolean;
+  readonly changedFiles: readonly string[];
+  readonly requiredClaimIds: readonly string[];
+  readonly optionalClaimIds: readonly string[];
+  readonly selectedClaimIds: readonly string[];
+  readonly impactedClaims: readonly string[];
+  readonly flows: readonly string[];
+  readonly gaps: readonly string[];
+  readonly shellServices: readonly string[];
+  readonly roles: readonly VerificationProfile["roles"][number][];
+  readonly selectionReason: string;
+}
+
+const COMMON_TOKENS = new Set([
+  "src",
+  "app",
+  "lib",
+  "test",
+  "tests",
+  "spec",
+  "specs",
+  "index",
+  "main",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "py",
+  "go",
+  "rs",
+  "md",
+  "json",
+  "yaml",
+  "yml",
+  "css",
+  "html",
+  "view",
+  "views",
+  "server",
+  "client",
+  "components",
+  "utils",
+]);
+const TOKEN_PATTERN = /[a-z][a-z0-9]{2,}/g;
+const SMOKE_PATTERN = /(smoke|health|startup|boot|login|home)/i;
+const MAX_GAPS = 100;
+const MAX_GAP_CHARS = 500;
+const MAX_PLAN_FILE_CHARS = 200_000;
+
+function fileTokens(path: string): string[] {
+  assert(path.length > 0, "changed file path must not be empty");
+  const tokens: string[] = [];
+  for (const match of path.toLowerCase().matchAll(TOKEN_PATTERN)) {
+    const token = match[0];
+    if (!COMMON_TOKENS.has(token) && !tokens.includes(token)) {
+      tokens.push(token);
+    }
+    if (tokens.length >= 16) {
+      break;
+    }
+  }
+  return tokens;
+}
+
+function claimText(claim: VerificationClaim): string {
+  const payload = {
+    id: claim.id,
+    title: claim.title,
+    steps: claim.steps,
+    oracle: claim.oracle,
+  };
+  const text = JSON.stringify(payload).toLowerCase();
+  assert(text.length <= 20_000, "claim search text must stay bounded");
+  return text;
+}
+
+function impactedClaimIds(
+  claims: readonly VerificationClaim[],
+  changedFiles: readonly string[],
+): string[] {
+  assert(changedFiles.length <= 30, "changed file list must stay bounded");
+  const tokens: string[] = [];
+  for (const file of changedFiles) {
+    for (const token of fileTokens(file)) {
+      if (!tokens.includes(token)) {
+        tokens.push(token);
+      }
+    }
+  }
+  const impacted: string[] = [];
+  for (const claim of claims) {
+    if (tokens.length === 0) {
+      break;
+    }
+    const haystack = claimText(claim);
+    const matched = tokens.some((token) => {
+      const singular = token.endsWith("s") ? token.slice(0, -1) : token;
+      return haystack.includes(token) || (singular.length >= 3 && haystack.includes(singular));
+    });
+    if (matched) {
+      impacted.push(claim.id);
+    }
+  }
+  assert(impacted.length <= claims.length, "impacted claims cannot exceed claims");
+  return impacted;
+}
+
+function dedupeBounded(items: readonly string[], max: number, maxChars: number): string[] {
+  assert(max > 0 && maxChars > 0, "dedupe bounds must be positive");
+  const output: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > maxChars || output.includes(trimmed)) {
+      continue;
+    }
+    output.push(trimmed);
+    if (output.length >= max) {
+      break;
+    }
+  }
+  return output;
+}
+
+function selectClaims(
+  profile: VerificationProfile | null,
+  input: PlanInput,
+  impacted: readonly string[],
+): { readonly ids: string[]; readonly reason: string } {
+  const claims = profile?.claims ?? [];
+  const allIds = claims.map((claim) => claim.id);
+  if (input.kind !== "commit" && input.kind !== "pr") {
+    return { ids: allIds, reason: "bootstrap/explore evaluates every declared claim" };
+  }
+  if (input.changedFiles.length === 0) {
+    return { ids: allIds, reason: "no changed files detected; full-smoke fallback" };
+  }
+  const selected = new Set(impacted);
+  for (const claim of claims) {
+    if (claim.required && SMOKE_PATTERN.test(`${claim.id} ${claim.title}`)) {
+      selected.add(claim.id);
+    }
+  }
+  const requiredIds = claims.filter((claim) => claim.required).map((claim) => claim.id);
+  const requiredSelected = requiredIds.filter((id) => selected.has(id));
+  if (requiredSelected.length === 0 && requiredIds.length > 0) {
+    return {
+      ids: requiredIds,
+      reason: "no required claim impacted; safe full-smoke fallback",
+    };
+  }
+  if (selected.size === 0) {
+    return { ids: allIds, reason: "no impacted claims; evaluate full plan" };
+  }
+  return {
+    ids: allIds.filter((id) => selected.has(id)),
+    reason: `impact map matched ${impacted.length} claim(s) plus required smoke claims`,
+  };
+}
+
+export function buildVerificationPlan(input: PlanInput): VerificationPlan {
+  assert(input.changedFiles.length <= 30, "plan changed files must stay bounded");
+  const claims = input.profile?.claims ?? [];
+  const requiredClaimIds = claims.filter((claim) => claim.required).map((claim) => claim.id);
+  const optionalClaimIds = claims.filter((claim) => !claim.required).map((claim) => claim.id);
+  const impactedClaims = impactedClaimIds(claims, input.changedFiles);
+  const selected = selectClaims(input.profile, input, impactedClaims);
+  const gaps = dedupeBounded(
+    [...(input.profile?.gaps ?? []), ...(input.manifestGaps ?? [])],
+    MAX_GAPS,
+    MAX_GAP_CHARS,
+  );
+  const plan: VerificationPlan = {
+    version: 1,
+    kind: input.kind,
+    revision: input.revision,
+    base: input.base,
+    targetMode: input.targetMode,
+    freshTargets: input.freshTargets,
+    changedFiles: dedupeBounded(input.changedFiles, 30, 400),
+    requiredClaimIds,
+    optionalClaimIds,
+    selectedClaimIds: selected.ids,
+    impactedClaims,
+    flows: dedupeBounded(input.profile?.flows ?? [], 200, MAX_GAP_CHARS),
+    gaps,
+    shellServices: [...(input.profile?.shell.allowedServices ?? [])],
+    roles: [...(input.profile?.roles ?? [])],
+    selectionReason: selected.reason,
+  };
+  assert(plan.version === 1, "plan version must be 1");
+  assert(plan.selectedClaimIds.length <= 200, "selected claims must stay bounded");
+  assert(plan.selectionReason.length > 0, "plan must explain claim selection");
+  return plan;
+}
+
+export function serializePlan(plan: VerificationPlan): string {
+  assert(plan.version === 1, "plan version must be 1");
+  const text = `${JSON.stringify(plan, null, 2)}\n`;
+  assert(text.length <= MAX_PLAN_FILE_CHARS, "plan artifact must stay bounded");
+  assert(text.endsWith("\n"), "plan artifact must end with newline");
+  return text;
+}
+
+export function writeVerificationPlan(
+  artifactsDir: string,
+  plan: VerificationPlan,
+): string {
+  assert(artifactsDir.length > 0, "plan write needs an artifacts dir");
+  const file = join(artifactsDir, "plan.json");
+  const text = serializePlan(plan);
+  writeFileSync(file, text);
+  assert(text.length > 0, "written plan must not be empty");
+  return "plan.json";
+}

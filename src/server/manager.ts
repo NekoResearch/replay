@@ -22,6 +22,10 @@ import {
   type ParsedVerificationRequest,
 } from "../verifier/verification-request.ts";
 import {
+  buildVerificationPlan,
+  writeVerificationPlan,
+} from "../verifier/planner.ts";
+import {
   runAgent,
   SessionStoppedError,
   type AgentCheckpoint,
@@ -56,6 +60,7 @@ const MAX_STEPS_DEFAULT = 40;
 const MAX_STEPS_LIMIT = 60;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
+const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
 const DIRECTION_LENSES = [
   {
     label: "Primary flows",
@@ -606,7 +611,14 @@ function createQueuedRecords(
       finishedAt: null,
       durationMs: null,
       stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null, scenario: null },
+      artifacts: {
+        video: null,
+        trace: null,
+        telemetry: null,
+        scenario: null,
+        plan: null,
+        report: null,
+      },
       usage: emptyUsage(),
     };
     sessions.push(record);
@@ -1097,7 +1109,14 @@ export class SessionManager {
       referee: null,
       error: null,
       stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null, scenario: null },
+      artifacts: {
+        video: null,
+        trace: null,
+        telemetry: null,
+        scenario: null,
+        plan: null,
+        report: null,
+      },
       usage: emptyUsage(),
     };
     const existing = this.store.readEvents(id);
@@ -1133,6 +1152,20 @@ export class SessionManager {
       const profile = record.targetRoot === null
         ? null
         : readVerificationProfile(record.targetRoot);
+      const freshCtx = this.freshContexts.get(id);
+      const plan = buildVerificationPlan({
+        profile,
+        kind: record.verification?.kind ?? "explore",
+        revision: record.verification?.revision ?? null,
+        base: record.verification?.base ?? null,
+        targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
+        freshTargets: record.verification?.freshTargets ?? false,
+        changedFiles: record.source?.changedFiles ?? [],
+        manifestGaps: freshCtx?.manifest.gaps ?? [],
+      });
+      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
+      state.artifacts = { ...state.artifacts, plan: planArtifact };
+      emit("plan", { plan });
       const launchedShell = await this.launchShell(id, record, profile, emit);
       shell = launchedShell?.driver ?? null;
       const result = await runAgent({
@@ -1174,6 +1207,7 @@ export class SessionManager {
         legacyFindings: result.findings,
         detectors,
         budgetExhausted: result.budgetExhausted,
+        claimIds: plan.selectedClaimIds,
         signal: controller.signal,
       });
       state.verdict = referee.verdict;
@@ -1181,7 +1215,18 @@ export class SessionManager {
       state.findings = referee.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
-      state.artifacts = { ...state.artifacts, scenario: "scenario.json" };
+      const reportText = `${JSON.stringify({
+        version: 1,
+        sessionId: id,
+        plan,
+        referee: referee.report,
+        findings: referee.findings,
+        quarantinedFindings: referee.quarantinedFindings,
+        scenario: "scenario.json",
+      }, null, 2)}\n`;
+      assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
+      state.artifacts = { ...state.artifacts, scenario: "scenario.json", report: "report.json" };
       emit("referee", { report: referee.report, summary: referee.summary });
       emit("result", {
         status: state.verdict,

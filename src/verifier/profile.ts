@@ -29,19 +29,42 @@ export interface VerificationClaim {
   readonly oracle: OracleSpec;
 }
 
+export interface VerificationRole {
+  readonly id: string;
+  readonly description: string | null;
+  readonly usernameEnv: string | null;
+  readonly passwordEnv: string | null;
+}
+
+export interface ResetProfile {
+  readonly strategy: "fresh";
+}
+
 export interface VerificationProfile {
   readonly version: 1;
   readonly shell: ShellProfile;
   readonly claims: readonly VerificationClaim[];
+  readonly roles: readonly VerificationRole[];
+  readonly reset: ResetProfile;
+  readonly flows: readonly string[];
+  readonly gaps: readonly string[];
 }
 
-const PROFILE_KEYS = new Set(["version", "shell", "claims"]);
+const PROFILE_KEYS = new Set(["version", "shell", "claims", "roles", "reset", "flows", "gaps"]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
 const CLAIM_KEYS = new Set(["id", "title", "required", "steps", "oracle"]);
+const ROLE_KEYS = new Set(["id", "description", "username_env", "password_env"]);
+const RESET_KEYS = new Set(["strategy"]);
 const MAX_PROFILE_BYTES = 65_536;
 const MAX_SERVICES = 16;
 const MAX_CLAIMS = 200;
+const MAX_ROLES = 16;
+const MAX_FLOWS = 200;
+const MAX_GAPS = 100;
+const MAX_TEXT_CHARS = 500;
 const CLAIM_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ROLE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
 
@@ -61,7 +84,7 @@ function assertNoSecretKeys(value: unknown, path: string, depth = 0): void {
     return;
   }
   for (const [key, child] of Object.entries(value)) {
-    if (SECRET_KEY_PATTERN.test(key)) {
+    if (SECRET_KEY_PATTERN.test(key) && !key.endsWith("_env")) {
       throw new VerificationProfileError(`${path}.${key} must not embed secrets`);
     }
     assertNoSecretKeys(child, `${path}.${key}`, depth + 1);
@@ -207,6 +230,94 @@ function parseClaims(raw: unknown): VerificationClaim[] {
   return claims;
 }
 
+function parseEnvReference(raw: unknown, label: string): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string" || !ENV_PATTERN.test(raw)) {
+    throw new VerificationProfileError(`${label} must be an environment variable name`);
+  }
+  return raw;
+}
+
+function parseRoles(raw: unknown): VerificationRole[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_ROLES) {
+    throw new VerificationProfileError(`roles must be an array of at most ${MAX_ROLES} entries`);
+  }
+  const roles: VerificationRole[] = [];
+  const ids = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      throw new VerificationProfileError("roles entries must be objects");
+    }
+    for (const key of Object.keys(item)) {
+      if (!ROLE_KEYS.has(key)) {
+        throw new VerificationProfileError(`role: unknown key "${key}"`);
+      }
+    }
+    const id = item["id"];
+    if (typeof id !== "string" || !ROLE_ID_PATTERN.test(id) || ids.has(id)) {
+      throw new VerificationProfileError("role id must be unique and safe");
+    }
+    const description = item["description"];
+    if (description !== undefined && description !== null) {
+      if (typeof description !== "string" || description.length === 0 ||
+        description.length > MAX_TEXT_CHARS) {
+        throw new VerificationProfileError("role description must be bounded");
+      }
+    }
+    ids.add(id);
+    roles.push({
+      id,
+      description: typeof description === "string" ? description : null,
+      usernameEnv: parseEnvReference(item["username_env"], "role username_env"),
+      passwordEnv: parseEnvReference(item["password_env"], "role password_env"),
+    });
+  }
+  assert(roles.length <= MAX_ROLES, "roles must stay bounded");
+  assert(ids.size === roles.length, "role ids must be unique");
+  return roles;
+}
+
+function parseReset(raw: unknown): ResetProfile {
+  if (raw === undefined) {
+    return { strategy: "fresh" };
+  }
+  if (!isRecord(raw)) {
+    throw new VerificationProfileError("reset must be an object");
+  }
+  for (const key of Object.keys(raw)) {
+    if (!RESET_KEYS.has(key)) {
+      throw new VerificationProfileError(`reset: unknown key "${key}"`);
+    }
+  }
+  if (raw["strategy"] !== "fresh") {
+    throw new VerificationProfileError('reset.strategy must be "fresh"');
+  }
+  return { strategy: "fresh" };
+}
+
+function parseTextList(raw: unknown, label: string, max: number): string[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw) || raw.length > max) {
+    throw new VerificationProfileError(`${label} must be an array of at most ${max} entries`);
+  }
+  const items: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.trim().length === 0 || item.length > MAX_TEXT_CHARS) {
+      throw new VerificationProfileError(`${label} entries must be bounded non-empty strings`);
+    }
+    items.push(item.trim());
+  }
+  assert(items.length <= max, `${label} count must stay bounded`);
+  return items;
+}
+
 export function parseVerificationProfile(raw: unknown): VerificationProfile {
   if (!isRecord(raw)) {
     throw new VerificationProfileError("verification profile must be a JSON object");
@@ -222,10 +333,16 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
   }
   const shell = parseShellProfile(raw["shell"]);
   const claims = parseClaims(raw["claims"]);
-  const profile: VerificationProfile = { version: 1, shell, claims };
+  const roles = parseRoles(raw["roles"]);
+  const reset = parseReset(raw["reset"]);
+  const flows = parseTextList(raw["flows"], "flows", MAX_FLOWS);
+  const gaps = parseTextList(raw["gaps"], "gaps", MAX_GAPS);
+  const profile: VerificationProfile = { version: 1, shell, claims, roles, reset, flows, gaps };
   assert(profile.version === 1, "profile version must stay 1");
   assert(profile.shell.enabled || profile.shell.defaultService === null, "disabled shell default");
   assert(profile.claims.length <= MAX_CLAIMS, "profile claims must stay bounded");
+  assert(profile.roles.length <= MAX_ROLES, "profile roles must stay bounded");
+  assert(profile.reset.strategy === "fresh", "profile reset must be fresh");
   return profile;
 }
 
