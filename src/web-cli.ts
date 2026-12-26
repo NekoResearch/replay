@@ -315,6 +315,26 @@ async function commandShow(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+export function runExitCode(sessions: readonly SessionRow[]): number {
+  assert(Array.isArray(sessions), "run exit code needs sessions");
+  if (sessions.length === 0) {
+    return 5;
+  }
+  if (sessions.every((session) => session.status === "completed" && session.verdict === "passed")) {
+    return 0;
+  }
+  if (sessions.some((session) => session.verdict === "failed")) {
+    return 1;
+  }
+  if (sessions.some((session) => session.verdict === "blocked")) {
+    return 3;
+  }
+  if (sessions.some((session) => session.status !== "completed")) {
+    return 5;
+  }
+  return 4;
+}
+
 function parseVerificationFlags(args: readonly string[]): Record<string, unknown> | null {
   const kind = flagValue(args, "--kind");
   const revision = flagValue(args, "--revision");
@@ -419,9 +439,7 @@ async function commandRun(args: readonly string[]): Promise<number> {
   } else {
     printSessionsHuman(final);
   }
-  return final.every((session) => session.status === "completed" && session.verdict === "passed")
-    ? 0
-    : 1;
+  return runExitCode(final);
 }
 
 async function commandStop(args: readonly string[]): Promise<number> {

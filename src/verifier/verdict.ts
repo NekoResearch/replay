@@ -28,7 +28,7 @@ export interface CandidateOutcome {
   readonly candidateId: string;
   readonly title: string;
   readonly severity: FindingSeverity;
-  readonly outcome: "confirmed" | "quarantined";
+  readonly outcome: "confirmed" | "quarantined" | "passed";
   readonly attempts: number;
   readonly reproduced: number;
   readonly reason: string;

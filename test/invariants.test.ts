@@ -35,6 +35,14 @@ import {
   type DriverLifecycleState,
 } from "../src/verifier/contracts.ts";
 import {
+  createRegressionScenario,
+  loadRegressions,
+  REGRESSION_SELECTED_MAX,
+  saveRegressions,
+  upsertRegressions,
+} from "../src/verifier/regressions.ts";
+import { runExitCode } from "../src/web-cli.ts";
+import {
   parseVerificationProfile,
   readVerificationProfile,
   VerificationProfileError,
@@ -462,6 +470,121 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     const text = serializePlan(bootstrap);
     expect(JSON.parse(text).selectionReason).toBe(bootstrap.selectionReason);
     expect(text.length).toBeLessThanOrEqual(200_000);
+  });
+});
+
+describe("INV-PR-1 regression pack selection and CLI exit codes", () => {
+  test("persists deterministic regression scenarios and selects by impact", () => {
+    const root = mkdtempSync(join(tmpdir(), "replay-regressions-"));
+    const input = {
+      title: "Bookmark is not saved",
+      severity: "blocker" as const,
+      expected: "bookmark appears",
+      actual: "bookmark missing",
+      steps: [],
+      oracle: parseOracle({ kind: "text_present", text: "BUG_MARKER" }),
+      sourceSessionId: "s-test-12345678",
+      lastRevision: "abc123",
+    };
+    const scenario = createRegressionScenario(input);
+    expect(scenario.id).toMatch(/^reg-[0-9a-f]{12}$/);
+    expect(createRegressionScenario(input).id).toBe(scenario.id);
+    expect(loadRegressions(root)).toEqual([]);
+    upsertRegressions(root, [scenario]);
+    expect(loadRegressions(root)).toEqual([scenario]);
+    const profile = parseVerificationProfile({
+      version: 1,
+      claims: [
+        {
+          id: "health-smoke",
+          title: "Health smoke",
+          steps: [],
+          oracle: { kind: "shell_exit_zero", command: "true" },
+        },
+      ],
+    });
+    const selected = buildVerificationPlan({
+      profile,
+      kind: "commit",
+      revision: "abc123",
+      base: "main",
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: ["bookmarks/models.py"],
+      regressionScenarios: [scenario],
+    });
+    expect(selected.availableRegressionIds).toEqual([scenario.id]);
+    expect(selected.selectedRegressionIds).toEqual([scenario.id]);
+    const skipped = buildVerificationPlan({
+      profile: parseVerificationProfile({
+        version: 1,
+        claims: [
+          {
+            id: "health-smoke",
+            title: "Health smoke",
+            steps: [],
+            oracle: { kind: "shell_exit_zero", command: "true" },
+          },
+        ],
+      }),
+      kind: "commit",
+      revision: "abc123",
+      base: "main",
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: ["payments/stripe.py"],
+      regressionScenarios: [scenario],
+    });
+    expect(skipped.impactedRegressions).toEqual([]);
+    expect(skipped.selectedRegressionIds).toEqual([]);
+    const allIn = buildVerificationPlan({
+      profile: null,
+      kind: "bootstrap",
+      revision: "abc123",
+      base: null,
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: [],
+      regressionScenarios: Array.from({ length: 20 }, (_, index) =>
+        createRegressionScenario({ ...input, title: `Regression ${index}` })
+      ),
+    });
+    expect(allIn.selectedRegressionIds.length).toBe(REGRESSION_SELECTED_MAX);
+    saveRegressions(root, []);
+    expect(loadRegressions(root)).toEqual([]);
+    const capped = Array.from({ length: 205 }, (_, index) =>
+      createRegressionScenario({ ...input, title: `Cap ${index}` })
+    );
+    saveRegressions(root, capped);
+    expect(loadRegressions(root).length).toBeLessThanOrEqual(200);
+    expect(() =>
+      createRegressionScenario({ ...input, sourceSessionId: "bad" })
+    ).toThrow();
+    expect(() =>
+      createRegressionScenario({ ...input, oracle: { kind: "bogus" } as never })
+    ).toThrow();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("computes deterministic exit codes across verdicts", () => {
+    const session = (status: string, verdict: string) => ({
+      id: "s-test-12345678",
+      status,
+      verdict,
+    });
+    expect(runExitCode([session("completed", "passed")])).toBe(0);
+    expect(runExitCode([session("completed", "failed")])).toBe(1);
+    expect(runExitCode([session("completed", "blocked")])).toBe(3);
+    expect(runExitCode([session("completed", "inconclusive")])).toBe(4);
+    expect(runExitCode([session("completed", "unknown")])).toBe(4);
+    expect(runExitCode([session("stopped", "unknown")])).toBe(5);
+    expect(runExitCode([])).toBe(5);
+    expect(
+      runExitCode([session("completed", "passed"), session("completed", "blocked")]),
+    ).toBe(3);
+    expect(
+      runExitCode([session("completed", "blocked"), session("completed", "failed")]),
+    ).toBe(1);
   });
 });
 

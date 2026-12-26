@@ -3,6 +3,10 @@ import { join } from "node:path";
 import { assert } from "../manifest.ts";
 import type { VerificationKind } from "../server/types.ts";
 import type { VerificationClaim, VerificationProfile } from "./profile.ts";
+import {
+  REGRESSION_SELECTED_MAX,
+  type RegressionScenario,
+} from "./regressions.ts";
 
 export interface PlanInput {
   readonly profile: VerificationProfile | null;
@@ -13,6 +17,7 @@ export interface PlanInput {
   readonly freshTargets: boolean;
   readonly changedFiles: readonly string[];
   readonly manifestGaps?: readonly string[];
+  readonly regressionScenarios?: readonly RegressionScenario[];
 }
 
 export interface VerificationPlan {
@@ -27,6 +32,9 @@ export interface VerificationPlan {
   readonly optionalClaimIds: readonly string[];
   readonly selectedClaimIds: readonly string[];
   readonly impactedClaims: readonly string[];
+  readonly availableRegressionIds: readonly string[];
+  readonly selectedRegressionIds: readonly string[];
+  readonly impactedRegressions: readonly string[];
   readonly flows: readonly string[];
   readonly gaps: readonly string[];
   readonly shellServices: readonly string[];
@@ -97,10 +105,7 @@ function claimText(claim: VerificationClaim): string {
   return text;
 }
 
-function impactedClaimIds(
-  claims: readonly VerificationClaim[],
-  changedFiles: readonly string[],
-): string[] {
+function tokensForFiles(changedFiles: readonly string[]): string[] {
   assert(changedFiles.length <= 30, "changed file list must stay bounded");
   const tokens: string[] = [];
   for (const file of changedFiles) {
@@ -110,22 +115,81 @@ function impactedClaimIds(
       }
     }
   }
+  return tokens;
+}
+
+function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
+  return tokens.some((token) => {
+    const singular = token.endsWith("s") ? token.slice(0, -1) : token;
+    return haystack.includes(token) || (singular.length >= 3 && haystack.includes(singular));
+  });
+}
+
+function impactedClaimIds(
+  claims: readonly VerificationClaim[],
+  changedFiles: readonly string[],
+): string[] {
+  const tokens = tokensForFiles(changedFiles);
   const impacted: string[] = [];
   for (const claim of claims) {
     if (tokens.length === 0) {
       break;
     }
-    const haystack = claimText(claim);
-    const matched = tokens.some((token) => {
-      const singular = token.endsWith("s") ? token.slice(0, -1) : token;
-      return haystack.includes(token) || (singular.length >= 3 && haystack.includes(singular));
-    });
-    if (matched) {
+    if (matchesTokens(claimText(claim), tokens)) {
       impacted.push(claim.id);
     }
   }
   assert(impacted.length <= claims.length, "impacted claims cannot exceed claims");
   return impacted;
+}
+
+function regressionText(scenario: RegressionScenario): string {
+  const text = JSON.stringify({
+    id: scenario.id,
+    title: scenario.title,
+    expected: scenario.expected,
+    actual: scenario.actual,
+    steps: scenario.steps,
+    oracle: scenario.oracle,
+  }).toLowerCase();
+  assert(text.length <= 20_000, "regression search text must stay bounded");
+  return text;
+}
+
+function impactedRegressionIds(
+  scenarios: readonly RegressionScenario[],
+  changedFiles: readonly string[],
+): string[] {
+  const tokens = tokensForFiles(changedFiles);
+  if (tokens.length === 0) {
+    return [];
+  }
+  const impacted: string[] = [];
+  for (const scenario of scenarios) {
+    if (matchesTokens(regressionText(scenario), tokens)) {
+      impacted.push(scenario.id);
+    }
+  }
+  return impacted;
+}
+
+function selectRegressions(
+  scenarios: readonly RegressionScenario[],
+  input: PlanInput,
+  impacted: readonly string[],
+  tokens: readonly string[],
+): string[] {
+  const all = scenarios.map((scenario) => scenario.id);
+  if (scenarios.length === 0) {
+    return [];
+  }
+  if (input.kind !== "commit" && input.kind !== "pr") {
+    return all.slice(-REGRESSION_SELECTED_MAX);
+  }
+  if (input.changedFiles.length === 0 || tokens.length === 0) {
+    return all.slice(-REGRESSION_SELECTED_MAX);
+  }
+  return impacted.slice(0, REGRESSION_SELECTED_MAX);
 }
 
 function dedupeBounded(items: readonly string[], max: number, maxChars: number): string[] {
@@ -183,15 +247,27 @@ function selectClaims(
 export function buildVerificationPlan(input: PlanInput): VerificationPlan {
   assert(input.changedFiles.length <= 30, "plan changed files must stay bounded");
   const claims = input.profile?.claims ?? [];
+  const regressions = input.regressionScenarios ?? [];
   const requiredClaimIds = claims.filter((claim) => claim.required).map((claim) => claim.id);
   const optionalClaimIds = claims.filter((claim) => !claim.required).map((claim) => claim.id);
   const impactedClaims = impactedClaimIds(claims, input.changedFiles);
   const selected = selectClaims(input.profile, input, impactedClaims);
+  const tokens = tokensForFiles(input.changedFiles);
+  const impactedRegressions = impactedRegressionIds(regressions, input.changedFiles);
+  const selectedRegressionIds = selectRegressions(
+    regressions,
+    input,
+    impactedRegressions,
+    tokens,
+  );
   const gaps = dedupeBounded(
     [...(input.profile?.gaps ?? []), ...(input.manifestGaps ?? [])],
     MAX_GAPS,
     MAX_GAP_CHARS,
   );
+  const regressionNote = selectedRegressionIds.length > 0
+    ? `; ${selectedRegressionIds.length} regression scenario(s) selected`
+    : "";
   const plan: VerificationPlan = {
     version: 1,
     kind: input.kind,
@@ -204,14 +280,18 @@ export function buildVerificationPlan(input: PlanInput): VerificationPlan {
     optionalClaimIds,
     selectedClaimIds: selected.ids,
     impactedClaims,
+    availableRegressionIds: regressions.map((scenario) => scenario.id),
+    selectedRegressionIds,
+    impactedRegressions,
     flows: dedupeBounded(input.profile?.flows ?? [], 200, MAX_GAP_CHARS),
     gaps,
     shellServices: [...(input.profile?.shell.allowedServices ?? [])],
     roles: [...(input.profile?.roles ?? [])],
-    selectionReason: selected.reason,
+    selectionReason: `${selected.reason}${regressionNote}`,
   };
   assert(plan.version === 1, "plan version must be 1");
   assert(plan.selectedClaimIds.length <= 200, "selected claims must stay bounded");
+  assert(plan.selectedRegressionIds.length <= REGRESSION_SELECTED_MAX, "selected regressions");
   assert(plan.selectionReason.length > 0, "plan must explain claim selection");
   return plan;
 }

@@ -26,6 +26,12 @@ import {
   writeVerificationPlan,
 } from "../verifier/planner.ts";
 import {
+  createRegressionScenario,
+  loadRegressions,
+  upsertRegressions,
+  type RegressionScenario,
+} from "../verifier/regressions.ts";
+import {
   runAgent,
   SessionStoppedError,
   type AgentCheckpoint,
@@ -629,6 +635,48 @@ function createQueuedRecords(
   return sessions;
 }
 
+function persistConfirmedRegressions(
+  root: string,
+  sessionId: string,
+  candidates: AgentResult["candidates"],
+  scenario: AgentResult["scenario"],
+  findings: readonly Finding[],
+  verdict: SessionVerdict,
+  revision: string | null,
+): void {
+  assert(root.length > 0, "regression persistence needs a target root");
+  const incoming: RegressionScenario[] = [];
+  for (const finding of findings) {
+    if (finding.id === undefined) {
+      continue;
+    }
+    const candidate = candidates.find((item) => item.id === finding.id);
+    if (candidate === undefined) {
+      continue;
+    }
+    try {
+      incoming.push(
+        createRegressionScenario({
+          title: candidate.title,
+          severity: candidate.severity,
+          expected: candidate.expected,
+          actual: candidate.actual,
+          steps: scenario.slice(0, candidate.stepCount),
+          oracle: candidate.oracle,
+          sourceSessionId: sessionId,
+          lastRevision: revision,
+          verdictAtCapture: verdict,
+        }),
+      );
+    } catch {
+      continue;
+    }
+  }
+  if (incoming.length > 0) {
+    upsertRegressions(root, incoming);
+  }
+}
+
 export class SessionManager {
   private readonly store: SessionStore;
   private readonly targets: TargetStore;
@@ -1157,6 +1205,9 @@ export class SessionManager {
         ? null
         : readVerificationProfile(record.targetRoot);
       const freshCtx = this.freshContexts.get(id);
+      const regressions = record.targetRoot === null
+        ? []
+        : loadRegressions(record.targetRoot);
       const plan = buildVerificationPlan({
         profile,
         kind: record.verification?.kind ?? "explore",
@@ -1166,7 +1217,11 @@ export class SessionManager {
         freshTargets: record.verification?.freshTargets ?? false,
         changedFiles: record.source?.changedFiles ?? [],
         manifestGaps: freshCtx?.manifest.gaps ?? [],
+        regressionScenarios: regressions,
       });
+      const selectedRegressions = regressions.filter((scenario) =>
+        plan.selectedRegressionIds.includes(scenario.id)
+      );
       const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
       state.artifacts = { ...state.artifacts, plan: planArtifact };
       emit("plan", { plan });
@@ -1222,6 +1277,7 @@ export class SessionManager {
         detectors,
         budgetExhausted: result.budgetExhausted,
         claimIds: plan.selectedClaimIds,
+        regressionScenarios: selectedRegressions,
         signal: controller.signal,
       });
       state.verdict = referee.verdict;
@@ -1229,6 +1285,21 @@ export class SessionManager {
       state.findings = referee.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
+      if (record.targetRoot !== null && referee.findings.length > 0) {
+        try {
+          persistConfirmedRegressions(
+            record.targetRoot,
+            id,
+            result.candidates,
+            result.scenario,
+            referee.findings,
+            referee.verdict,
+            record.targetBinding?.revision ?? record.verification?.revision ?? null,
+          );
+        } catch (caught) {
+          state.error = state.error ?? `regression persistence failed: ${messageOf(caught)}`;
+        }
+      }
       const reportText = `${JSON.stringify({
         version: 1,
         sessionId: id,
@@ -1250,6 +1321,7 @@ export class SessionManager {
           overflow: result.stateGraph.overflow,
         },
         selectedClaims: plan.selectedClaimIds,
+        selectedRegressionIds: plan.selectedRegressionIds,
         claims: referee.report.claims,
         detectorIssues: referee.report.detectorIssues,
         coverageMet: referee.report.coverageMet,

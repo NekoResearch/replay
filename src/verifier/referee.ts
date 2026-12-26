@@ -26,6 +26,10 @@ import {
   type ShellOracleResult,
 } from "./oracle.ts";
 import type { VerificationClaim, VerificationProfile } from "./profile.ts";
+import {
+  REGRESSION_SELECTED_MAX,
+  type RegressionScenario,
+} from "./regressions.ts";
 import { SCENARIO_STEPS_MAX, type ScenarioStep } from "./scenario.ts";
 import { TargetShellDriver } from "./shell-driver.ts";
 import {
@@ -54,6 +58,7 @@ export interface RefereeOptions {
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
   readonly claimIds?: readonly string[] | null;
+  readonly regressionScenarios?: readonly RegressionScenario[] | null;
   readonly signal: AbortSignal;
 }
 
@@ -558,18 +563,25 @@ function detectorCandidates(
 }
 
 interface CandidateEvaluation {
-  readonly finding: Finding;
+  readonly finding: Finding | null;
   readonly outcome: CandidateOutcome;
+}
+
+interface CandidateTask {
+  readonly candidate: CandidateFinding;
+  readonly steps: readonly ScenarioStep[];
+  readonly regression: boolean;
 }
 
 async function evaluateCandidate(
   options: RefereeOptions,
   context: TargetContext | null,
   profile: VerificationProfile | null,
-  candidate: CandidateFinding,
+  task: CandidateTask,
   deadline: number,
   budget: { exhausted: boolean },
 ): Promise<CandidateEvaluation> {
+  const candidate = task.candidate;
   const base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual"> = {
     id: candidate.id,
     title: candidate.title,
@@ -577,13 +589,13 @@ async function evaluateCandidate(
     expected: candidate.expected,
     actual: candidate.actual,
   };
-  const steps = options.scenario.slice(0, candidate.stepCount);
+  const steps = task.steps;
   const stepsText = scenarioStepsText(steps);
-  const evidencePaths = relevantEvidencePaths(steps, candidate.stepCount, []);
+  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
   if (context === null) {
     return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
   }
-  if (options.scenarioOverflow) {
+  if (options.scenarioOverflow && !task.regression) {
     return quarantined(
       base,
       stepsText,
@@ -596,15 +608,18 @@ async function evaluateCandidate(
   }
   let attempts = 0;
   let reproduced = 0;
+  let blockedOrError = false;
   let lastReason = "oracle did not match";
   const extraEvidence: string[] = [];
   for (let attempt = 0; attempt < MAX_REPRO_ATTEMPTS; attempt += 1) {
     if (options.signal.aborted) {
+      blockedOrError = true;
       lastReason = "session stopped";
       break;
     }
     if (performance.now() > deadline) {
       budget.exhausted = true;
+      blockedOrError = true;
       lastReason = "referee time budget exhausted";
       break;
     }
@@ -623,11 +638,14 @@ async function evaluateCandidate(
       reproduced += 1;
       break;
     }
+    if (run.outcome === "blocked" || run.outcome === "error") {
+      blockedOrError = true;
+    }
     if (run.outcome === "blocked") {
       lastReason = `blocked: ${run.reason}`;
     }
   }
-  const allEvidence = relevantEvidencePaths(steps, candidate.stepCount, extraEvidence);
+  const allEvidence = relevantEvidencePaths(steps, steps.length, extraEvidence);
   const hashed = hashEvidence(options.artifactsDir, allEvidence);
   if (reproduced > 0) {
     const reproduction = {
@@ -654,6 +672,19 @@ async function evaluateCandidate(
         reason: lastReason,
       },
     };
+  }
+  if (task.regression && !blockedOrError && attempts > 0) {
+    const outcome: CandidateOutcome = {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "passed",
+      attempts,
+      reproduced,
+      reason: lastReason,
+    };
+    assert(outcome.outcome === "passed", "regression miss must be reported as passed");
+    return { finding: null, outcome };
   }
   const quarantinedFinding = buildQuarantined(
     base,
@@ -780,16 +811,17 @@ async function evaluateAllClaims(
 
 function skipRemainingCandidates(
   options: RefereeOptions,
-  candidates: readonly CandidateFinding[],
+  tasks: readonly CandidateTask[],
   start: number,
   results: CandidateEvaluation[],
 ): void {
-  assert(start >= 0 && start <= candidates.length, "candidate skip index out of range");
-  for (let index = start; index < candidates.length; index += 1) {
-    const candidate = candidates[index];
-    if (candidate === undefined) {
+  assert(start >= 0 && start <= tasks.length, "candidate skip index out of range");
+  for (let index = start; index < tasks.length; index += 1) {
+    const task = tasks[index];
+    if (task === undefined) {
       continue;
     }
+    const candidate = task.candidate;
     results.push(
       quarantined(
         {
@@ -799,8 +831,8 @@ function skipRemainingCandidates(
           expected: candidate.expected,
           actual: candidate.actual,
         },
-        scenarioStepsText(options.scenario.slice(0, candidate.stepCount)),
-        relevantEvidencePaths(options.scenario, candidate.stepCount, []),
+        scenarioStepsText(task.steps),
+        relevantEvidencePaths(task.steps, task.steps.length, []),
         options,
         0,
         0,
@@ -812,30 +844,63 @@ function skipRemainingCandidates(
 
 async function evaluateAllCandidates(
   evidence: EvidenceContext,
-  candidates: readonly CandidateFinding[],
+  tasks: readonly CandidateTask[],
 ): Promise<CandidateEvaluation[]> {
   const results: CandidateEvaluation[] = [];
-  for (let index = 0; index < candidates.length; index += 1) {
+  for (let index = 0; index < tasks.length; index += 1) {
     if (performance.now() > evidence.deadline) {
       evidence.budget.exhausted = true;
-      skipRemainingCandidates(evidence.options, candidates, index, results);
+      skipRemainingCandidates(evidence.options, tasks, index, results);
       break;
     }
-    const candidate = candidates[index];
-    if (candidate === undefined) {
+    const task = tasks[index];
+    if (task === undefined) {
       continue;
     }
     const evaluation = await evaluateCandidate(
       evidence.options,
       evidence.context,
       evidence.profile,
-      candidate,
+      task,
       evidence.deadline,
       evidence.budget,
     );
     results.push(evaluation);
   }
   return results;
+}
+
+function buildCandidateTasks(
+  options: RefereeOptions,
+  normalCandidates: readonly CandidateFinding[],
+): CandidateTask[] {
+  const tasks: CandidateTask[] = normalCandidates.map((candidate) => ({
+    candidate,
+    steps: options.scenario.slice(0, candidate.stepCount),
+    regression: false,
+  }));
+  const regressions = options.regressionScenarios ?? [];
+  const maxTasks = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
+  for (const regression of regressions) {
+    if (tasks.length >= maxTasks) {
+      break;
+    }
+    tasks.push({
+      candidate: {
+        id: regression.id,
+        title: `Regression: ${regression.title}`,
+        severity: regression.severity,
+        expected: regression.expected,
+        actual: regression.actual,
+        oracle: regression.oracle,
+        stepCount: regression.steps.length,
+      },
+      steps: regression.steps,
+      regression: true,
+    });
+  }
+  assert(tasks.length <= maxTasks, "candidate task list must stay bounded");
+  return tasks;
 }
 
 function mergeLegacyFindings(
@@ -876,15 +941,26 @@ interface RefereeAssembly {
   readonly candidateEvaluations: readonly CandidateEvaluation[];
 }
 
+function findingList(
+  evaluations: readonly CandidateEvaluation[],
+  outcome: "confirmed" | "quarantined",
+): Finding[] {
+  assert(outcome === "confirmed" || outcome === "quarantined", "finding list outcome valid");
+  const findings: Finding[] = [];
+  for (const evaluation of evaluations) {
+    if (evaluation.outcome.outcome === outcome && evaluation.finding !== null) {
+      findings.push(evaluation.finding);
+    }
+  }
+  assert(findings.length <= evaluations.length, "findings cannot exceed evaluations");
+  return findings;
+}
+
 function assembleReferee(assembly: RefereeAssembly): RefereeResult {
   const { options, runtimeBlocked, deadline, budget, claimOutcomes, candidateEvaluations } =
     assembly;
-  const confirmed = candidateEvaluations
-    .filter((evaluation) => evaluation.outcome.outcome === "confirmed")
-    .map((evaluation) => evaluation.finding);
-  const quarantinedFindings = candidateEvaluations
-    .filter((evaluation) => evaluation.outcome.outcome === "quarantined")
-    .map((evaluation) => evaluation.finding);
+  const confirmed = findingList(candidateEvaluations, "confirmed");
+  const quarantinedFindings = findingList(candidateEvaluations, "quarantined");
   const legacyOutcomes = mergeLegacyFindings(options, candidateEvaluations, quarantinedFindings);
   const requiredClaims = claimOutcomes.filter((claim) => claim.required);
   const requiredPassed = requiredClaims.filter((claim) => claim.outcome === "passed").length;
@@ -958,6 +1034,7 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
     options.detectors,
     options.scenario.length,
   );
+  const tasks = buildCandidateTasks(options, detectorList);
   const candidateEvaluations = await evaluateAllCandidates(
     {
       options,
@@ -966,7 +1043,7 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
       deadline,
       budget,
     },
-    detectorList,
+    tasks,
   );
   return assembleReferee({
     options,
@@ -1013,6 +1090,7 @@ function buildScenarioArtifact(
     },
     steps: options.scenario,
     candidates: options.candidates,
+    regressions: options.regressionScenarios ?? [],
     claims: options.profile?.claims ?? [],
     referee: report,
     findings: confirmed,
