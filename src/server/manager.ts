@@ -618,6 +618,8 @@ function createQueuedRecords(
         scenario: null,
         plan: null,
         report: null,
+        states: null,
+        coverage: null,
       },
       usage: emptyUsage(),
     };
@@ -1116,6 +1118,8 @@ export class SessionManager {
         scenario: null,
         plan: null,
         report: null,
+        states: null,
+        coverage: null,
       },
       usage: emptyUsage(),
     };
@@ -1188,6 +1192,16 @@ export class SessionManager {
         },
         onEvent: agentEvent,
       });
+      const statesText = `${JSON.stringify(result.stateGraph, null, 2)}\n`;
+      assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
+      state.artifacts = { ...state.artifacts, states: "states.json" };
+      emit("state_graph", {
+        nodes: result.stateGraph.nodes.length,
+        edges: result.stateGraph.edges.length,
+        frontier: result.stateGraph.frontier.length,
+        overflow: result.stateGraph.overflow,
+      });
       const detectors = browser.detectors();
       const target = record.targetRoot !== null && record.targetInstance !== null
         ? { root: record.targetRoot, instance: record.targetInstance }
@@ -1226,7 +1240,29 @@ export class SessionManager {
       }, null, 2)}\n`;
       assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
-      state.artifacts = { ...state.artifacts, scenario: "scenario.json", report: "report.json" };
+      const coverageText = `${JSON.stringify({
+        version: 1,
+        sessionId: id,
+        states: {
+          nodes: result.stateGraph.nodes.length,
+          edges: result.stateGraph.edges.length,
+          frontier: result.stateGraph.frontier.length,
+          overflow: result.stateGraph.overflow,
+        },
+        selectedClaims: plan.selectedClaimIds,
+        claims: referee.report.claims,
+        detectorIssues: referee.report.detectorIssues,
+        coverageMet: referee.report.coverageMet,
+        gaps: plan.gaps,
+      }, null, 2)}\n`;
+      assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");
+      writeFileSync(join(this.store.artifactsDir(id), "coverage.json"), coverageText);
+      state.artifacts = {
+        ...state.artifacts,
+        scenario: "scenario.json",
+        report: "report.json",
+        coverage: "coverage.json",
+      };
       emit("referee", { report: referee.report, summary: referee.summary });
       emit("result", {
         status: state.verdict,

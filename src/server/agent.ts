@@ -33,6 +33,10 @@ import {
   type ScenarioRecorder,
   type ScenarioStep,
 } from "../verifier/scenario.ts";
+import {
+  StateGraph,
+  type StateGraphSnapshot,
+} from "../verifier/state-graph.ts";
 import { createLanguageModel, pricingForModel } from "./providers.ts";
 import { readSourceFile, SourceContextError } from "./source.ts";
 import type {
@@ -61,6 +65,7 @@ export interface AgentResult extends AgentFinish {
   readonly scenario: readonly ScenarioStep[];
   readonly scenarioOverflow: boolean;
   readonly budgetExhausted: boolean;
+  readonly stateGraph: StateGraphSnapshot;
 }
 
 export interface AgentCheckpoint {
@@ -74,6 +79,7 @@ export interface AgentCheckpoint {
   readonly scenarioOverflow: boolean;
   readonly candidates: readonly CandidateFinding[];
   readonly budgetExhausted: boolean;
+  readonly stateGraph: StateGraphSnapshot | null;
   readonly finish: AgentFinish | null;
 }
 
@@ -109,6 +115,8 @@ const MAX_USER_PROMPT_CHARS = 48_000;
 const MAX_SOURCE_READS = 12;
 const MAX_CHECKPOINT_CHARS = 1_200_000;
 const MAX_CHECKPOINT_MESSAGES = 200;
+const MAX_MODEL_CONTEXT_CHARS = 72_000;
+const MAX_MODEL_TEXT_EXCERPT_CHARS = 1_800;
 const RUN_TIMEOUT_MS = 15 * 60_000;
 const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
@@ -469,6 +477,14 @@ function parseCheckpointCandidates(raw: unknown): CandidateFinding[] | null {
   }
 }
 
+function parseCheckpointGraph(raw: unknown): StateGraphSnapshot | null | undefined {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const graph = StateGraph.fromSnapshot(raw);
+  return graph === null ? undefined : graph.toSnapshot();
+}
+
 function parseCheckpointCore(
   raw: Record<string, unknown>,
 ): { readonly messages: unknown[]; readonly actions: number } | null {
@@ -534,6 +550,10 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   if (finish === undefined) {
     return null;
   }
+  const stateGraph = parseCheckpointGraph(raw["stateGraph"]);
+  if (stateGraph === undefined) {
+    return null;
+  }
   assert(messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint messages must stay bounded");
   assert(actions >= 0, "checkpoint actions must be non-negative");
   assert(finish === null || finish.summary.length > 0, "checkpoint finish must have summary");
@@ -553,6 +573,7 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
     scenarioOverflow,
     candidates,
     budgetExhausted,
+    stateGraph,
     finish,
   };
 }
@@ -571,6 +592,10 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
   assert(candidate.scenario.length <= 80, "scenario steps");
   assert(candidate.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings");
+  if (candidate.stateGraph !== null) {
+    const graph = StateGraph.fromSnapshot(candidate.stateGraph);
+    assert(graph !== null, "checkpoint state graph must be valid");
+  }
   assert(serialized.length <= MAX_CHECKPOINT_CHARS, "checkpoint must stay bounded");
   return candidate;
 }
@@ -746,9 +771,124 @@ interface RunState {
   readonly scenario: ScenarioRecorder;
   readonly candidates: CandidateFinding[];
   readonly budgetExhausted: { value: boolean };
+  readonly graph: StateGraph;
   finish: AgentFinish | null;
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
+}
+
+function removeOldestExchange(messages: ModelMessage[]): boolean {
+  assert(messages.length > 0, "message list must not be empty");
+  if (messages.length <= 3) {
+    return false;
+  }
+  let index = 1;
+  while (index < messages.length && messages[index]?.role === "user") {
+    index += 1;
+  }
+  if (index >= messages.length - 2) {
+    return false;
+  }
+  let end = index + 1;
+  if (messages[index]?.role === "assistant") {
+    while (end < messages.length && messages[end]?.role === "tool") {
+      end += 1;
+    }
+  }
+  const removeCount = end - index;
+  if (removeCount <= 0 || messages.length - removeCount < 2) {
+    return false;
+  }
+  messages.splice(index, removeCount);
+  return true;
+}
+
+export function compactModelMessages(messages: ModelMessage[]): ModelMessage[] {
+  assert(Array.isArray(messages), "model messages must be an array");
+  assert(MAX_MODEL_CONTEXT_CHARS > 0, "model context budget must be positive");
+  if (messages.length <= 1) {
+    return [...messages];
+  }
+  const working = [...messages];
+  let iterations = 0;
+  while (
+    working.length > 2 &&
+    JSON.stringify(working).length > MAX_MODEL_CONTEXT_CHARS &&
+    iterations < 100
+  ) {
+    iterations += 1;
+    if (!removeOldestExchange(working)) {
+      break;
+    }
+  }
+  const serialized = JSON.stringify(working).length;
+  assert(serialized <= MAX_MODEL_CONTEXT_CHARS, "model context must stay bounded");
+  assert(working.length > 0, "compact context must keep at least one message");
+  return working;
+}
+
+function argsSummary(args: Record<string, unknown>): string {
+  try {
+    const text = JSON.stringify(args);
+    assert(text.length >= 0, "serialized args length must be non-negative");
+    return truncate(text, 200);
+  } catch {
+    return "(unserializable args)";
+  }
+}
+
+function formatCompactObservation(outcome: BrowserObservation, state: RunState): string {
+  const lines: string[] = [];
+  if (outcome.error !== null) {
+    lines.push(`ERROR: ${outcome.error}`);
+  } else {
+    lines.push(outcome.summary);
+  }
+  const snapshot = outcome.snapshot;
+  if (snapshot !== null) {
+    lines.push(`URL: ${snapshot.url}`, `TITLE: ${snapshot.title || "(none)"}`, "INTERACTIVE:");
+    for (const element of snapshot.elements) {
+      const detail = element.detail.length > 0 ? ` ${truncate(element.detail, 80)}` : "";
+      lines.push(`[${element.ref}] ${element.role} "${truncate(element.label, 70)}"${detail}`);
+    }
+    lines.push("", "PAGE TEXT (excerpt):", truncate(snapshot.text, MAX_MODEL_TEXT_EXCERPT_CHARS));
+  }
+  lines.push(
+    "",
+    "FUNCTIONAL HISTORY:",
+    truncate(state.graph.functionalHistory(6), 1_500),
+    "",
+    "OPEN FRONTIER:",
+    truncate(state.graph.frontierSummary(), 800),
+  );
+  const text = truncate(lines.join("\n"), MAX_TOOL_OUTPUT_CHARS);
+  assert(text.length <= MAX_TOOL_OUTPUT_CHARS + 3, "compact observation must stay bounded");
+  return text;
+}
+
+function recordStateTransition(
+  state: RunState,
+  action: string,
+  args: Record<string, unknown>,
+  outcome: BrowserObservation,
+): void {
+  assert(action.length > 0, "state transition needs an action");
+  if (outcome.snapshot === null) {
+    return;
+  }
+  const previous = state.graph.currentStateId;
+  const recorded = state.graph.recordState(outcome.snapshot, state.actions.value, null);
+  if (recorded.stored) {
+    state.graph.addEdge(
+      previous,
+      recorded.node.id,
+      action,
+      argsSummary(args),
+      state.actions.value,
+      outcome.ok,
+    );
+  }
+  assert(state.graph.summary().nodes <= 500, "state graph nodes must stay bounded");
 }
 
 function recordScenario(
@@ -807,6 +947,7 @@ function createBrowserTool(
       const args = isRecord(input) ? input : {};
       const outcome = await state.ctx.browser.execute(name, args, seq);
       emitStep(state.ctx, seq, name, args, outcome);
+      recordStateTransition(state, name, args, outcome);
       recordScenario(
         state,
         "browser",
@@ -817,7 +958,7 @@ function createBrowserTool(
       saveCheckpoint(state);
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
       const budget = `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]`;
-      return `${outcome.text}${budget}`;
+      return `${formatCompactObservation(outcome, state)}${budget}`;
     },
   });
 }
@@ -1121,6 +1262,11 @@ function saveCheckpoint(state: RunState): void {
   assert(state.shellMs.value >= 0 && state.shellMs.value <= SHELL_TOTAL_MS_MAX, "shell ms");
   assert(state.scenario.steps.length <= 80, "scenario steps bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings bounded");
+  const compacted = compactModelMessages(state.messages);
+  if (compacted !== state.messages) {
+    state.messages.splice(0, state.messages.length, ...compacted);
+  }
+  const stateGraph = state.graph.toSnapshot();
   const checkpoint = boundCheckpoint({
     version: 1,
     messages: state.messages,
@@ -1132,6 +1278,7 @@ function saveCheckpoint(state: RunState): void {
     scenarioOverflow: state.scenario.overflow,
     candidates: state.candidates,
     budgetExhausted: state.budgetExhausted.value,
+    stateGraph,
     finish: state.finish,
   });
   state.ctx.state.save(checkpoint);
@@ -1192,6 +1339,9 @@ async function generateWithAgent(
     toolCallConcurrency: 1,
     maxRetries: MODEL_MAX_RETRIES,
     abortSignal: controller.signal,
+    prepareStep: ({ messages: stepMessages }) => ({
+      messages: compactModelMessages(stepMessages),
+    }),
     stopWhen: [
       stepCountIs(ctx.maxSteps + MAX_ACTIONS_PER_STEP),
       () => state.finish !== null,
@@ -1215,6 +1365,8 @@ function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult 
   assert(finish.summary.length > 0, "agent result needs a summary");
   assert(state.scenario.steps.length <= 80, "agent scenario must stay bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "agent candidates must stay bounded");
+  const stateGraph = state.graph.toSnapshot();
+  assert(stateGraph.nodes.length <= 500, "agent state graph must stay bounded");
   return {
     verdict: finish.verdict,
     summary: finish.summary,
@@ -1223,6 +1375,7 @@ function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult 
     scenario: [...state.scenario.steps],
     scenarioOverflow: state.scenario.overflow,
     budgetExhausted: state.budgetExhausted.value,
+    stateGraph,
   };
 }
 
@@ -1233,12 +1386,16 @@ function resumedAgentResult(checkpoint: AgentCheckpoint): AgentResult | null {
   assert(checkpoint.finish.summary.length > 0, "checkpoint finish needs summary");
   assert(checkpoint.scenario.length <= 80, "checkpoint scenario must be bounded");
   assert(checkpoint.candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
+  const graph = checkpoint.stateGraph === null
+    ? new StateGraph().toSnapshot()
+    : checkpoint.stateGraph;
   return {
     ...checkpoint.finish,
     candidates: checkpoint.candidates,
     scenario: checkpoint.scenario,
     scenarioOverflow: checkpoint.scenarioOverflow,
     budgetExhausted: checkpoint.budgetExhausted,
+    stateGraph: graph,
   };
 }
 
@@ -1249,6 +1406,19 @@ function buildRunState(
 ): RunState {
   assert(messages.length > 0, "run state needs messages");
   assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "run state needs bounded steps");
+  const graph = checkpoint?.stateGraph === null || checkpoint?.stateGraph === undefined
+    ? new StateGraph()
+    : StateGraph.fromSnapshot(checkpoint.stateGraph);
+  if (graph === null) {
+    throw new Error("checkpoint state graph is invalid");
+  }
+  if (graph.currentStateId === null) {
+    const initial = graph.recordState(ctx.initialSnapshot, 0, null);
+    if (!initial.stored) {
+      throw new Error("initial state could not be stored");
+    }
+  }
+  assert(graph.currentStateId !== null, "run state graph needs a current state");
   const runState: RunState = {
     actions: { value: checkpoint?.actions ?? 0 },
     sourceReads: { value: checkpoint?.sourceReads ?? 0 },
@@ -1260,6 +1430,7 @@ function buildRunState(
     },
     candidates: [...(checkpoint?.candidates ?? [])],
     budgetExhausted: { value: checkpoint?.budgetExhausted ?? false },
+    graph,
     finish: null,
     messages,
     ctx,

@@ -59,6 +59,8 @@ export interface SessionArtifacts {
   readonly scenario?: string | null;
   readonly plan?: string | null;
   readonly report?: string | null;
+  readonly states?: string | null;
+  readonly coverage?: string | null;
 }
 
 export interface SessionUsage {

@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, parseManifest } from "../src/manifest.ts";
-import { parseAgentCheckpoint } from "../src/server/agent.ts";
+import {
+  compactModelMessages,
+  parseAgentCheckpoint,
+} from "../src/server/agent.ts";
+import type { BrowserSnapshot } from "../src/server/types.ts";
 import { BrowserDriver } from "../src/server/browser.ts";
 import { readManifest, targetPaths } from "../src/state.ts";
 import type { CaptureExecOptions, CaptureExecResult } from "../src/target.ts";
@@ -46,6 +50,11 @@ import {
   SCENARIO_STEPS_MAX,
 } from "../src/verifier/scenario.ts";
 import { TargetShellDriver } from "../src/verifier/shell-driver.ts";
+import {
+  StateGraph,
+  STATE_GRAPH_FRONTIER_MAX,
+  STATE_GRAPH_NODES_MAX,
+} from "../src/verifier/state-graph.ts";
 import {
   FreshTargetError,
   FreshTargetPool,
@@ -870,6 +879,107 @@ describe("INV-TARGET-4 verification requests and fresh target pool", () => {
     expect(overflow.waiterCount).toBe(0);
     overflow.release();
     expect(overflow.activeCount).toBe(0);
+  });
+});
+
+describe("INV-STATE-1 and INV-CONTEXT-1 state graph and context bounds", () => {
+  function snapshot(path: string, text: string): BrowserSnapshot {
+    return {
+      url: `http://127.0.0.1:4174${path}`,
+      title: `Title ${path}`,
+      elements: [
+        { ref: "e1", role: "button", label: "Save", detail: "" },
+        { ref: "e2", role: "link", label: "Home", detail: "href=/" },
+      ],
+      text,
+    };
+  }
+
+  test("dedupes states, links edges, caps graph size and round-trips", () => {
+    const graph = new StateGraph();
+    const first = graph.recordState(snapshot("/bookmarks", "Saved 42 items"), 0);
+    expect(first.isNew).toBe(true);
+    expect(first.node.route).toBe("http://127.0.0.1:4174/bookmarks");
+    const repeated = graph.recordState(snapshot("/bookmarks", "Saved 77 items"), 1);
+    expect(repeated.isNew).toBe(false);
+    expect(repeated.node.visits).toBe(2);
+    const second = graph.recordState(snapshot("/settings", "Settings"), 2);
+    expect(second.isNew).toBe(true);
+    const edge = graph.addEdge(
+      first.node.id,
+      second.node.id,
+      "navigate",
+      '{"url":"/settings"}',
+      2,
+      true,
+    );
+    expect(edge?.to).toBe(second.node.id);
+    expect(graph.summary().nodes).toBe(2);
+    expect(graph.summary().edges).toBe(1);
+    expect(graph.frontierNodes().some((node) => node.id === first.node.id)).toBe(false);
+    expect(graph.frontierSummary().length).toBeLessThanOrEqual(2_000);
+    expect(graph.functionalHistory().length).toBeLessThanOrEqual(4_000);
+    expect(graph.functionalHistory()).toContain("navigate");
+    const restored = StateGraph.fromSnapshot(graph.toSnapshot());
+    expect(restored?.summary()).toEqual(graph.summary());
+    expect(restored?.functionalHistory()).toBe(graph.functionalHistory());
+    expect(restored?.currentStateId).toBe(graph.currentStateId);
+    expect(StateGraph.fromSnapshot({ ...graph.toSnapshot(), version: 2 })).toBeNull();
+    const bogus = graph.toSnapshot();
+    expect(
+      StateGraph.fromSnapshot({ ...bogus, edges: [{ ...bogus.edges[0], to: "bad" }] }),
+    ).toBeNull();
+    for (let index = 0; index < 520; index += 1) {
+      graph.recordState(snapshot(`/page-${index}`, `Page ${index}`), 0);
+    }
+    expect(graph.summary().nodes).toBe(STATE_GRAPH_NODES_MAX);
+    expect(graph.summary().overflow).toBe(true);
+    expect(graph.summary().frontier).toBeLessThanOrEqual(STATE_GRAPH_FRONTIER_MAX);
+    const nodes = graph.toSnapshot().nodes;
+    expect(nodes.every((node) => JSON.stringify(node).length <= 4_000)).toBe(true);
+    for (let index = 0; index < 2_100; index += 1) {
+      const target = nodes[index % nodes.length];
+      if (target !== undefined) {
+        graph.addEdge(null, target.id, "snapshot", "", 1, true);
+      }
+    }
+    expect(graph.summary().edges).toBeLessThanOrEqual(2_000);
+    expect(graph.summary().overflow).toBe(true);
+  });
+
+  test("keeps compact model history bounded across a 40-action run", () => {
+    const messages: unknown[] = [{ role: "user", content: "Verify the app." }];
+    for (let index = 0; index < 40; index += 1) {
+      messages.push({
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: `call-${index}`,
+            toolName: "snapshot",
+            input: {},
+          },
+        ],
+      });
+      messages.push({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: `call-${index}`,
+            toolName: "snapshot",
+            output: { type: "text", value: "x".repeat(5_000) },
+          },
+        ],
+      });
+    }
+    const compacted = compactModelMessages(messages as never);
+    const size = JSON.stringify(compacted).length;
+    expect(size).toBeLessThanOrEqual(72_000);
+    expect(compacted.length).toBeLessThan(messages.length);
+    expect(compacted.length).toBeGreaterThanOrEqual(2);
+    expect((compacted[0] as { role: string }).role).toBe("user");
+    expect(compactModelMessages([{ role: "user", content: "keep" }] as never).length).toBe(1);
   });
 });
 

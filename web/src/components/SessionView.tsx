@@ -595,6 +595,16 @@ function SessionMetaContent({
         label="report.json"
       />
       <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.states ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="states.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.coverage ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="coverage.json"
+      />
+      <ArtifactLink
         href={artifactUrl(session.id, session.artifacts.telemetry)}
         icon={<FileJson className="size-3.5" />}
         label="telemetry.json"
