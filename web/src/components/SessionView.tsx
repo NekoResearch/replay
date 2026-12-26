@@ -28,6 +28,8 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { statusBadgeClass, verdictBadgeClass } from "@/components/result-badges";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Card,
   CardAction,
@@ -670,6 +672,172 @@ function SessionActionButtons({
         {stopping ? "Stopping" : "Stop"}
       </Button>
     </CardAction>
+  );
+}
+
+const TAKEOVER_ACTIONS = [
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "navigate",
+  "scroll",
+  "back",
+  "reload",
+] as const;
+
+type TakeoverAction = (typeof TAKEOVER_ACTIONS)[number];
+
+function TakeoverPanel({ sessionId }: { readonly sessionId: string }) {
+  const [action, setAction] = useState<TakeoverAction>("snapshot");
+  const [ref, setRef] = useState("");
+  const [text, setText] = useState("");
+  const [key, setKey] = useState("Enter");
+  const [url, setUrl] = useState("/");
+  const [direction, setDirection] = useState("down");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const buildArgs = (): Record<string, unknown> => {
+    if (action === "click") {
+      return { ref };
+    }
+    if (action === "type") {
+      return { ref, text };
+    }
+    if (action === "press") {
+      return { key };
+    }
+    if (action === "navigate") {
+      return { url };
+    }
+    if (action === "scroll") {
+      return { direction };
+    }
+    return {};
+  };
+  const submit = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const response = await apiPost<{
+        readonly ok?: boolean;
+        readonly summary?: string;
+        readonly error?: string | null;
+      }>(`/api/sessions/${encodeURIComponent(sessionId)}/takeover`, {
+        action,
+        args: buildArgs(),
+      });
+      setResult(response.summary ?? (response.ok === true ? "Action complete" : "Action ran"));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const needsRef = action === "click" || action === "type";
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Human takeover</CardTitle>
+        <CardDescription>
+          The agent is paused before its next action. Execute one audited browser action.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => void submit(event)}>
+          <div className="space-y-1">
+            <Label htmlFor="takeover-action">Action</Label>
+            <select
+              className="h-8 rounded-lg border border-input bg-transparent px-2.5 text-sm"
+              id="takeover-action"
+              onChange={(event) => setAction(event.target.value as TakeoverAction)}
+              value={action}
+            >
+              {TAKEOVER_ACTIONS.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+          {needsRef ? (
+            <div className="space-y-1">
+              <Label htmlFor="takeover-ref">Element ref</Label>
+              <Input
+                className="w-24"
+                id="takeover-ref"
+                onChange={(event) => setRef(event.target.value)}
+                placeholder="e1"
+                value={ref}
+              />
+            </div>
+          ) : null}
+          {action === "type" ? (
+            <div className="space-y-1">
+              <Label htmlFor="takeover-text">Text</Label>
+              <Input
+                className="w-48"
+                id="takeover-text"
+                onChange={(event) => setText(event.target.value)}
+                value={text}
+              />
+            </div>
+          ) : null}
+          {action === "press" ? (
+            <div className="space-y-1">
+              <Label htmlFor="takeover-key">Key</Label>
+              <Input
+                className="w-28"
+                id="takeover-key"
+                onChange={(event) => setKey(event.target.value)}
+                value={key}
+              />
+            </div>
+          ) : null}
+          {action === "navigate" ? (
+            <div className="space-y-1">
+              <Label htmlFor="takeover-url">Path or URL</Label>
+              <Input
+                className="w-64"
+                id="takeover-url"
+                onChange={(event) => setUrl(event.target.value)}
+                value={url}
+              />
+            </div>
+          ) : null}
+          {action === "scroll" ? (
+            <div className="space-y-1">
+              <Label htmlFor="takeover-direction">Direction</Label>
+              <select
+                className="h-8 rounded-lg border border-input bg-transparent px-2.5 text-sm"
+                id="takeover-direction"
+                onChange={(event) => setDirection(event.target.value)}
+                value={direction}
+              >
+                {["up", "down", "left", "right", "top", "bottom"].map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+          <Button disabled={busy} size="sm" type="submit">
+            {busy ? <Loader2 className="animate-spin" /> : null}
+            Run takeover action
+          </Button>
+        </form>
+        {result !== null ? (
+          <p className="mt-3 text-sm text-muted-foreground">{result}</p>
+        ) : null}
+        {error !== null ? (
+          <p className="mt-3 text-sm text-destructive">{error}</p>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -1823,7 +1991,21 @@ function SessionTabs({
 export function SessionView({ sessionId }: { readonly sessionId: string }) {
   const data = useSessionData(sessionId);
   const [stopping, setStopping] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const pausedFromEvents = useMemo(() => {
+    let value = false;
+    for (const event of data.detail?.events ?? []) {
+      if (event.type === "human.pause") {
+        value = true;
+      } else if (event.type === "human.resume") {
+        value = false;
+      }
+    }
+    return value;
+  }, [data.detail?.events]);
+  const [paused, setPaused] = useState(pausedFromEvents);
+  useEffect(() => {
+    setPaused(pausedFromEvents);
+  }, [pausedFromEvents]);
   if (data.error !== null) {
     return <SessionFallback error={data.error} />;
   }
@@ -1872,6 +2054,7 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
         stepCount={Math.max(session.stepCount, data.steps.length)}
         stopping={stopping}
       />
+      {running && paused ? <TakeoverPanel sessionId={session.id} /> : null}
       {video !== null ? <VideoCard src={video} /> : null}
       <SummaryCard session={session} />
       <RefereeCard session={session} />

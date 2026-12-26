@@ -282,6 +282,7 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `POST /api/sessions/:id/stop` | | `{ stopped: boolean }`. |
 | `POST /api/sessions/:id/pause` | | `{ paused: boolean }`. Holds the next agent browser or shell action. |
 | `POST /api/sessions/:id/resume` | | `{ paused: boolean }`. Releases paused actions. |
+| `POST /api/sessions/:id/takeover` | `{ action, args? }` | Runs one audited browser action while paused; `409` when not paused or inactive. |
 | `GET /api/sessions/:id/events` | Header `Last-Event-ID` or query `after` | Server-Sent Events stream. |
 | `GET /api/sessions/:id/artifacts/:path` | Relative path under the session artifacts directory | File response with a fixed content type. |
 
@@ -424,7 +425,7 @@ interface SessionRecord {
 
 A `Finding` has optional `id`, `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected`, `actual`, optional `reproduction` (`attempts`, `reproduced`, `outcome`, `reason`) and optional hashed `evidence` links (`path`, `sha256`, `bytes`).
 
-Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `human.pause`, `human.resume`, `session.status` and `session.done`. Log events have channels including `console`, `network`, `pageerror`, `blocked` and `fault`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
+Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `human.pause`, `human.resume`, `human.action`, `session.status` and `session.done`. Log events have channels including `console`, `network`, `pageerror`, `blocked` and `fault`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
 
 ### Browser and shell tools and recording
 
@@ -470,6 +471,7 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `stop <id>` | | Stop a running session. |
 | `pause <id>` | | Pause before the next agent browser or shell action. |
 | `resume <id>` | | Resume a paused session. |
+| `takeover <id> <action> [--args JSON]` | | Run one audited browser action while paused. Flags include `--ref`, `--text`, `--key`, `--url`, `--direction` and `--amount`. |
 | `settings` | `--json` | Print public settings. |
 
 ## Local commands

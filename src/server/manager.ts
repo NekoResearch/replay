@@ -39,6 +39,13 @@ import {
 import { PauseGate } from "../verifier/human-control.ts";
 import { buildCoverageReport } from "../verifier/coverage.ts";
 import { TargetModeProbe } from "../verifier/mode-probe.ts";
+import { SerializedBrowser, BrowserBusyError } from "../verifier/browser-lock.ts";
+import {
+  parseTakeoverRequest,
+  TakeoverInputError,
+  TakeoverStateError,
+} from "../verifier/takeover.ts";
+import type { BrowserObservation } from "../verifier/contracts.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -75,6 +82,8 @@ const MAX_STEPS_LIMIT = 60;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
+const MAX_TAKEOVER_ACTIONS = 100;
+const TAKEOVER_STEP_BASE = 9_000;
 const DIRECTION_LENSES = [
   {
     label: "Primary flows",
@@ -123,7 +132,18 @@ export class SessionInputError extends Error {
 interface ActiveSession {
   readonly controller: AbortController;
   readonly gate: PauseGate;
-  browser: BrowserDriver | null;
+  browser: SerializedBrowser | null;
+  takeoverSeq: number;
+}
+
+export interface TakeoverResult {
+  readonly ok: boolean;
+  readonly action: string;
+  readonly seq: number;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly screenshot: string | null;
+  readonly snapshot: BrowserObservation["snapshot"];
 }
 
 interface RunState {
@@ -825,7 +845,12 @@ export class SessionManager {
         this.freshContexts.set(record.id, freshContext);
       }
       const controller = new AbortController();
-      this.active.set(record.id, { controller, gate: new PauseGate(), browser: null });
+      this.active.set(record.id, {
+        controller,
+        gate: new PauseGate(),
+        browser: null,
+        takeoverSeq: 0,
+      });
       void this.run(record.id, record, controller);
     }
     assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
@@ -868,6 +893,58 @@ export class SessionManager {
     return active.gate.paused;
   }
 
+  async takeover(id: string, raw: unknown): Promise<TakeoverResult> {
+    assert(id.length > 0, "takeover needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      throw new TakeoverStateError("session is not running");
+    }
+    if (!active.gate.paused) {
+      throw new TakeoverStateError("session must be paused before takeover");
+    }
+    if (active.browser === null) {
+      throw new TakeoverStateError("browser is not ready");
+    }
+    const request = parseTakeoverRequest(raw);
+    if (active.takeoverSeq >= MAX_TAKEOVER_ACTIONS) {
+      throw new TakeoverStateError("takeover action limit reached");
+    }
+    active.takeoverSeq += 1;
+    const seq = TAKEOVER_STEP_BASE + active.takeoverSeq;
+    let observation: BrowserObservation;
+    try {
+      observation = await active.browser.execute(request.action, request.args, seq);
+    } catch (error) {
+      if (error instanceof BrowserBusyError) {
+        throw new TakeoverStateError(error.message);
+      }
+      if (error instanceof TakeoverInputError || error instanceof TakeoverStateError) {
+        throw error;
+      }
+      throw new TakeoverStateError(messageOf(error));
+    }
+    const data = {
+      seq,
+      action: request.action,
+      args: request.args,
+      ok: observation.ok,
+      summary: observation.summary,
+      error: observation.error,
+      screenshot: observation.screenshot,
+    };
+    this.emitSystemEvent(id, "human.action", data);
+    assert(seq > TAKEOVER_STEP_BASE && seq <= TAKEOVER_STEP_BASE + MAX_TAKEOVER_ACTIONS, "seq");
+    return {
+      ok: observation.ok,
+      action: request.action,
+      seq,
+      summary: observation.summary,
+      error: observation.error,
+      screenshot: observation.screenshot,
+      snapshot: observation.snapshot,
+    };
+  }
+
   resume(id: string): boolean {
     assert(id.length > 0, "resume needs a session id");
     const active = this.active.get(id);
@@ -903,7 +980,12 @@ export class SessionManager {
         continue;
       }
       const controller = new AbortController();
-      this.active.set(session.id, { controller, gate: new PauseGate(), browser: null });
+      this.active.set(session.id, {
+        controller,
+        gate: new PauseGate(),
+        browser: null,
+        takeoverSeq: 0,
+      });
       void this.run(session.id, session, controller);
       started += 1;
     }
@@ -928,10 +1010,10 @@ export class SessionManager {
     record: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
     profile: VerificationProfile | null,
-  ): Promise<{ readonly browser: BrowserDriver; readonly snapshot: BrowserSnapshot }> {
+  ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
-    const browser = new BrowserDriver({
+    const driver = new BrowserDriver({
       targetUrl: record.targetUrl,
       sessionId: id,
       artifactsDir: this.store.artifactsDir(id),
@@ -940,6 +1022,7 @@ export class SessionManager {
       faults: profile?.faults ?? [],
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
+    const browser = new SerializedBrowser(driver);
     const active = this.active.get(id);
     if (active !== undefined) {
       active.browser = browser;
@@ -992,7 +1075,7 @@ export class SessionManager {
     return { driver, services: profile.shell.allowedServices };
   }
 
-  private async closeBrowser(browser: BrowserDriver | null): Promise<{
+  private async closeBrowser(browser: SerializedBrowser | null): Promise<{
     readonly artifacts: SessionRecord["artifacts"];
     readonly error: string | null;
   }> {
@@ -1035,7 +1118,7 @@ export class SessionManager {
     queued: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
     state: RunState,
-    browser: BrowserDriver | null,
+    browser: SerializedBrowser | null,
     shell: TargetShellDriver | null,
     lease: FreshTargetLease | null,
   ): Promise<void> {
@@ -1197,7 +1280,7 @@ export class SessionManager {
     queued: SessionRecord,
     controller: AbortController,
   ): Promise<void> {
-    let browser: BrowserDriver | null = null;
+    let browser: SerializedBrowser | null = null;
     let shell: TargetShellDriver | null = null;
     let lease: FreshTargetLease | null = null;
     let record = queued;

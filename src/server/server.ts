@@ -4,6 +4,7 @@ import { assert } from "../manifest.ts";
 import { isSourceCheckout } from "../layout.ts";
 import { seedSelfHostTarget, TargetInputError, TargetStore } from "./targets.ts";
 import { SessionInputError, SessionManager } from "./manager.ts";
+import { TakeoverInputError, TakeoverStateError } from "../verifier/takeover.ts";
 import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
 import {
   clearProviderKey,
@@ -562,21 +563,22 @@ async function handleCatalogApi(
   return null;
 }
 
-function handleSessionControl(
+async function handleSessionControl(
+  request: Request,
   id: string,
   rest: string,
   method: string,
   store: SessionStore,
   manager: SessionManager,
-): Response | null {
+): Promise<Response | null> {
   assert(id.length > 0, "session control needs an id");
   if (method !== "POST") {
     return null;
   }
   if (!store.exists(id)) {
-    return rest === "stop" || rest === "pause" || rest === "resume"
-      ? errorResponse("session not found", 404)
-      : null;
+    const known = rest === "stop" || rest === "pause" || rest === "resume" ||
+      rest === "takeover";
+    return known ? errorResponse("session not found", 404) : null;
   }
   if (rest === "stop") {
     return jsonResponse({ stopped: manager.stop(id) });
@@ -586,6 +588,20 @@ function handleSessionControl(
   }
   if (rest === "resume") {
     return jsonResponse({ paused: manager.resume(id) });
+  }
+  if (rest === "takeover") {
+    try {
+      const body = await readJsonObject(request);
+      return jsonResponse(await manager.takeover(id, body));
+    } catch (error) {
+      if (error instanceof SessionInputError || error instanceof TakeoverInputError) {
+        return errorResponse(error.message, 400);
+      }
+      if (error instanceof TakeoverStateError) {
+        return errorResponse(error.message, 409);
+      }
+      throw error;
+    }
   }
   return null;
 }
@@ -642,7 +658,7 @@ async function handleApi(
     }
     return jsonResponse(detail);
   }
-  const controlResponse = handleSessionControl(id, rest, method, store, manager);
+  const controlResponse = await handleSessionControl(request, id, rest, method, store, manager);
   if (controlResponse !== null) {
     return controlResponse;
   }

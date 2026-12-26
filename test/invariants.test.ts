@@ -42,6 +42,8 @@ import {
   upsertRegressions,
 } from "../src/verifier/regressions.ts";
 import { PauseGate } from "../src/verifier/human-control.ts";
+import { parseTakeoverRequest, TakeoverInputError } from "../src/verifier/takeover.ts";
+import { BrowserBusyError, SerializedBrowser } from "../src/verifier/browser-lock.ts";
 import { buildCoverageReport } from "../src/verifier/coverage.ts";
 import { runExitCode } from "../src/web-cli.ts";
 import {
@@ -1450,5 +1452,118 @@ describe("INV-DRIVER-3 agent boundary", () => {
     } satisfies BrowserCapability;
     expect(stub.descriptor.kind).toBe("browser");
     expect(stub.lifecycleState()).toBe("active");
+  });
+});
+
+describe("INV-TAKEOVER-1 audited human takeover", () => {
+  test("parses every declared action and rejects malformed or oversized requests", () => {
+    const valid: Array<{ action: string; args?: Record<string, unknown> }> = [
+      { action: "snapshot", args: {} },
+      { action: "click", args: { ref: "e1" } },
+      { action: "type", args: { ref: "e12", text: "hello" } },
+      { action: "press", args: { key: "Enter" } },
+      { action: "navigate", args: { url: "/items" } },
+      { action: "scroll", args: { direction: "down", amount: 600 } },
+      { action: "back", args: {} },
+      { action: "reload" },
+    ];
+    for (const input of valid) {
+      const parsed = parseTakeoverRequest(input);
+      expect(String(parsed.action)).toBe(input.action);
+      expect(Object.keys(parsed.args).length).toBeLessThanOrEqual(2);
+    }
+    const rejected = [
+      { action: "eval", args: {} },
+      { action: "click", args: { ref: "bad" } },
+      { action: "click", args: { ref: "e1", extra: true } },
+      { action: "type", args: { ref: "e1", text: "x".repeat(2_001) } },
+      { action: "press", args: { key: "x".repeat(41) } },
+      { action: "navigate", args: { url: "x".repeat(2_001) } },
+      { action: "scroll", args: { direction: "sideways" } },
+      { action: "scroll", args: { direction: "down", amount: 10 } },
+      { action: "snapshot", args: { ref: "e1" } },
+      { action: "snapshot", args: { text: "x".repeat(3_000) } },
+      { action: "snapshot", extra: true },
+      "snapshot",
+    ];
+    for (const input of rejected) {
+      expect(() => parseTakeoverRequest(input)).toThrow(TakeoverInputError);
+    }
+  });
+
+  test("serializes browser commands, bounds the queue and surfaces errors", async () => {
+    let state: "created" | "active" | "closed" = "created";
+    const currentState = (): "created" | "active" | "closed" => state;
+    let releaseGate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let clicked = 0;
+    const order: string[] = [];
+    const stub: BrowserCapability = {
+      descriptor: createBrowserDescriptor("chromium", "1.66.0"),
+      launch: async () => {
+        state = "active";
+        order.push("launch");
+        return { url: "http://127.0.0.1:4174/", title: "", elements: [], text: "" };
+      },
+      execute: async (name) => {
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+        order.push(`start:${name}`);
+        if (name === "click") {
+          clicked += 1;
+          await gate;
+        }
+        concurrent -= 1;
+        order.push(`end:${name}`);
+        return {
+          ok: true,
+          summary: name,
+          error: null,
+          text: name,
+          durationMs: 1,
+          screenshot: null,
+          snapshot: null,
+        };
+      },
+      close: async () => {
+        state = "closed";
+        order.push("close");
+        return { video: null, trace: null };
+      },
+      blockedCount: () => 0,
+      errorCount: () => 0,
+      detectors: () => ({
+        consoleErrors: [],
+        pageErrors: [],
+        httpErrors: [],
+        requestFailures: [],
+      }),
+      lifecycleState: () => state,
+    };
+    const browser = new SerializedBrowser(stub);
+    await browser.launch();
+    const first = browser.execute("click", {}, 1);
+    const second = browser.execute("reload", {}, 2);
+    expect(browser.pendingCount).toBeGreaterThanOrEqual(1);
+    const overflowing: Promise<unknown>[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      overflowing.push(browser.execute("snapshot", {}, index + 3).catch((error) => error));
+    }
+    const overflowResults = await Promise.all(overflowing.slice(14));
+    expect(overflowResults.some((result) => result instanceof BrowserBusyError)).toBe(true);
+    releaseGate();
+    await first;
+    await second;
+    expect(clicked).toBe(1);
+    expect(maxConcurrent).toBe(1);
+    expect(order.filter((entry) => entry === "start:click")).toHaveLength(1);
+    expect(browser.lifecycleState()).toBe("active");
+    await browser.close();
+    expect(currentState()).toBe("closed");
+    expect(browser.lifecycleState()).toBe("closed");
   });
 });

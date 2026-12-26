@@ -463,6 +463,71 @@ async function commandPauseResume(args: readonly string[], resume: boolean): Pro
   return 0;
 }
 
+function takeoverArgs(action: string, args: readonly string[]): Record<string, unknown> {
+  const rawJson = flagValue(args, "--args");
+  if (rawJson !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw new CliError("--args must be a JSON object", 2);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new CliError("--args must be a JSON object", 2);
+    }
+    return parsed as Record<string, unknown>;
+  }
+  const result: Record<string, unknown> = {};
+  const ref = flagValue(args, "--ref");
+  const text = flagValue(args, "--text");
+  const key = flagValue(args, "--key");
+  const url = flagValue(args, "--url");
+  const direction = flagValue(args, "--direction");
+  const amount = flagValue(args, "--amount");
+  if (ref !== null) {
+    result["ref"] = ref;
+  }
+  if (text !== null) {
+    result["text"] = text;
+  }
+  if (key !== null) {
+    result["key"] = key;
+  }
+  if (url !== null) {
+    result["url"] = url;
+  }
+  if (direction !== null) {
+    result["direction"] = direction;
+  }
+  if (amount !== null) {
+    const parsed = Number(amount);
+    if (!Number.isInteger(parsed)) {
+      throw new CliError("--amount must be an integer", 2);
+    }
+    result["amount"] = parsed;
+  }
+  assert(action.length > 0, "takeover action must not be empty");
+  return result;
+}
+
+async function commandTakeover(args: readonly string[]): Promise<number> {
+  const id = args.find((arg) => !arg.startsWith("--"));
+  const idIndex = id === undefined ? -1 : args.indexOf(id);
+  const action = idIndex >= 0 ? args[idIndex + 1] : undefined;
+  if (id === undefined || action === undefined || action.startsWith("--")) {
+    throw new CliError("takeover needs a session id and action", 2);
+  }
+  const actionArgs = args.slice(idIndex + 2);
+  const payload = { action, args: takeoverArgs(action, actionArgs) };
+  const result = await request(
+    "POST",
+    `/api/sessions/${encodeURIComponent(id)}/takeover`,
+    payload,
+  );
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
 async function commandSettings(args: readonly string[]): Promise<number> {
   const response = await request("GET", "/api/settings");
   if (hasFlag(args, "--json")) {
@@ -490,6 +555,9 @@ Session commands:
   stop <id>                                Stop a running session
   pause <id>                               Pause before the next agent action
   resume <id>                              Resume a paused session
+  takeover <id> <action> [--args JSON]     Run one audited human action while paused
+      actions: snapshot|click|type|press|navigate|scroll|back|reload
+      flags: --ref e1 --text TEXT --key KEY --url URL --direction down --amount 600
   settings [--json]                        Show model provider settings
 
 Environment:
@@ -504,6 +572,7 @@ const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise
   stop: commandStop,
   pause: (args) => commandPauseResume(args, false),
   resume: (args) => commandPauseResume(args, true),
+  takeover: commandTakeover,
   settings: commandSettings,
 };
 

@@ -139,6 +139,44 @@ describe("targets API", () => {
     });
     expect(badModel.status).toBe(400);
   });
+
+  test("takeover requires an active paused session and validates missing ids", async () => {
+    const { handler, store } = makeHandler();
+    const missing = await call(handler, "POST", "/api/sessions/s-test-12345678/takeover", {
+      action: "snapshot",
+      args: {},
+    });
+    expect(missing.status).toBe(404);
+    const id = "s-test-12345679";
+    store.create({
+      id,
+      instruction: "Paused session takeover.",
+      targetUrl: "http://127.0.0.1:50700/",
+      maxSteps: 10,
+      targetRoot: null,
+      targetInstance: null,
+      model: "zai/glm-4.7",
+      status: "completed",
+      verdict: "unknown",
+      summary: "ok",
+      findings: [],
+      error: null,
+      startedAt: 1,
+      finishedAt: 2,
+      durationMs: 1,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+    });
+    const inactive = await call(handler, "POST", `/api/sessions/${id}/takeover`, {
+      action: "snapshot",
+      args: {},
+    });
+    expect(inactive.status).toBe(409);
+    expect(String(inactive.body["error"])).toContain("not running");
+    const noResume = await call(handler, "POST", `/api/sessions/${id}/resume`, {});
+    expect(noResume.status).toBe(200);
+    expect(noResume.body["paused"]).toBe(false);
+  });
 });
 
 describe("artifact byte ranges", () => {
