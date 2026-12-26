@@ -32,6 +32,7 @@ import {
 } from "../verifier/contracts.ts";
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
+import type { BrowserDetectors } from "../verifier/oracle.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
 type PlaywrightBrowserType = typeof chromium;
@@ -384,6 +385,10 @@ export class BrowserDriver implements BrowserCapability {
   private tracingStarted = false;
   private blockedRequests = 0;
   private consoleErrors = 0;
+  private readonly consoleErrorDetails: string[] = [];
+  private readonly pageErrorDetails: string[] = [];
+  private readonly httpErrorDetails: string[] = [];
+  private readonly requestFailureDetails: string[] = [];
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -474,6 +479,7 @@ export class BrowserDriver implements BrowserCapability {
       const level = message.type();
       if (level === "error") {
         this.consoleErrors += 1;
+        this.remember(this.consoleErrorDetails, truncate(message.text(), 400));
       }
       if (level === "error" || level === "warning") {
         this.emitLog("console", {
@@ -485,27 +491,48 @@ export class BrowserDriver implements BrowserCapability {
     });
     page.on("pageerror", (error) => {
       this.consoleErrors += 1;
+      this.remember(this.pageErrorDetails, truncate(error.message, 400));
       this.emitLog("pageerror", { message: truncate(error.message, 800) });
     });
     page.on("requestfailed", (request) => {
       const type = request.resourceType();
       if (type === "fetch" || type === "xhr" || type === "document") {
+        const failure = truncate(request.failure()?.errorText ?? "failed", 200);
+        if (request.url().startsWith(this.origin)) {
+          const detail = `${request.method()} ${request.url()} ${failure}`;
+          this.remember(this.requestFailureDetails, detail);
+        }
         this.emitLog("network", {
           event: "requestfailed",
           method: request.method(),
           url: truncate(request.url(), 400),
           resourceType: type,
-          failure: truncate(request.failure()?.errorText ?? "failed", 200),
+          failure,
         });
       }
     });
     page.on("response", (response) => this.logResponse(response));
   }
 
+  private remember(target: string[], value: string): void {
+    assert(target.length <= 50, "detector log must stay bounded");
+    assert(value.length > 0, "detector detail must not be empty");
+    if (target.length >= 50) {
+      target.shift();
+    }
+    target.push(value);
+  }
+
   private logResponse(response: Response): void {
     const type = response.request().resourceType();
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
+    }
+    if (response.status() >= 500) {
+      this.remember(
+        this.httpErrorDetails,
+        `${response.request().method()} ${response.url()} ${response.status()}`,
+      );
     }
     if (response.status() >= 400) {
       this.emitLog("network", {
@@ -794,5 +821,14 @@ export class BrowserDriver implements BrowserCapability {
 
   errorCount(): number {
     return this.consoleErrors;
+  }
+
+  detectors(): BrowserDetectors {
+    return {
+      consoleErrors: [...this.consoleErrorDetails],
+      pageErrors: [...this.pageErrorDetails],
+      httpErrors: [...this.httpErrorDetails],
+      requestFailures: [...this.requestFailureDetails],
+    };
   }
 }

@@ -46,6 +46,9 @@ export function verdictLabel(verdict: SessionVerdict): string {
   if (verdict === "blocked") {
     return "Blocked";
   }
+  if (verdict === "inconclusive") {
+    return "Inconclusive";
+  }
   return "Unknown";
 }
 

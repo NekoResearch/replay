@@ -18,6 +18,21 @@ import {
   type BrowserObservation,
   type ShellCapability,
 } from "../verifier/contracts.ts";
+import {
+  makeCandidateInput,
+  MAX_CANDIDATE_FINDINGS,
+  parseCandidateFindings,
+  type CandidateFinding,
+} from "../verifier/findings.ts";
+import { oracleSchema, type OracleSpec } from "../verifier/oracle.ts";
+import {
+  createScenarioRecorder,
+  parseScenarioSteps,
+  recordScenarioStep,
+  scenarioStepSeq,
+  type ScenarioRecorder,
+  type ScenarioStep,
+} from "../verifier/scenario.ts";
 import { createLanguageModel, pricingForModel } from "./providers.ts";
 import { readSourceFile, SourceContextError } from "./source.ts";
 import type {
@@ -35,10 +50,17 @@ export class SessionStoppedError extends Error {
   }
 }
 
-export interface AgentResult {
+export interface AgentFinish {
   readonly verdict: SessionVerdict;
   readonly summary: string;
   readonly findings: readonly Finding[];
+}
+
+export interface AgentResult extends AgentFinish {
+  readonly candidates: readonly CandidateFinding[];
+  readonly scenario: readonly ScenarioStep[];
+  readonly scenarioOverflow: boolean;
+  readonly budgetExhausted: boolean;
 }
 
 export interface AgentCheckpoint {
@@ -48,7 +70,11 @@ export interface AgentCheckpoint {
   readonly sourceReads: number;
   readonly shellCalls: number;
   readonly shellMs: number;
-  readonly finish: AgentResult | null;
+  readonly scenario: readonly ScenarioStep[];
+  readonly scenarioOverflow: boolean;
+  readonly candidates: readonly CandidateFinding[];
+  readonly budgetExhausted: boolean;
+  readonly finish: AgentFinish | null;
 }
 
 export interface AgentStateStore {
@@ -125,6 +151,13 @@ const findingSchema = z.object({
   expected: z.string(),
   actual: z.string(),
 });
+const candidateSchema = z.object({
+  title: z.string().min(1).max(200),
+  severity: z.enum(["blocker", "major", "minor", "note"]),
+  expected: z.string().max(600),
+  actual: z.string().max(600),
+  oracle: oracleSchema,
+});
 const finishSchema = z.object({
   status: z.enum(["passed", "failed", "blocked"]),
   summary: z.string(),
@@ -172,20 +205,26 @@ function systemPrompt(
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
     "Use browser tools: snapshot, click, type, press, navigate, scroll, back.",
-    "Use read_file only to inspect the attached source repository, and finish to end the session.",
+    "Use read_file only to inspect the attached source repository.",
+    "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Rules:",
     "- Only interact with the target. External requests are blocked.",
     `- You have at most ${maxSteps} browser actions.`,
     "- Element refs (e0, e1...) come from the most recent snapshot.",
     "- Re-read the snapshot after every action.",
-    "- Never invent behavior. Report findings only for behavior you observed in the browser.",
+    "- Never invent behavior. Record only behavior you observed in the running application.",
     "- If target notes include test credentials, use them to sign in instead of guessing.",
     "- Users may give only a high-level goal; you own the verification.",
     "- Define the invariants each relevant flow must preserve, then test every affected flow.",
-    "- If a flow passes, say passed. If a broken flow is observed, report failed with steps.",
-    "- If an instruction cannot be tested because a dependency is missing, report blocked.",
+    "- For each suspected bug call propose_finding with a deterministic oracle that matches " +
+      "the failure after the recorded steps are replayed from fresh state.",
+    "- The oracle must check observed state, shell stdout/exit, HTTP status or a browser " +
+      "detector; do not use subjective prose as the oracle.",
+    "- Finish status is advisory. The referee reproduces candidates from fresh state and " +
+      "derives the final verdict.",
+    "- Findings passed directly to finish are quarantined, not confirmed.",
     "- You must call finish before the action budget is exhausted. Reserve an action for finish.",
-    "- Finish by calling the finish tool with status, summary and findings.",
+    "- Finish by calling finish with status, summary and any advisory findings.",
   ];
   if (hasShell) {
     lines.push(
@@ -337,7 +376,7 @@ function findingFrom(input: z.infer<typeof findingSchema>): Finding | null {
   };
 }
 
-function resultFromFinish(input: z.infer<typeof finishSchema>): AgentResult {
+function resultFromFinish(input: z.infer<typeof finishSchema>): AgentFinish {
   assert(VERDICTS.includes(input.status), "finish status must be valid");
   const summary = truncate(input.summary.trim() || "Agent finished.", MAX_SUMMARY_CHARS);
   const findings: Finding[] = [];
@@ -382,11 +421,57 @@ function parseCheckpointCounter(raw: unknown, key: string, max: number): number 
   return raw;
 }
 
-export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
-  assert(MAX_CHECKPOINT_MESSAGES > 0, "checkpoint message limit must be positive");
-  if (!isRecord(raw) || raw["version"] !== 1) {
+function parseCheckpointFinish(rawFinish: unknown): AgentFinish | null | undefined {
+  if (rawFinish === null || rawFinish === undefined) {
     return null;
   }
+  if (!isRecord(rawFinish)) {
+    return undefined;
+  }
+  const status = rawFinish["verdict"];
+  const summary = rawFinish["summary"];
+  if (typeof status !== "string" || typeof summary !== "string") {
+    return undefined;
+  }
+  if (!VERDICTS.includes(status as SessionVerdict)) {
+    return undefined;
+  }
+  const parsedFindings = z.array(findingSchema).safeParse(rawFinish["findings"]);
+  const findings: Finding[] = [];
+  if (parsedFindings.success) {
+    for (const item of parsedFindings.data.slice(0, MAX_FINDINGS)) {
+      const finding = findingFrom(item);
+      if (finding !== null) {
+        findings.push(finding);
+      }
+    }
+  }
+  return {
+    verdict: status as SessionVerdict,
+    summary: truncate(summary, MAX_SUMMARY_CHARS),
+    findings,
+  };
+}
+
+function parseCheckpointScenario(raw: unknown): ScenarioStep[] | null {
+  try {
+    return raw === undefined ? [] : parseScenarioSteps(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseCheckpointCandidates(raw: unknown): CandidateFinding[] | null {
+  try {
+    return raw === undefined ? [] : parseCandidateFindings(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseCheckpointCore(
+  raw: Record<string, unknown>,
+): { readonly messages: unknown[]; readonly actions: number } | null {
   const messages = raw["messages"];
   const actions = raw["actions"];
   if (
@@ -399,12 +484,24 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   if (typeof actions !== "number" || !Number.isInteger(actions) || actions < 0 || actions > 60) {
     return null;
   }
-  const actionCount = actions;
   for (const message of messages) {
     if (!isRecord(message) || typeof message["role"] !== "string") {
       return null;
     }
   }
+  return { messages, actions };
+}
+
+export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
+  assert(MAX_CHECKPOINT_MESSAGES > 0, "checkpoint message limit must be positive");
+  if (!isRecord(raw) || raw["version"] !== 1) {
+    return null;
+  }
+  const core = parseCheckpointCore(raw);
+  if (core === null) {
+    return null;
+  }
+  const { messages, actions } = core;
   const sourceReads = parseCheckpointSourceReads(raw["sourceReads"]);
   if (sourceReads === null) {
     return null;
@@ -417,50 +514,45 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   if (shellMs === null) {
     return null;
   }
-  let finish: AgentResult | null = null;
-  const rawFinish = raw["finish"];
-  if (rawFinish !== null && rawFinish !== undefined) {
-    if (!isRecord(rawFinish)) {
-      return null;
-    }
-    const status = rawFinish["verdict"];
-    const summary = rawFinish["summary"];
-    if (typeof status !== "string" || typeof summary !== "string") {
-      return null;
-    }
-    if (!VERDICTS.includes(status as SessionVerdict)) {
-      return null;
-    }
-    const rawFindings = rawFinish["findings"];
-    const parsedFindings = z.array(findingSchema).safeParse(rawFindings);
-    const findings: Finding[] = [];
-    if (parsedFindings.success) {
-      for (const item of parsedFindings.data.slice(0, MAX_FINDINGS)) {
-        const finding = findingFrom(item);
-        if (finding !== null) {
-          findings.push(finding);
-        }
-      }
-    }
-    finish = {
-      verdict: status as SessionVerdict,
-      summary: truncate(summary, MAX_SUMMARY_CHARS),
-      findings,
-    };
+  const scenario = parseCheckpointScenario(raw["scenario"]);
+  if (scenario === null) {
+    return null;
   }
-  assert(messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint messages must be bounded");
-  assert(actionCount >= 0, "checkpoint actions must be non-negative");
+  const scenarioOverflow = raw["scenarioOverflow"] === true;
+  if (raw["scenarioOverflow"] !== undefined && typeof raw["scenarioOverflow"] !== "boolean") {
+    return null;
+  }
+  const candidates = parseCheckpointCandidates(raw["candidates"]);
+  if (candidates === null) {
+    return null;
+  }
+  const budgetExhausted = raw["budgetExhausted"] === true;
+  if (raw["budgetExhausted"] !== undefined && typeof raw["budgetExhausted"] !== "boolean") {
+    return null;
+  }
+  const finish = parseCheckpointFinish(raw["finish"]);
+  if (finish === undefined) {
+    return null;
+  }
+  assert(messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint messages must stay bounded");
+  assert(actions >= 0, "checkpoint actions must be non-negative");
   assert(finish === null || finish.summary.length > 0, "checkpoint finish must have summary");
   assert(sourceReads >= 0 && sourceReads <= MAX_SOURCE_READS, "checkpoint reads bounded");
   assert(shellCalls >= 0 && shellCalls <= SHELL_CALLS_MAX, "checkpoint shell calls bounded");
   assert(shellMs >= 0 && shellMs <= SHELL_TOTAL_MS_MAX, "checkpoint shell ms bounded");
+  assert(scenario.length <= 80, "checkpoint scenario steps bounded");
+  assert(candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   return {
     version: 1,
     messages: messages as ModelMessage[],
-    actions: actionCount,
+    actions,
     sourceReads,
     shellCalls,
     shellMs,
+    scenario,
+    scenarioOverflow,
+    candidates,
+    budgetExhausted,
     finish,
   };
 }
@@ -477,6 +569,8 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
   assert(candidate.shellCalls >= 0 && candidate.shellCalls <= SHELL_CALLS_MAX, "shell calls");
   assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
+  assert(candidate.scenario.length <= 80, "scenario steps");
+  assert(candidate.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings");
   assert(serialized.length <= MAX_CHECKPOINT_CHARS, "checkpoint must stay bounded");
   return candidate;
 }
@@ -649,9 +743,33 @@ interface RunState {
   readonly sourceReads: { value: number };
   readonly shellCalls: { value: number };
   readonly shellMs: { value: number };
-  finish: AgentResult | null;
+  readonly scenario: ScenarioRecorder;
+  readonly candidates: CandidateFinding[];
+  readonly budgetExhausted: { value: boolean };
+  finish: AgentFinish | null;
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
+}
+
+function recordScenario(
+  state: RunState,
+  driver: "browser" | "shell",
+  action: string,
+  args: Record<string, unknown>,
+  evidence: readonly string[],
+): void {
+  assert(driver === "browser" || driver === "shell", "scenario driver must be valid");
+  assert(action.length > 0, "scenario action must not be empty");
+  const wasOverflow = state.scenario.overflow;
+  try {
+    recordScenarioStep(state.scenario, { driver, action, args, evidence });
+  } catch {
+    state.scenario.overflow = true;
+  }
+  if (!wasOverflow && state.scenario.overflow) {
+    state.ctx.onEvent("scenario_overflow", { limit: 80 });
+  }
+  assert(state.scenario.steps.length <= 80, "recorded scenario must stay bounded");
 }
 
 function createBrowserTool(
@@ -673,13 +791,15 @@ function createBrowserTool(
         return "Session already finished.";
       }
       if (state.actions.value >= state.ctx.maxSteps) {
-        const result: AgentResult = {
+        const result: AgentFinish = {
           verdict: "blocked",
           summary: `Reached the ${state.ctx.maxSteps} action limit before finishing.`,
           findings: [],
         };
         state.finish = result;
+        state.budgetExhausted.value = true;
         state.ctx.onEvent("finish", { ...result, findings: [] });
+        saveCheckpoint(state);
         return "Action limit reached. Session finished.";
       }
       const seq = state.actions.value + 1;
@@ -687,6 +807,14 @@ function createBrowserTool(
       const args = isRecord(input) ? input : {};
       const outcome = await state.ctx.browser.execute(name, args, seq);
       emitStep(state.ctx, seq, name, args, outcome);
+      recordScenario(
+        state,
+        "browser",
+        name,
+        args,
+        outcome.screenshot === null ? [] : [outcome.screenshot],
+      );
+      saveCheckpoint(state);
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
       const budget = `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]`;
       return `${outcome.text}${budget}`;
@@ -793,10 +921,54 @@ function createShellTool(state: RunState) {
         state.shellMs.value + Math.max(0, Math.round(observation.durationMs)),
       );
       emitShellEvent(state.ctx, seq, args, observation);
+      recordScenario(
+        state,
+        "shell",
+        "exec",
+        { ...args, service: observation.service },
+        observation.artifact === null ? [] : [observation.artifact],
+      );
       saveCheckpoint(state);
       const body = `${observation.text}\n\n${shellBudgetText(state)}`;
       assert(body.length <= MAX_TOOL_OUTPUT_CHARS + 1_000, "shell tool output must stay bounded");
       return truncate(body, MAX_TOOL_OUTPUT_CHARS);
+    },
+  });
+}
+
+function createProposeFindingTool(state: RunState) {
+  assert(state !== null, "propose_finding tool needs run state");
+  return tool({
+    description:
+      "Record a suspected bug candidate with a typed oracle. The referee replays recorded " +
+      "steps from fresh target state and confirms it only if the oracle matches.",
+    inputSchema: candidateSchema,
+    execute: async (input: unknown): Promise<string> => {
+      if (state.ctx.signal.aborted) {
+        throw new SessionStoppedError();
+      }
+      if (state.finish !== null) {
+        return "Session already finished.";
+      }
+      const parsed = candidateSchema.safeParse(input);
+      if (!parsed.success) {
+        return "Invalid finding candidate. Provide title, severity, expected, actual and oracle.";
+      }
+      if (state.candidates.length >= MAX_CANDIDATE_FINDINGS) {
+        return `Finding candidate limit reached (${MAX_CANDIDATE_FINDINGS}).`;
+      }
+      const candidate = makeCandidateInput(
+        state.candidates.length + 1,
+        parsed.data,
+        scenarioStepSeq(state.scenario),
+      );
+      state.candidates.push(candidate);
+      state.ctx.onEvent("finding_candidate", { candidate });
+      saveCheckpoint(state);
+      return (
+        `Candidate ${candidate.id} recorded. It is not confirmed until the referee reproduces ` +
+        "it from fresh target state with the typed oracle."
+      );
     },
   });
 }
@@ -931,6 +1103,7 @@ function createTools(state: RunState) {
       emptyObjectSchema,
     ),
     read_file: createReadFileTool(state),
+    propose_finding: createProposeFindingTool(state),
     finish: createFinishTool(state),
   };
   if (state.ctx.shell === null) {
@@ -946,6 +1119,8 @@ function saveCheckpoint(state: RunState): void {
   assert(state.sourceReads.value <= MAX_SOURCE_READS, "source read count must be bounded");
   assert(state.shellCalls.value >= 0 && state.shellCalls.value <= SHELL_CALLS_MAX, "shell calls");
   assert(state.shellMs.value >= 0 && state.shellMs.value <= SHELL_TOTAL_MS_MAX, "shell ms");
+  assert(state.scenario.steps.length <= 80, "scenario steps bounded");
+  assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings bounded");
   const checkpoint = boundCheckpoint({
     version: 1,
     messages: state.messages,
@@ -953,6 +1128,10 @@ function saveCheckpoint(state: RunState): void {
     sourceReads: state.sourceReads.value,
     shellCalls: state.shellCalls.value,
     shellMs: state.shellMs.value,
+    scenario: state.scenario.steps,
+    scenarioOverflow: state.scenario.overflow,
+    candidates: state.candidates,
+    budgetExhausted: state.budgetExhausted.value,
     finish: state.finish,
   });
   state.ctx.state.save(checkpoint);
@@ -1032,6 +1211,71 @@ async function generateWithAgent(
   return result.text || finalText;
 }
 
+function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult {
+  assert(finish.summary.length > 0, "agent result needs a summary");
+  assert(state.scenario.steps.length <= 80, "agent scenario must stay bounded");
+  assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "agent candidates must stay bounded");
+  return {
+    verdict: finish.verdict,
+    summary: finish.summary,
+    findings: finish.findings,
+    candidates: [...state.candidates],
+    scenario: [...state.scenario.steps],
+    scenarioOverflow: state.scenario.overflow,
+    budgetExhausted: state.budgetExhausted.value,
+  };
+}
+
+function resumedAgentResult(checkpoint: AgentCheckpoint): AgentResult | null {
+  if (checkpoint.finish === null) {
+    return null;
+  }
+  assert(checkpoint.finish.summary.length > 0, "checkpoint finish needs summary");
+  assert(checkpoint.scenario.length <= 80, "checkpoint scenario must be bounded");
+  assert(checkpoint.candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
+  return {
+    ...checkpoint.finish,
+    candidates: checkpoint.candidates,
+    scenario: checkpoint.scenario,
+    scenarioOverflow: checkpoint.scenarioOverflow,
+    budgetExhausted: checkpoint.budgetExhausted,
+  };
+}
+
+function buildRunState(
+  checkpoint: AgentCheckpoint | null,
+  messages: ModelMessage[],
+  ctx: AgentContext,
+): RunState {
+  assert(messages.length > 0, "run state needs messages");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "run state needs bounded steps");
+  const runState: RunState = {
+    actions: { value: checkpoint?.actions ?? 0 },
+    sourceReads: { value: checkpoint?.sourceReads ?? 0 },
+    shellCalls: { value: checkpoint?.shellCalls ?? 0 },
+    shellMs: { value: checkpoint?.shellMs ?? 0 },
+    scenario: {
+      steps: [...(checkpoint?.scenario ?? [])],
+      overflow: checkpoint?.scenarioOverflow ?? false,
+    },
+    candidates: [...(checkpoint?.candidates ?? [])],
+    budgetExhausted: { value: checkpoint?.budgetExhausted ?? false },
+    finish: null,
+    messages,
+    ctx,
+  };
+  assert(runState.actions.value >= 0 && runState.actions.value <= 60, "resumed actions bounded");
+  assert(runState.sourceReads.value >= 0, "resumed source reads must be non-negative");
+  assert(runState.sourceReads.value <= MAX_SOURCE_READS, "resumed source reads bounded");
+  assert(runState.shellCalls.value >= 0, "resumed shell calls must be non-negative");
+  assert(runState.shellCalls.value <= SHELL_CALLS_MAX, "resumed shell calls bounded");
+  assert(runState.shellMs.value >= 0, "resumed shell ms must be non-negative");
+  assert(runState.shellMs.value <= SHELL_TOTAL_MS_MAX, "resumed shell ms bounded");
+  assert(runState.scenario.steps.length <= 80, "resumed scenario bounded");
+  assert(runState.candidates.length <= MAX_CANDIDATE_FINDINGS, "resumed candidates bounded");
+  return runState;
+}
+
 export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   assert(ctx.instruction.length > 0, "agent needs an instruction");
   assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "agent max steps out of range");
@@ -1045,25 +1289,14 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   } catch {
     checkpoint = null;
   }
-  if (checkpoint?.finish !== null && checkpoint?.finish !== undefined) {
-    return checkpoint.finish;
+  if (checkpoint !== null) {
+    const resumed = resumedAgentResult(checkpoint);
+    if (resumed !== null) {
+      return resumed;
+    }
   }
   const messages = initialMessages(checkpoint, ctx);
-  const runState: RunState = {
-    actions: { value: checkpoint?.actions ?? 0 },
-    sourceReads: { value: checkpoint?.sourceReads ?? 0 },
-    shellCalls: { value: checkpoint?.shellCalls ?? 0 },
-    shellMs: { value: checkpoint?.shellMs ?? 0 },
-    finish: null,
-    messages,
-    ctx,
-  };
-  assert(runState.sourceReads.value >= 0, "resumed source reads must be non-negative");
-  assert(runState.sourceReads.value <= MAX_SOURCE_READS, "resumed source reads bounded");
-  assert(runState.shellCalls.value >= 0, "resumed shell calls must be non-negative");
-  assert(runState.shellCalls.value <= SHELL_CALLS_MAX, "resumed shell calls bounded");
-  assert(runState.shellMs.value >= 0, "resumed shell ms must be non-negative");
-  assert(runState.shellMs.value <= SHELL_TOTAL_MS_MAX, "resumed shell ms bounded");
+  const runState = buildRunState(checkpoint, messages, ctx);
   const tools = createTools(runState);
   const model = createLanguageModel(ctx.model);
   const controller = new AbortController();
@@ -1078,13 +1311,14 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   try {
     const text = await generateWithAgent(ctx, runState, tools, model, controller, messages);
     if (runState.finish !== null) {
-      return runState.finish;
+      return assembleAgentResult(runState, runState.finish);
     }
     const summary = truncate(
       text.trim() || "Agent returned no final message.",
       MAX_SUMMARY_CHARS,
     );
-    return { verdict: "unknown", summary, findings: [] };
+    runState.budgetExhausted.value = true;
+    return assembleAgentResult(runState, { verdict: "unknown", summary, findings: [] });
   } catch (error) {
     if (ctx.signal.aborted) {
       throw new SessionStoppedError();

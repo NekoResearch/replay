@@ -1,0 +1,1017 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
+import type { TargetManifest } from "../manifest.ts";
+import { assert } from "../manifest.ts";
+import { BrowserDriver } from "../server/browser.ts";
+import type {
+  BrowserSnapshot,
+  Finding,
+  FindingEvidence,
+} from "../server/types.ts";
+import { readManifest, targetPaths, type TargetPaths } from "../state.ts";
+import { resetTarget } from "../target.ts";
+import { SHELL_TOTAL_MS_MAX } from "./contracts.ts";
+import {
+  MAX_CANDIDATE_FINDINGS,
+  type CandidateFinding,
+} from "./findings.ts";
+import {
+  detectorIssueCount,
+  detectorIssuesFor,
+  evaluateOracle,
+  type BrowserDetectors,
+  type DetectorKind,
+  type OracleSpec,
+  type ShellOracleResult,
+} from "./oracle.ts";
+import type { VerificationClaim, VerificationProfile } from "./profile.ts";
+import { SCENARIO_STEPS_MAX, type ScenarioStep } from "./scenario.ts";
+import { TargetShellDriver } from "./shell-driver.ts";
+import {
+  deriveVerdict,
+  type CandidateOutcome,
+  type ClaimOutcome,
+  type RefereeReport,
+  type Verdict,
+} from "./verdict.ts";
+
+export interface RefereeTarget {
+  readonly root: string;
+  readonly instance: string;
+}
+
+export interface RefereeOptions {
+  readonly sessionId: string;
+  readonly artifactsDir: string;
+  readonly mode: "ad-hoc" | "verified";
+  readonly target: RefereeTarget | null;
+  readonly profile: VerificationProfile | null;
+  readonly scenario: readonly ScenarioStep[];
+  readonly scenarioOverflow: boolean;
+  readonly candidates: readonly CandidateFinding[];
+  readonly legacyFindings: readonly Finding[];
+  readonly detectors: BrowserDetectors;
+  readonly budgetExhausted: boolean;
+  readonly signal: AbortSignal;
+}
+
+export interface RefereeResult {
+  readonly verdict: Verdict;
+  readonly summary: string;
+  readonly findings: readonly Finding[];
+  readonly quarantinedFindings: readonly Finding[];
+  readonly report: RefereeReport;
+  readonly scenarioJson: string;
+}
+
+interface TargetContext {
+  readonly paths: TargetPaths;
+  readonly manifest: TargetManifest;
+  readonly instance: string;
+}
+
+interface ScenarioRun {
+  readonly outcome: "pass" | "fail" | "blocked" | "error";
+  readonly reason: string;
+  readonly evidence: readonly string[];
+}
+
+const REFEREE_TIMEOUT_MS = 300_000;
+const MAX_REPRO_ATTEMPTS = 2;
+const MAX_EVIDENCE_LINKS = 32;
+const MAX_EVIDENCE_BYTES = 10_000_000;
+const MAX_FETCH_TIMEOUT_MS = 5_000;
+const MAX_ARTIFACT_CHARS = 1_000_000;
+const MAX_STEP_TEXT_CHARS = 2_000;
+const SHELL_REPLAY_TIMEOUT_MS = 20_000;
+const FETCH_ORACLE_TIMEOUT_MS = 5_000;
+const ERROR_CHARS = 300;
+
+function truncate(value: string, limit: number): string {
+  assert(limit > 0, "truncate limit must be positive");
+  return value.length > limit ? `${value.slice(0, limit)}...` : value;
+}
+
+function errorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  assert(message.length >= 0, "error message length must be non-negative");
+  return truncate(message, ERROR_CHARS);
+}
+
+function checkedSignal(signal: AbortSignal, deadline: number): void {
+  assert(deadline > 0, "referee deadline must be positive");
+  if (signal.aborted) {
+    throw new Error("session stopped");
+  }
+  if (performance.now() > deadline) {
+    throw new Error("referee time budget exhausted");
+  }
+}
+
+function stepSummary(step: ScenarioStep, index: number): string {
+  assert(index >= 0, "step index must be non-negative");
+  const detail = step.driver === "shell"
+    ? String(step.args["command"] ?? "")
+    : JSON.stringify(step.args);
+  return truncate(`${index + 1}. ${step.driver}.${step.action} ${detail}`, 240);
+}
+
+function scenarioStepsText(steps: readonly ScenarioStep[]): string {
+  const lines = steps.slice(0, 12).map((step, index) => stepSummary(step, index));
+  const text = lines.join("\n");
+  assert(text.length <= 12 * 260, "scenario text must stay bounded");
+  return truncate(text, MAX_STEP_TEXT_CHARS);
+}
+
+function loadTargetContext(target: RefereeTarget | null): {
+  readonly context: TargetContext | null;
+  readonly error: string | null;
+} {
+  if (target === null) {
+    return { context: null, error: null };
+  }
+  try {
+    const paths = targetPaths(target.root);
+    const manifest = readManifest(paths);
+    const context: TargetContext = { paths, manifest, instance: target.instance };
+    assert(context.instance.length > 0, "referee target instance must not be empty");
+    return { context, error: null };
+  } catch (error) {
+    return { context: null, error: errorMessage(error) };
+  }
+}
+
+function safeArtifactPath(artifactsDir: string, relativePath: string): string | null {
+  assert(artifactsDir.length > 0, "artifact dir must not be empty");
+  if (relativePath.length === 0 || relativePath.startsWith("/") || relativePath.includes("..")) {
+    return null;
+  }
+  const base = resolve(artifactsDir);
+  const full = resolve(base, relativePath);
+  if (full !== base && !full.startsWith(base + sep)) {
+    return null;
+  }
+  return full;
+}
+
+function hashEvidence(artifactsDir: string, paths: readonly string[]): FindingEvidence[] {
+  assert(MAX_EVIDENCE_LINKS > 0, "evidence link limit must be positive");
+  const unique: string[] = [];
+  for (const path of paths) {
+    if (path.length > 0 && !unique.includes(path)) {
+      unique.push(path);
+    }
+    if (unique.length >= MAX_EVIDENCE_LINKS) {
+      break;
+    }
+  }
+  const evidence: FindingEvidence[] = [];
+  for (const path of unique) {
+    const full = safeArtifactPath(artifactsDir, path);
+    if (full === null || !existsSync(full) || !statSync(full).isFile()) {
+      continue;
+    }
+    const size = statSync(full).size;
+    if (size > MAX_EVIDENCE_BYTES) {
+      continue;
+    }
+    const bytes = readFileSync(full);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    assert(sha256.length === 64, "evidence hash must be 64 hex chars");
+    evidence.push({ path, sha256, bytes: bytes.byteLength });
+  }
+  assert(evidence.length <= MAX_EVIDENCE_LINKS, "evidence links must stay bounded");
+  return evidence;
+}
+
+function relevantEvidencePaths(
+  steps: readonly ScenarioStep[],
+  limit: number,
+  extra: readonly string[],
+): string[] {
+  assert(limit >= 0 && limit <= SCENARIO_STEPS_MAX, "step slice limit out of range");
+  const paths: string[] = [];
+  for (const step of steps.slice(0, limit)) {
+    for (const item of step.evidence) {
+      if (paths.length < MAX_EVIDENCE_LINKS && !paths.includes(item)) {
+        paths.push(item);
+      }
+    }
+  }
+  for (const item of extra) {
+    if (paths.length < MAX_EVIDENCE_LINKS && !paths.includes(item)) {
+      paths.push(item);
+    }
+  }
+  return paths;
+}
+
+async function fetchTargetStatus(targetUrl: string, path: string): Promise<number | null> {
+  assert(path.startsWith("/"), "HTTP oracle path must be absolute");
+  const target = new URL(targetUrl);
+  const resolved = new URL(path, target.origin);
+  if (resolved.origin !== target.origin) {
+    return null;
+  }
+  assert(FETCH_ORACLE_TIMEOUT_MS > 0, "fetch oracle timeout must be positive");
+  try {
+    const response = await fetch(resolved.toString(), {
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_ORACLE_TIMEOUT_MS),
+    });
+    const status = response.status;
+    try {
+      await response.body?.cancel();
+    } catch {
+      return status;
+    }
+    assert(status >= 100 && status <= 599, "HTTP status must be valid");
+    return status;
+  } catch {
+    return null;
+  }
+}
+
+async function resetForAttempt(
+  context: TargetContext,
+): Promise<{ readonly state: { readonly entryUrl: string }; readonly error: null } | {
+  readonly state: null;
+  readonly error: string;
+}> {
+  try {
+    const reset = await resetTarget(context.paths, context.manifest, context.instance);
+    assert(reset.state.entryUrl.length > 0, "reset state must have entry URL");
+    return { state: reset.state, error: null };
+  } catch (error) {
+    return { state: null, error: errorMessage(error) };
+  }
+}
+
+function shellDriverFor(
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  artifactsDir: string,
+): TargetShellDriver {
+  if (profile === null || !profile.shell.enabled) {
+    throw new Error("shell is unavailable without an enabled verification profile");
+  }
+  const driver = new TargetShellDriver({
+    paths: context.paths,
+    manifest: context.manifest,
+    instanceName: context.instance,
+    profile,
+    artifactsDir,
+  });
+  driver.start();
+  return driver;
+}
+
+interface ReplayState {
+  browser: BrowserDriver;
+  shell: TargetShellDriver | null;
+  snapshot: BrowserSnapshot | null;
+  shellCalls: number;
+  shellMs: number;
+  lastScreenshot: string | null;
+}
+
+async function replaySteps(
+  replay: ReplayState,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  artifactsDir: string,
+  steps: readonly ScenarioStep[],
+  signal: AbortSignal,
+): Promise<{ readonly ok: boolean; readonly reason: string }> {
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (step === undefined) {
+      return { ok: false, reason: "scenario step is missing" };
+    }
+    if (signal.aborted) {
+      return { ok: false, reason: "session stopped" };
+    }
+    if (step.driver === "browser") {
+      const outcome = await replay.browser.execute(step.action, { ...step.args }, index + 1);
+      if (!outcome.ok) {
+        return { ok: false, reason: `step ${index + 1} failed: ${outcome.error ?? "error"}` };
+      }
+      replay.snapshot = outcome.snapshot ?? replay.snapshot;
+      replay.lastScreenshot = outcome.screenshot;
+      continue;
+    }
+    if (replay.shell === null) {
+      replay.shell = shellDriverFor(context, profile, artifactsDir);
+    }
+    const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
+    if (remainingMs <= 0) {
+      return { ok: false, reason: "shell replay budget exhausted" };
+    }
+    const rawTimeout = step.args["timeoutMs"];
+    const requested = typeof rawTimeout === "number" ? rawTimeout : SHELL_REPLAY_TIMEOUT_MS;
+    const timeoutMs = Math.max(1_000, Math.min(requested, remainingMs));
+    const args: Record<string, unknown> = { command: step.args["command"], timeoutMs };
+    if (typeof step.args["service"] === "string") {
+      args["service"] = step.args["service"];
+    }
+    replay.shellCalls += 1;
+    const outcome = await replay.shell.execute("exec", args, replay.shellCalls);
+    replay.shellMs += Math.max(0, Math.round(outcome.durationMs));
+    if (outcome.exitCode === -1) {
+      return { ok: false, reason: outcome.error ?? "shell step rejected" };
+    }
+  }
+  return { ok: true, reason: "steps replayed" };
+}
+
+async function evaluateReplayOracle(
+  replay: ReplayState,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  artifactsDir: string,
+  oracle: OracleSpec,
+  targetUrl: string,
+  signal: AbortSignal,
+): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  const runShell = async (command: string, service: string | null): Promise<ShellOracleResult> => {
+    if (signal.aborted) {
+      throw new Error("session stopped");
+    }
+    if (replay.shell === null) {
+      replay.shell = shellDriverFor(context, profile, artifactsDir);
+    }
+    const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
+    if (remainingMs <= 0) {
+      throw new Error("shell oracle budget exhausted");
+    }
+    const timeoutMs = Math.max(1_000, Math.min(SHELL_REPLAY_TIMEOUT_MS, remainingMs));
+    const args: Record<string, unknown> = { command, timeoutMs };
+    if (service !== null) {
+      args["service"] = service;
+    }
+    replay.shellCalls += 1;
+    const result = await replay.shell.execute("exec", args, replay.shellCalls);
+    replay.shellMs += Math.max(0, Math.round(result.durationMs));
+    if (result.exitCode === -1) {
+      throw new Error(result.error ?? "shell oracle rejected");
+    }
+    return {
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      timedOut: result.timedOut,
+      truncated: result.truncated,
+    };
+  };
+  const evaluation = await evaluateOracle(oracle, {
+    snapshot: replay.snapshot,
+    detectors: replay.browser.detectors(),
+    runShell,
+    fetchStatus: (path) => fetchTargetStatus(targetUrl, path),
+  });
+  assert(evaluation.reason.length > 0, "oracle evaluation needs a reason");
+  return evaluation;
+}
+
+async function openReplay(
+  options: RefereeOptions,
+  entryUrl: string,
+  replayDir: string,
+  label: string,
+): Promise<{ readonly browser: BrowserDriver; readonly replay: ReplayState }> {
+  assert(entryUrl.length > 0, "replay entry URL must not be empty");
+  assert(label.length > 0, "replay label must not be empty");
+  const browser = new BrowserDriver({
+    targetUrl: entryUrl,
+    sessionId: `${options.sessionId}-${label}`.slice(0, 80),
+    artifactsDir: replayDir,
+    recording: "fast",
+    onLog: () => {},
+  });
+  const initial = await browser.launch();
+  return {
+    browser,
+    replay: {
+      browser,
+      shell: null,
+      snapshot: initial,
+      shellCalls: 0,
+      shellMs: 0,
+      lastScreenshot: "steps/0000.png",
+    },
+  };
+}
+
+async function closeReplayQuietly(
+  browser: BrowserDriver | null,
+  replayState: ReplayState | null,
+): Promise<void> {
+  const shell = replayState?.shell ?? null;
+  if (shell !== null) {
+    try {
+      await shell.close();
+    } catch (error) {
+      void error;
+    }
+  }
+  if (browser !== null) {
+    try {
+      await browser.close();
+    } catch (error) {
+      void error;
+    }
+  }
+}
+
+async function runScenario(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  steps: readonly ScenarioStep[],
+  oracle: OracleSpec,
+  label: string,
+): Promise<ScenarioRun> {
+  assert(label.length > 0, "replay label must not be empty");
+  const replayDirRelative = `repro/${label}`;
+  const replayDir = join(options.artifactsDir, replayDirRelative);
+  mkdirSync(replayDir, { recursive: true });
+  const reset = await resetForAttempt(context);
+  if (reset.state === null) {
+    return { outcome: "blocked", reason: `fresh reset failed: ${reset.error}`, evidence: [] };
+  }
+  let browser: BrowserDriver | null = null;
+  let replayState: ReplayState | null = null;
+  try {
+    const opened = await openReplay(options, reset.state.entryUrl, replayDir, label);
+    browser = opened.browser;
+    replayState = opened.replay;
+    const replayed = await replaySteps(
+      replayState,
+      context,
+      profile,
+      replayDir,
+      steps,
+      options.signal,
+    );
+    const evidence = replayState.lastScreenshot === null
+      ? []
+      : [`${replayDirRelative}/${replayState.lastScreenshot}`];
+    if (!replayed.ok) {
+      return { outcome: "error", reason: replayed.reason, evidence };
+    }
+    const evaluation = await evaluateReplayOracle(
+      replayState,
+      context,
+      profile,
+      replayDir,
+      oracle,
+      reset.state.entryUrl,
+      options.signal,
+    );
+    if (evaluation.blocked) {
+      return { outcome: "blocked", reason: evaluation.reason, evidence };
+    }
+    return {
+      outcome: evaluation.passed ? "pass" : "fail",
+      reason: evaluation.reason,
+      evidence,
+    };
+  } catch (error) {
+    return { outcome: "error", reason: errorMessage(error), evidence: [] };
+  } finally {
+    await closeReplayQuietly(browser, replayState);
+  }
+}
+
+async function evaluateClaim(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  claim: VerificationClaim,
+): Promise<ClaimOutcome> {
+  assert(claim.id.length > 0, "claim needs an id");
+  if (context === null) {
+    return {
+      claimId: claim.id,
+      required: claim.required,
+      outcome: "blocked",
+      reason: "fresh target instance is unavailable",
+    };
+  }
+  const run = await runScenario(
+    options,
+    context,
+    options.profile,
+    claim.steps,
+    claim.oracle,
+    `claim-${claim.id}`,
+  );
+  const outcome = run.outcome === "pass"
+    ? "passed"
+    : run.outcome === "fail"
+      ? "failed"
+      : "blocked";
+  return { claimId: claim.id, required: claim.required, outcome, reason: run.reason };
+}
+
+function detectorCandidates(
+  candidates: readonly CandidateFinding[],
+  detectors: BrowserDetectors,
+  stepCount: number,
+): CandidateFinding[] {
+  const merged = [...candidates];
+  const hasDetectorCandidate = candidates.some(
+    (candidate) => candidate.oracle.kind === "detector",
+  );
+  if (hasDetectorCandidate) {
+    return merged;
+  }
+  const kinds: DetectorKind[] = [
+    "page_error",
+    "console_error",
+    "http_5xx",
+    "request_failure",
+  ];
+  for (const kind of kinds) {
+    if (merged.length >= MAX_CANDIDATE_FINDINGS) {
+      break;
+    }
+    const issues = detectorIssuesFor(detectors, kind);
+    if (issues.length === 0) {
+      continue;
+    }
+    const title = `Browser detector triggered: ${kind}`;
+    const excerpt = truncate(issues.slice(0, 3).join("; "), 500);
+    merged.push({
+      id: `auto-${kind}`,
+      title,
+      severity: "major",
+      expected: "No browser detector issues occur during the scenario",
+      actual: excerpt.length > 0 ? excerpt : kind,
+      oracle: { kind: "detector", detector: kind },
+      stepCount,
+    });
+  }
+  assert(merged.length <= MAX_CANDIDATE_FINDINGS, "detector candidates must stay bounded");
+  return merged;
+}
+
+interface CandidateEvaluation {
+  readonly finding: Finding;
+  readonly outcome: CandidateOutcome;
+}
+
+async function evaluateCandidate(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  profile: VerificationProfile | null,
+  candidate: CandidateFinding,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<CandidateEvaluation> {
+  const base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual"> = {
+    id: candidate.id,
+    title: candidate.title,
+    severity: candidate.severity,
+    expected: candidate.expected,
+    actual: candidate.actual,
+  };
+  const steps = options.scenario.slice(0, candidate.stepCount);
+  const stepsText = scenarioStepsText(steps);
+  const evidencePaths = relevantEvidencePaths(steps, candidate.stepCount, []);
+  if (context === null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
+  }
+  if (options.scenarioOverflow) {
+    return quarantined(
+      base,
+      stepsText,
+      evidencePaths,
+      options,
+      0,
+      0,
+      "scenario exceeded 80 steps and cannot be replayed",
+    );
+  }
+  let attempts = 0;
+  let reproduced = 0;
+  let lastReason = "oracle did not match";
+  const extraEvidence: string[] = [];
+  for (let attempt = 0; attempt < MAX_REPRO_ATTEMPTS; attempt += 1) {
+    if (options.signal.aborted) {
+      lastReason = "session stopped";
+      break;
+    }
+    if (performance.now() > deadline) {
+      budget.exhausted = true;
+      lastReason = "referee time budget exhausted";
+      break;
+    }
+    attempts += 1;
+    const run = await runScenario(
+      options,
+      context,
+      profile,
+      steps,
+      candidate.oracle,
+      `${candidate.id}-attempt-${attempts}`,
+    );
+    extraEvidence.push(...run.evidence);
+    lastReason = run.reason;
+    if (run.outcome === "pass") {
+      reproduced += 1;
+      break;
+    }
+    if (run.outcome === "blocked") {
+      lastReason = `blocked: ${run.reason}`;
+    }
+  }
+  const allEvidence = relevantEvidencePaths(steps, candidate.stepCount, extraEvidence);
+  const hashed = hashEvidence(options.artifactsDir, allEvidence);
+  if (reproduced > 0) {
+    const reproduction = {
+      attempts,
+      reproduced,
+      outcome: "confirmed" as const,
+      reason: lastReason,
+    };
+    const finding: Finding = {
+      ...base,
+      steps: stepsText,
+      evidence: hashed,
+      reproduction,
+    };
+    return {
+      finding,
+      outcome: {
+        candidateId: candidate.id,
+        title: candidate.title,
+        severity: candidate.severity,
+        outcome: "confirmed",
+        attempts,
+        reproduced,
+        reason: lastReason,
+      },
+    };
+  }
+  const quarantinedFinding = buildQuarantined(
+    base,
+    stepsText,
+    hashed,
+    attempts,
+    reproduced,
+    lastReason,
+  );
+  return {
+    finding: quarantinedFinding,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "quarantined",
+      attempts,
+      reproduced,
+      reason: lastReason,
+    },
+  };
+}
+
+function buildQuarantined(
+  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  stepsText: string,
+  evidence: readonly FindingEvidence[],
+  attempts: number,
+  reproduced: number,
+  reason: string,
+): Finding {
+  assert(reason.length > 0, "quarantined finding needs a reason");
+  assert(attempts >= 0 && reproduced >= 0, "reproduction counts must be non-negative");
+  return {
+    ...base,
+    steps: stepsText,
+    evidence,
+    reproduction: { attempts, reproduced, outcome: "quarantined", reason },
+  };
+}
+
+function quarantined(
+  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  stepsText: string,
+  evidencePaths: readonly string[],
+  options: RefereeOptions,
+  attempts: number,
+  reproduced: number,
+  reason: string,
+): CandidateEvaluation {
+  assert(options.artifactsDir.length > 0, "quarantine needs artifact dir");
+  const evidence = hashEvidence(options.artifactsDir, evidencePaths);
+  const finding = buildQuarantined(base, stepsText, evidence, attempts, reproduced, reason);
+  return {
+    finding,
+    outcome: {
+      candidateId: base.id ?? "unknown",
+      title: base.title,
+      severity: base.severity,
+      outcome: "quarantined",
+      attempts,
+      reproduced,
+      reason,
+    },
+  };
+}
+
+function legacyQuarantine(finding: Finding, index: number): CandidateOutcome {
+  assert(index >= 0, "legacy index must be non-negative");
+  const id = `legacy-${String(index + 1).padStart(2, "0")}`;
+  assert(id.length > 0, "legacy finding must have an id");
+  return {
+    candidateId: id,
+    title: finding.title,
+    severity: finding.severity,
+    outcome: "quarantined",
+    attempts: 0,
+    reproduced: 0,
+    reason: "finish findings lack a typed oracle; use propose_finding",
+  };
+}
+
+interface EvidenceContext {
+  readonly options: RefereeOptions;
+  readonly context: TargetContext | null;
+  readonly profile: VerificationProfile | null;
+  readonly deadline: number;
+  readonly budget: { exhausted: boolean };
+}
+
+async function evaluateAllClaims(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<ClaimOutcome[]> {
+  const outcomes: ClaimOutcome[] = [];
+  for (const claim of options.profile?.claims ?? []) {
+    if (options.signal.aborted) {
+      throw new Error("session stopped");
+    }
+    if (performance.now() > deadline) {
+      budget.exhausted = true;
+      outcomes.push({
+        claimId: claim.id,
+        required: claim.required,
+        outcome: "inconclusive",
+        reason: "referee time budget exhausted",
+      });
+      continue;
+    }
+    outcomes.push(await evaluateClaim(options, context, claim));
+  }
+  assert(outcomes.length <= 200, "claim outcomes must stay bounded");
+  return outcomes;
+}
+
+function skipRemainingCandidates(
+  options: RefereeOptions,
+  candidates: readonly CandidateFinding[],
+  start: number,
+  results: CandidateEvaluation[],
+): void {
+  assert(start >= 0 && start <= candidates.length, "candidate skip index out of range");
+  for (let index = start; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    if (candidate === undefined) {
+      continue;
+    }
+    results.push(
+      quarantined(
+        {
+          id: candidate.id,
+          title: candidate.title,
+          severity: candidate.severity,
+          expected: candidate.expected,
+          actual: candidate.actual,
+        },
+        scenarioStepsText(options.scenario.slice(0, candidate.stepCount)),
+        relevantEvidencePaths(options.scenario, candidate.stepCount, []),
+        options,
+        0,
+        0,
+        "candidate evaluation skipped after referee budget exhaustion",
+      ),
+    );
+  }
+}
+
+async function evaluateAllCandidates(
+  evidence: EvidenceContext,
+  candidates: readonly CandidateFinding[],
+): Promise<CandidateEvaluation[]> {
+  const results: CandidateEvaluation[] = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    if (performance.now() > evidence.deadline) {
+      evidence.budget.exhausted = true;
+      skipRemainingCandidates(evidence.options, candidates, index, results);
+      break;
+    }
+    const candidate = candidates[index];
+    if (candidate === undefined) {
+      continue;
+    }
+    const evaluation = await evaluateCandidate(
+      evidence.options,
+      evidence.context,
+      evidence.profile,
+      candidate,
+      evidence.deadline,
+      evidence.budget,
+    );
+    results.push(evaluation);
+  }
+  return results;
+}
+
+function mergeLegacyFindings(
+  options: RefereeOptions,
+  candidateEvaluations: readonly CandidateEvaluation[],
+  quarantinedFindings: Finding[],
+): CandidateOutcome[] {
+  const slots = Math.max(0, MAX_CANDIDATE_FINDINGS - candidateEvaluations.length);
+  const legacy = options.legacyFindings.slice(0, slots);
+  const outcomes = legacy.map((finding, index) => legacyQuarantine(finding, index));
+  for (let index = 0; index < legacy.length; index += 1) {
+    const finding = legacy[index];
+    const outcome = outcomes[index];
+    if (finding === undefined || outcome === undefined) {
+      continue;
+    }
+    quarantinedFindings.push({
+      ...finding,
+      id: outcome.candidateId,
+      evidence: [],
+      reproduction: {
+        attempts: 0,
+        reproduced: 0,
+        outcome: "quarantined",
+        reason: outcome.reason,
+      },
+    });
+  }
+  return outcomes;
+}
+
+interface RefereeAssembly {
+  readonly options: RefereeOptions;
+  readonly runtimeBlocked: boolean;
+  readonly deadline: number;
+  readonly budget: { exhausted: boolean };
+  readonly claimOutcomes: readonly ClaimOutcome[];
+  readonly candidateEvaluations: readonly CandidateEvaluation[];
+}
+
+function assembleReferee(assembly: RefereeAssembly): RefereeResult {
+  const { options, runtimeBlocked, deadline, budget, claimOutcomes, candidateEvaluations } =
+    assembly;
+  const confirmed = candidateEvaluations
+    .filter((evaluation) => evaluation.outcome.outcome === "confirmed")
+    .map((evaluation) => evaluation.finding);
+  const quarantinedFindings = candidateEvaluations
+    .filter((evaluation) => evaluation.outcome.outcome === "quarantined")
+    .map((evaluation) => evaluation.finding);
+  const legacyOutcomes = mergeLegacyFindings(options, candidateEvaluations, quarantinedFindings);
+  const requiredClaims = claimOutcomes.filter((claim) => claim.required);
+  const requiredPassed = requiredClaims.filter((claim) => claim.outcome === "passed").length;
+  const requiredFailed = requiredClaims.filter((claim) => claim.outcome === "failed").length;
+  const requiredBlocked = requiredClaims.filter((claim) => claim.outcome === "blocked").length;
+  const coverageMet =
+    requiredClaims.length > 0 &&
+    requiredClaims.every((claim) => claim.outcome === "passed");
+  if (performance.now() > deadline) {
+    budget.exhausted = true;
+  }
+  const detectorIssues = detectorIssueCount(options.detectors);
+  const verdict = deriveVerdict({
+    mode: options.mode,
+    requiredClaimsTotal: requiredClaims.length,
+    requiredClaimsPassed: requiredPassed,
+    requiredClaimsFailed: requiredFailed,
+    requiredClaimsBlocked: requiredBlocked,
+    confirmedFindings: confirmed.length,
+    quarantinedFindings: quarantinedFindings.length,
+    detectorIssues,
+    coverageMet,
+    budgetExhausted: budget.exhausted,
+    runtimeBlocked,
+  });
+  const candidateOutcomes = [
+    ...candidateEvaluations.map((evaluation) => evaluation.outcome),
+    ...legacyOutcomes,
+  ];
+  assert(candidateOutcomes.length <= MAX_CANDIDATE_FINDINGS * 2, "report bounded");
+  const summary = refereeSummary(
+    verdict,
+    requiredClaims.length,
+    requiredPassed,
+    confirmed.length,
+    quarantinedFindings.length,
+    detectorIssues,
+  );
+  const report: RefereeReport = {
+    version: 1,
+    mode: options.mode,
+    verdict,
+    summary,
+    claims: claimOutcomes,
+    candidates: candidateOutcomes,
+    confirmedFindings: confirmed.length,
+    quarantinedFindings: quarantinedFindings.length,
+    detectorIssues,
+    coverageMet,
+    budgetExhausted: budget.exhausted,
+    runtimeBlocked,
+  };
+  const scenarioJson = buildScenarioArtifact(options, report, confirmed, quarantinedFindings);
+  writeFileSync(join(options.artifactsDir, "scenario.json"), scenarioJson);
+  assert(scenarioJson.length <= MAX_ARTIFACT_CHARS, "written scenario must stay bounded");
+  return { verdict, summary, findings: confirmed, quarantinedFindings, report, scenarioJson };
+}
+
+export async function runReferee(options: RefereeOptions): Promise<RefereeResult> {
+  assert(options.sessionId.length > 0, "referee needs a session id");
+  assert(options.artifactsDir.length > 0, "referee needs an artifact directory");
+  assert(options.scenario.length <= SCENARIO_STEPS_MAX, "referee scenario must stay bounded");
+  assert(options.candidates.length <= MAX_CANDIDATE_FINDINGS, "referee candidates bounded");
+  const deadline = performance.now() + REFEREE_TIMEOUT_MS;
+  const budget = { exhausted: options.budgetExhausted };
+  const loaded = loadTargetContext(options.target);
+  const runtimeBlocked = options.target !== null && loaded.error !== null;
+  const claimOutcomes = await evaluateAllClaims(options, loaded.context, deadline, budget);
+  const detectorList = detectorCandidates(
+    options.candidates,
+    options.detectors,
+    options.scenario.length,
+  );
+  const candidateEvaluations = await evaluateAllCandidates(
+    {
+      options,
+      context: loaded.context,
+      profile: options.profile,
+      deadline,
+      budget,
+    },
+    detectorList,
+  );
+  return assembleReferee({
+    options,
+    runtimeBlocked,
+    deadline,
+    budget,
+    claimOutcomes,
+    candidateEvaluations,
+  });
+}
+
+function refereeSummary(
+  verdict: Verdict,
+  requiredTotal: number,
+  requiredPassed: number,
+  confirmed: number,
+  quarantined: number,
+  detectorIssues: number,
+): string {
+  assert(requiredPassed <= requiredTotal, "passed claims cannot exceed required total");
+  assert(confirmed >= 0 && quarantined >= 0, "finding counts must be non-negative");
+  const text =
+    `Referee verdict ${verdict}: ${requiredPassed}/${requiredTotal} required claims passed, ` +
+    `${confirmed} confirmed findings, ${quarantined} quarantined, ` +
+    `${detectorIssues} detector issues.`;
+  assert(text.length > 0 && text.length <= 500, "referee summary must stay bounded");
+  return text;
+}
+
+function buildScenarioArtifact(
+  options: RefereeOptions,
+  report: RefereeReport,
+  confirmed: readonly Finding[],
+  quarantined: readonly Finding[],
+): string {
+  const artifact = {
+    version: 1,
+    sessionId: options.sessionId,
+    mode: options.mode,
+    target: options.target,
+    initial: {
+      reset: "fresh",
+      scenarioOverflow: options.scenarioOverflow,
+    },
+    steps: options.scenario,
+    candidates: options.candidates,
+    claims: options.profile?.claims ?? [],
+    referee: report,
+    findings: confirmed,
+    quarantined,
+  };
+  const json = `${JSON.stringify(artifact, null, 2)}\n`;
+  assert(json.length <= MAX_ARTIFACT_CHARS, "scenario artifact must stay bounded");
+  assert(json.endsWith("\n"), "scenario artifact must end with newline");
+  return json;
+}

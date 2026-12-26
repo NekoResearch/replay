@@ -1,6 +1,12 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
+import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
+import {
+  ScenarioError,
+  parseScenarioSteps,
+  type ScenarioStep,
+} from "./scenario.ts";
 
 export class VerificationProfileError extends Error {
   constructor(message: string) {
@@ -15,15 +21,27 @@ export interface ShellProfile {
   readonly allowedServices: readonly string[];
 }
 
+export interface VerificationClaim {
+  readonly id: string;
+  readonly title: string;
+  readonly required: boolean;
+  readonly steps: readonly ScenarioStep[];
+  readonly oracle: OracleSpec;
+}
+
 export interface VerificationProfile {
   readonly version: 1;
   readonly shell: ShellProfile;
+  readonly claims: readonly VerificationClaim[];
 }
 
-const PROFILE_KEYS = new Set(["version", "shell"]);
+const PROFILE_KEYS = new Set(["version", "shell", "claims"]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
+const CLAIM_KEYS = new Set(["id", "title", "required", "steps", "oracle"]);
 const MAX_PROFILE_BYTES = 65_536;
 const MAX_SERVICES = 16;
+const MAX_CLAIMS = 200;
+const CLAIM_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
 
@@ -123,6 +141,72 @@ function parseShellProfile(raw: unknown): ShellProfile {
   return profile;
 }
 
+function parseClaim(raw: unknown): VerificationClaim {
+  if (!isRecord(raw)) {
+    throw new VerificationProfileError("claims entries must be objects");
+  }
+  for (const key of Object.keys(raw)) {
+    if (!CLAIM_KEYS.has(key)) {
+      throw new VerificationProfileError(`claim: unknown key "${key}"`);
+    }
+  }
+  const id = raw["id"];
+  const title = raw["title"];
+  if (typeof id !== "string" || !CLAIM_ID_PATTERN.test(id)) {
+    throw new VerificationProfileError("claim id must be a safe lowercase identifier");
+  }
+  if (typeof title !== "string" || title.trim().length === 0 || title.length > 200) {
+    throw new VerificationProfileError("claim title must be 1 to 200 characters");
+  }
+  const required = raw["required"] === undefined ? true : raw["required"];
+  if (typeof required !== "boolean") {
+    throw new VerificationProfileError("claim required must be a boolean");
+  }
+  let steps: ScenarioStep[];
+  try {
+    steps = parseScenarioSteps(raw["steps"] ?? []);
+  } catch (error) {
+    if (error instanceof ScenarioError) {
+      throw new VerificationProfileError(`claim ${id} steps: ${error.message}`);
+    }
+    throw error;
+  }
+  let oracle: OracleSpec;
+  try {
+    oracle = parseOracle(raw["oracle"]);
+  } catch (error) {
+    if (error instanceof OracleError) {
+      throw new VerificationProfileError(`claim ${id} oracle: ${error.message}`);
+    }
+    throw error;
+  }
+  assert(steps.length <= 80, "claim steps must stay bounded");
+  assert(oracle.kind.length > 0, "claim oracle must have a kind");
+  return { id, title: title.trim(), required, steps, oracle };
+}
+
+function parseClaims(raw: unknown): VerificationClaim[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_CLAIMS) {
+    throw new VerificationProfileError(`claims must be an array of at most ${MAX_CLAIMS} entries`);
+  }
+  const claims: VerificationClaim[] = [];
+  const ids = new Set<string>();
+  for (const item of raw) {
+    const claim = parseClaim(item);
+    if (ids.has(claim.id)) {
+      throw new VerificationProfileError(`duplicate claim id: ${claim.id}`);
+    }
+    ids.add(claim.id);
+    claims.push(claim);
+  }
+  assert(claims.length <= MAX_CLAIMS, "parsed claims must stay bounded");
+  assert(ids.size === claims.length, "claim ids must be unique");
+  return claims;
+}
+
 export function parseVerificationProfile(raw: unknown): VerificationProfile {
   if (!isRecord(raw)) {
     throw new VerificationProfileError("verification profile must be a JSON object");
@@ -137,9 +221,11 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
     throw new VerificationProfileError("verification profile version must be 1");
   }
   const shell = parseShellProfile(raw["shell"]);
-  const profile: VerificationProfile = { version: 1, shell };
+  const claims = parseClaims(raw["claims"]);
+  const profile: VerificationProfile = { version: 1, shell, claims };
   assert(profile.version === 1, "profile version must stay 1");
   assert(profile.shell.enabled || profile.shell.defaultService === null, "disabled shell default");
+  assert(profile.claims.length <= MAX_CLAIMS, "profile claims must stay bounded");
   return profile;
 }
 

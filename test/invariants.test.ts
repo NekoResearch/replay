@@ -5,8 +5,15 @@ import { join } from "node:path";
 import { assert, parseManifest } from "../src/manifest.ts";
 import { parseAgentCheckpoint } from "../src/server/agent.ts";
 import { BrowserDriver } from "../src/server/browser.ts";
-import { targetPaths } from "../src/state.ts";
+import { readManifest, targetPaths } from "../src/state.ts";
 import type { CaptureExecOptions, CaptureExecResult } from "../src/target.ts";
+import { makeCandidateInput, parseCandidateFinding } from "../src/verifier/findings.ts";
+import {
+  evaluateOracle,
+  parseOracle,
+  type BrowserDetectors,
+  type OracleSpec,
+} from "../src/verifier/oracle.ts";
 import {
   BROWSER_ACTIONS,
   BROWSER_ENGINES,
@@ -28,7 +35,14 @@ import {
   readVerificationProfile,
   VerificationProfileError,
 } from "../src/verifier/profile.ts";
+import {
+  createScenarioRecorder,
+  parseScenarioStep,
+  recordScenarioStep,
+  SCENARIO_STEPS_MAX,
+} from "../src/verifier/scenario.ts";
 import { TargetShellDriver } from "../src/verifier/shell-driver.ts";
+import { deriveVerdict, type VerdictInput } from "../src/verifier/verdict.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-invariants-"));
 
@@ -332,6 +346,269 @@ describe("INV-BUDGET-1 and INV-BUDGET-2 shell budgets", () => {
   });
 });
 
+describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () => {
+  test("scenario steps round-trip and enforce bounds and evidence safety", () => {
+    const step = parseScenarioStep({
+      driver: "browser",
+      action: "click",
+      args: { ref: "e1" },
+      evidence: ["steps/0001.png"],
+    });
+    expect(step.evidence).toEqual(["steps/0001.png"]);
+    const shellStep = parseScenarioStep({
+      driver: "shell",
+      action: "exec",
+      args: { command: "echo ok", service: "app", timeoutMs: 5_000 },
+      evidence: ["shell/shell-0001.txt"],
+    });
+    expect(shellStep.driver).toBe("shell");
+    for (const bad of [
+      { driver: "browser", action: "eval", args: {} },
+      { driver: "browser", action: "click", args: {} },
+      { driver: "shell", action: "exec", args: { command: "" } },
+      { driver: "shell", action: "exec", args: { command: "x", service: "-bad" } },
+      { driver: "browser", action: "navigate", args: {}, evidence: ["../escape.png"] },
+      { driver: "browser", action: "navigate", args: { url: "x", nested: { a: 1 } } },
+    ]) {
+      expect(() => parseScenarioStep(bad)).toThrow();
+    }
+    const recorder = createScenarioRecorder();
+    for (let index = 0; index < SCENARIO_STEPS_MAX; index += 1) {
+      expect(
+        recordScenarioStep(recorder, {
+          driver: "browser",
+          action: "snapshot",
+          args: {},
+          evidence: [],
+        }),
+      ).toBe(true);
+    }
+    expect(recorder.steps.length).toBe(SCENARIO_STEPS_MAX);
+    expect(
+      recordScenarioStep(recorder, {
+        driver: "browser",
+        action: "snapshot",
+        args: {},
+        evidence: [],
+      }),
+    ).toBe(false);
+    expect(recorder.overflow).toBe(true);
+    expect(recorder.steps.length).toBe(SCENARIO_STEPS_MAX);
+  });
+
+  test("candidate findings require valid oracle and bounded step pointers", () => {
+    const oracle = parseOracle({ kind: "text_present", text: "saved" });
+    const candidate = makeCandidateInput(
+      1,
+      {
+        title: "  bug  ",
+        severity: "blocker",
+        expected: "saved",
+        actual: "missing",
+        oracle,
+      },
+      4,
+    );
+    expect(candidate.id).toBe("cand-01");
+    expect(candidate.title).toBe("bug");
+    expect(parseCandidateFinding(candidate)).toEqual(candidate);
+    for (const bad of [
+      { ...candidate, id: "x" },
+      { ...candidate, oracle: { kind: "text_present", text: "" } },
+      { ...candidate, oracle: { kind: "eval", command: "x" } },
+      { ...candidate, stepCount: -1 },
+      { ...candidate, stepCount: SCENARIO_STEPS_MAX + 1 },
+      { ...candidate, severity: "critical" },
+      { ...candidate, title: "" },
+    ]) {
+      expect(() => parseCandidateFinding(bad)).toThrow();
+    }
+    expect(() => makeCandidateInput(0, { ...candidate }, 0)).toThrow();
+    expect(() => makeCandidateInput(31, { ...candidate }, 0)).toThrow();
+  });
+
+  test("oracle evaluation is deterministic and never passes missing evidence", async () => {
+    const snapshot = {
+      url: "http://127.0.0.1:4174/bookmarks",
+      title: "Bookmarks",
+      elements: [{ ref: "e1", role: "button", label: "Save", detail: "" }],
+      text: "Saved bookmark",
+    };
+    const detectors: BrowserDetectors = {
+      consoleErrors: [],
+      pageErrors: ["boom"],
+      httpErrors: [],
+      requestFailures: [],
+    };
+    const base = { snapshot, detectors };
+    const present = parseOracle({ kind: "text_present", text: "bookmark" });
+    expect((await evaluateOracle(present, base)).passed).toBe(true);
+    const absent = parseOracle({ kind: "text_absent", text: "boom" });
+    expect((await evaluateOracle(absent, base)).passed).toBe(true);
+    const urlOracle = parseOracle({ kind: "url_contains", text: "/bookmarks" });
+    expect((await evaluateOracle(urlOracle, base)).passed).toBe(true);
+    const pageError = parseOracle({ kind: "detector", detector: "page_error" });
+    expect((await evaluateOracle(pageError, base)).passed).toBe(true);
+    const httpError = parseOracle({ kind: "detector", detector: "http_5xx" });
+    expect((await evaluateOracle(httpError, base)).passed).toBe(false);
+    const missing = await evaluateOracle(
+      parseOracle({ kind: "text_present", text: "x" }),
+      { snapshot: null, detectors },
+    );
+    expect(missing.passed).toBe(false);
+    expect(missing.blocked).toBe(true);
+    const shellPass = await evaluateOracle(
+      parseOracle({ kind: "shell_exit_zero", command: "true" }),
+      {
+        ...base,
+        runShell: async () => ({
+          exitCode: 0,
+          stdout: "ok",
+          stderr: "",
+          timedOut: false,
+          truncated: false,
+        }),
+      },
+    );
+    expect(shellPass.passed).toBe(true);
+    const shellFail = await evaluateOracle(
+      parseOracle({ kind: "shell_stdout_contains", command: "echo bad", text: "good" }),
+      {
+        ...base,
+        runShell: async () => ({
+          exitCode: 0,
+          stdout: "bad",
+          stderr: "",
+          timedOut: false,
+          truncated: false,
+        }),
+      },
+    );
+    expect(shellFail.passed).toBe(false);
+    const shellBlocked = await evaluateOracle(
+      parseOracle({ kind: "shell_exit_zero", command: "true" }),
+      base,
+    );
+    expect(shellBlocked.blocked).toBe(true);
+    const httpPass = await evaluateOracle(
+      parseOracle({ kind: "http_status", path: "/health", expectStatus: 200 }),
+      { ...base, fetchStatus: async () => 200 },
+    );
+    expect(httpPass.passed).toBe(true);
+    const httpFail = await evaluateOracle(
+      parseOracle({ kind: "http_status", path: "/health", expectStatus: 200 }),
+      { ...base, fetchStatus: async () => 500 },
+    );
+    expect(httpFail.passed).toBe(false);
+    for (const bad of [
+      { kind: "http_status", path: "https://evil", expectStatus: 200 },
+      { kind: "http_status", path: "/x", expectStatus: 99 },
+      { kind: "shell_exit_zero", command: "" },
+      { kind: "unknown" },
+    ]) {
+      expect(() => parseOracle(bad)).toThrow();
+    }
+  });
+});
+
+describe("INV-VERDICT-1..3 referee verdict derivation", () => {
+  test("enumerates bounded verdict inputs and enforces derivation laws", () => {
+    let checked = 0;
+    for (const mode of ["ad-hoc", "verified"] as const) {
+      for (let total = 0; total <= 2; total += 1) {
+        for (let passed = 0; passed <= total; passed += 1) {
+          for (let failed = 0; failed <= total - passed; failed += 1) {
+            for (let blocked = 0; blocked <= total - passed - failed; blocked += 1) {
+              for (let confirmed = 0; confirmed <= 1; confirmed += 1) {
+                for (let quarantined = 0; quarantined <= 1; quarantined += 1) {
+                  for (let detector = 0; detector <= 1; detector += 1) {
+                    for (const coverage of [false, true]) {
+                      for (const budget of [false, true]) {
+                        for (const runtime of [false, true]) {
+                          for (const runState of [false, true]) {
+                            const input: VerdictInput = {
+                              mode,
+                              requiredClaimsTotal: total,
+                              requiredClaimsPassed: passed,
+                              requiredClaimsFailed: failed,
+                              requiredClaimsBlocked: blocked,
+                              confirmedFindings: confirmed + (runState ? 1 : 0),
+                              quarantinedFindings: quarantined,
+                              detectorIssues: detector,
+                              coverageMet: coverage,
+                              budgetExhausted: budget,
+                              runtimeBlocked: runtime,
+                            };
+                            const verdict = deriveVerdict(input);
+                            const hasFailure =
+                              input.confirmedFindings > 0 || input.requiredClaimsFailed > 0;
+                            checked += 1;
+                            if (hasFailure) {
+                              expect(verdict).toBe("failed");
+                            } else if (runtime || blocked > 0) {
+                              expect(verdict).toBe("blocked");
+                            } else if (mode === "ad-hoc") {
+                              expect(verdict).toBe("inconclusive");
+                            } else {
+                              const canPass =
+                                total > 0 &&
+                                passed === total &&
+                                coverage &&
+                                !budget &&
+                                detector === 0 &&
+                                quarantined === 0;
+                              expect(verdict).toBe(canPass ? "passed" : "inconclusive");
+                            }
+                            if (verdict === "passed") {
+                              expect(total).toBeGreaterThan(0);
+                              expect(passed).toBe(total);
+                              expect(failed).toBe(0);
+                              expect(blocked).toBe(0);
+                              expect(input.confirmedFindings).toBe(0);
+                              expect(input.quarantinedFindings).toBe(0);
+                              expect(input.detectorIssues).toBe(0);
+                              expect(input.coverageMet).toBe(true);
+                              expect(input.budgetExhausted).toBe(false);
+                              expect(input.runtimeBlocked).toBe(false);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(500);
+  });
+
+  test("rejects malformed verdict inputs", () => {
+    const base: VerdictInput = {
+      mode: "verified",
+      requiredClaimsTotal: 1,
+      requiredClaimsPassed: 1,
+      requiredClaimsFailed: 0,
+      requiredClaimsBlocked: 0,
+      confirmedFindings: 0,
+      quarantinedFindings: 0,
+      detectorIssues: 0,
+      coverageMet: true,
+      budgetExhausted: false,
+      runtimeBlocked: false,
+    };
+    expect(deriveVerdict(base)).toBe("passed");
+    expect(() => deriveVerdict({ ...base, requiredClaimsPassed: 2 })).toThrow();
+    expect(() => deriveVerdict({ ...base, requiredClaimsTotal: -1 })).toThrow();
+    expect(() => deriveVerdict({ ...base, requiredClaimsFailed: 1 })).toThrow();
+    expect(() => deriveVerdict({ ...base, confirmedFindings: 1.5 })).toThrow();
+    expect(() => deriveVerdict({ ...base, coverageMet: "yes" as never })).toThrow();
+  });
+});
+
 describe("INV-DRIVER-3 agent boundary", () => {
   test("agent source imports contracts instead of Playwright or concrete drivers", () => {
     const source = readFileSync(join(import.meta.dir, "..", "src", "server", "agent.ts"), "utf8");
@@ -384,6 +661,12 @@ describe("INV-DRIVER-3 agent boundary", () => {
       close: async () => ({ video: null, trace: null }),
       blockedCount: () => 0,
       errorCount: () => 0,
+      detectors: () => ({
+        consoleErrors: [],
+        pageErrors: [],
+        httpErrors: [],
+        requestFailures: [],
+      }),
       lifecycleState: () => "active" as const,
     } satisfies BrowserCapability;
     expect(stub.descriptor.kind).toBe("browser");

@@ -7,7 +7,9 @@ import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
 import { chromiumStatus } from "./chromium.ts";
 import { readManifest, targetPaths } from "../state.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
-import { readVerificationProfile } from "../verifier/profile.ts";
+import { readVerificationProfile, type VerificationProfile } from "../verifier/profile.ts";
+import { runReferee } from "../verifier/referee.ts";
+import type { RefereeReport } from "../verifier/verdict.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -97,6 +99,8 @@ interface RunState {
   verdict: SessionVerdict;
   summary: string | null;
   findings: readonly Finding[];
+  quarantinedFindings: readonly Finding[];
+  referee: RefereeReport | null;
   error: string | null;
   stepCount: number;
   artifacts: SessionRecord["artifacts"];
@@ -675,6 +679,7 @@ export class SessionManager {
   private async launchShell(
     id: string,
     record: SessionRecord,
+    profile: VerificationProfile | null,
     emit: (type: string, data: Record<string, unknown>) => void,
   ): Promise<{ readonly driver: TargetShellDriver; readonly services: readonly string[] } | null> {
     assert(id.length > 0, "shell session id must be set");
@@ -682,7 +687,6 @@ export class SessionManager {
     if (record.targetRoot === null || record.targetInstance === null) {
       return null;
     }
-    const profile = readVerificationProfile(record.targetRoot);
     if (profile === null || !profile.shell.enabled) {
       return null;
     }
@@ -760,6 +764,8 @@ export class SessionManager {
       verdict: state.verdict,
       summary: state.summary,
       findings: state.findings,
+      quarantinedFindings: state.quarantinedFindings,
+      referee: state.referee,
       error: state.error,
       finishedAt,
       durationMs,
@@ -852,9 +858,11 @@ export class SessionManager {
       verdict: "unknown",
       summary: null,
       findings: [],
+      quarantinedFindings: [],
+      referee: null,
       error: null,
       stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null },
+      artifacts: { video: null, trace: null, telemetry: null, scenario: null },
       usage: emptyUsage(),
     };
     const existing = this.store.readEvents(id);
@@ -874,7 +882,10 @@ export class SessionManager {
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
       }
-      const launchedShell = await this.launchShell(id, queued, emit);
+      const profile = queued.targetRoot === null
+        ? null
+        : readVerificationProfile(queued.targetRoot);
+      const launchedShell = await this.launchShell(id, queued, profile, emit);
       shell = launchedShell?.driver ?? null;
       const result = await runAgent({
         sessionId: id,
@@ -896,10 +907,39 @@ export class SessionManager {
         },
         onEvent: agentEvent,
       });
-      state.verdict = result.verdict;
+      const detectors = browser.detectors();
+      const target = queued.targetRoot !== null && queued.targetInstance !== null
+        ? { root: queued.targetRoot, instance: queued.targetInstance }
+        : null;
+      const verified = profile !== null && profile.claims.length > 0;
+      const referee = await runReferee({
+        sessionId: id,
+        artifactsDir: this.store.artifactsDir(id),
+        mode: verified ? "verified" : "ad-hoc",
+        target,
+        profile,
+        scenario: result.scenario,
+        scenarioOverflow: result.scenarioOverflow,
+        candidates: result.candidates,
+        legacyFindings: result.findings,
+        detectors,
+        budgetExhausted: result.budgetExhausted,
+        signal: controller.signal,
+      });
+      state.verdict = referee.verdict;
       state.summary = result.summary;
-      state.findings = result.findings;
-      emit("result", { status: state.verdict, summary: state.summary, findings: state.findings });
+      state.findings = referee.findings;
+      state.quarantinedFindings = referee.quarantinedFindings;
+      state.referee = referee.report;
+      state.artifacts = { ...state.artifacts, scenario: "scenario.json" };
+      emit("referee", { report: referee.report, summary: referee.summary });
+      emit("result", {
+        status: state.verdict,
+        summary: state.summary,
+        findings: state.findings,
+        quarantinedFindings: state.quarantinedFindings,
+        referee: state.referee,
+      });
     } catch (caught) {
       if (caught instanceof SessionStoppedError || controller.signal.aborted) {
         state.status = "stopped";

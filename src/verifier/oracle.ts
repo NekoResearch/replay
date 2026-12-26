@@ -1,0 +1,294 @@
+import { z } from "zod";
+import { assert } from "../manifest.ts";
+import type { BrowserSnapshot } from "../server/types.ts";
+
+export class OracleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OracleError";
+  }
+}
+
+export const DETECTOR_KINDS = [
+  "any",
+  "page_error",
+  "console_error",
+  "http_5xx",
+  "request_failure",
+] as const;
+export type DetectorKind = (typeof DETECTOR_KINDS)[number];
+
+const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const PATH_PATTERN = /^\/[^\u0000-\u001f\u007f]{0,499}$/;
+const MAX_TEXT_CHARS = 500;
+const MAX_COMMAND_CHARS = 2_000;
+
+const serviceSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(SERVICE_PATTERN)
+  .optional();
+
+export const oracleSchema = z.discriminatedUnion("kind", [
+  z
+    .object({ kind: z.literal("text_present"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
+    .strict(),
+  z
+    .object({ kind: z.literal("text_absent"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
+    .strict(),
+  z
+    .object({ kind: z.literal("url_contains"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
+    .strict(),
+  z
+    .object({ kind: z.literal("url_absent"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
+    .strict(),
+  z.object({ kind: z.literal("detector"), detector: z.enum(DETECTOR_KINDS) }).strict(),
+  z
+    .object({
+      kind: z.literal("shell_exit_zero"),
+      command: z.string().min(1).max(MAX_COMMAND_CHARS),
+      service: serviceSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("shell_stdout_contains"),
+      command: z.string().min(1).max(MAX_COMMAND_CHARS),
+      text: z.string().min(1).max(MAX_TEXT_CHARS),
+      service: serviceSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("shell_stdout_absent"),
+      command: z.string().min(1).max(MAX_COMMAND_CHARS),
+      text: z.string().min(1).max(MAX_TEXT_CHARS),
+      service: serviceSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("http_status"),
+      path: z.string().min(1).max(500).regex(PATH_PATTERN),
+      expectStatus: z.number().int().min(100).max(599),
+    })
+    .strict(),
+]);
+
+export type OracleSpec = z.infer<typeof oracleSchema>;
+
+export function parseOracle(raw: unknown): OracleSpec {
+  const parsed = oracleSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const detail = issue === undefined
+      ? "invalid oracle"
+      : `${issue.path.join(".") || "oracle"}: ${issue.message}`;
+    throw new OracleError(detail.slice(0, 300));
+  }
+  const oracle = parsed.data;
+  assert(oracle.kind.length > 0, "parsed oracle must have a kind");
+  assert(JSON.stringify(oracle).length <= 3_000, "parsed oracle must stay bounded");
+  return oracle;
+}
+
+export interface BrowserDetectors {
+  readonly consoleErrors: readonly string[];
+  readonly pageErrors: readonly string[];
+  readonly httpErrors: readonly string[];
+  readonly requestFailures: readonly string[];
+}
+
+export function emptyDetectors(): BrowserDetectors {
+  return { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] };
+}
+
+export function detectorIssueCount(detectors: BrowserDetectors): number {
+  return (
+    detectors.consoleErrors.length +
+    detectors.pageErrors.length +
+    detectors.httpErrors.length +
+    detectors.requestFailures.length
+  );
+}
+
+export function detectorIssuesFor(
+  detectors: BrowserDetectors,
+  kind: DetectorKind,
+): readonly string[] {
+  assert(DETECTOR_KINDS.includes(kind), "detector kind must be valid");
+  if (kind === "page_error") {
+    return detectors.pageErrors;
+  }
+  if (kind === "console_error") {
+    return detectors.consoleErrors;
+  }
+  if (kind === "http_5xx") {
+    return detectors.httpErrors;
+  }
+  if (kind === "request_failure") {
+    return detectors.requestFailures;
+  }
+  return [
+    ...detectors.pageErrors,
+    ...detectors.consoleErrors,
+    ...detectors.httpErrors,
+    ...detectors.requestFailures,
+  ];
+}
+
+export interface ShellOracleResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+}
+
+export interface OracleContext {
+  readonly snapshot: BrowserSnapshot | null;
+  readonly detectors: BrowserDetectors;
+  readonly runShell?: (
+    command: string,
+    service: string | null,
+  ) => Promise<ShellOracleResult>;
+  readonly fetchStatus?: (path: string) => Promise<number | null>;
+}
+
+export interface OracleEvaluation {
+  readonly passed: boolean;
+  readonly blocked: boolean;
+  readonly reason: string;
+}
+
+function snapshotHaystack(snapshot: BrowserSnapshot): string {
+  const labels = snapshot.elements.map((element) => `${element.role} ${element.label}`);
+  const text = [snapshot.title, snapshot.url, ...labels, snapshot.text].join("\n");
+  assert(text.length > 0, "snapshot haystack must not be empty");
+  assert(text.length <= 20_000, "snapshot haystack must stay bounded");
+  return text;
+}
+
+function snapshotEvaluation(
+  snapshot: BrowserSnapshot | null,
+  check: (snapshot: BrowserSnapshot) => boolean,
+  success: string,
+  failure: string,
+): OracleEvaluation {
+  assert(success.length > 0 && failure.length > 0, "evaluation reasons must not be empty");
+  if (snapshot === null) {
+    return { passed: false, blocked: true, reason: "browser snapshot is unavailable" };
+  }
+  const matched = check(snapshot);
+  assert(typeof matched === "boolean", "oracle check must be boolean");
+  return { passed: matched, blocked: false, reason: matched ? success : failure };
+}
+
+async function shellEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: `shell_${string}` }>,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.command.length > 0, "shell oracle needs a command");
+  if (ctx.runShell === undefined) {
+    return { passed: false, blocked: true, reason: "shell oracle execution is unavailable" };
+  }
+  let result: ShellOracleResult;
+  try {
+    result = await ctx.runShell(oracle.command, oracle.service ?? null);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { passed: false, blocked: true, reason: `shell oracle failed: ${reason.slice(0, 300)}` };
+  }
+  if (result.timedOut) {
+    return { passed: false, blocked: false, reason: "shell oracle command timed out" };
+  }
+  if (oracle.kind === "shell_exit_zero") {
+    const passed = result.exitCode === 0;
+    return {
+      passed,
+      blocked: false,
+      reason: passed ? "shell command exited 0" : `shell command exited ${result.exitCode}`,
+    };
+  }
+  if (result.exitCode !== 0) {
+    return {
+      passed: false,
+      blocked: false,
+      reason: `shell command exited ${result.exitCode}`,
+    };
+  }
+  const found = result.stdout.includes(oracle.text);
+  const mustExist = oracle.kind === "shell_stdout_contains";
+  const passed = mustExist ? found : !found;
+  return {
+    passed,
+    blocked: false,
+    reason: passed ? "shell stdout matched oracle" : "shell stdout did not match oracle",
+  };
+}
+
+export async function evaluateOracle(
+  oracle: OracleSpec,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.kind.length > 0, "oracle must have a kind");
+  if (oracle.kind === "text_present") {
+    return snapshotEvaluation(
+      ctx.snapshot,
+      (snapshot) => snapshotHaystack(snapshot).includes(oracle.text),
+      "visible page matched text",
+      "visible page did not contain text",
+    );
+  }
+  if (oracle.kind === "text_absent") {
+    return snapshotEvaluation(
+      ctx.snapshot,
+      (snapshot) => !snapshotHaystack(snapshot).includes(oracle.text),
+      "visible page did not contain text",
+      "visible page contained forbidden text",
+    );
+  }
+  if (oracle.kind === "url_contains") {
+    return snapshotEvaluation(
+      ctx.snapshot,
+      (snapshot) => snapshot.url.includes(oracle.text),
+      "page URL matched text",
+      "page URL did not contain text",
+    );
+  }
+  if (oracle.kind === "url_absent") {
+    return snapshotEvaluation(
+      ctx.snapshot,
+      (snapshot) => !snapshot.url.includes(oracle.text),
+      "page URL did not contain text",
+      "page URL contained forbidden text",
+    );
+  }
+  if (oracle.kind === "detector") {
+    const issues = detectorIssuesFor(ctx.detectors, oracle.detector);
+    const passed = issues.length > 0;
+    return {
+      passed,
+      blocked: false,
+      reason: passed
+        ? `detector ${oracle.detector} observed ${issues.length} issue(s)`
+        : `detector ${oracle.detector} was clean`,
+    };
+  }
+  if (oracle.kind === "http_status") {
+    if (ctx.fetchStatus === undefined) {
+      return { passed: false, blocked: true, reason: "HTTP oracle execution is unavailable" };
+    }
+    const status = await ctx.fetchStatus(oracle.path);
+    const passed = status === oracle.expectStatus;
+    return {
+      passed,
+      blocked: false,
+      reason: status === null
+        ? "HTTP oracle request failed"
+        : `HTTP status ${status}, expected ${oracle.expectStatus}`,
+    };
+  }
+  return shellEvaluation(oracle, ctx);
+}

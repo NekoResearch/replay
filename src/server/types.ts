@@ -1,20 +1,39 @@
+import type { RefereeReport } from "../verifier/verdict.ts";
+
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
 
+export interface FindingEvidence {
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export interface FindingReproduction {
+  readonly attempts: number;
+  readonly reproduced: number;
+  readonly outcome: "confirmed" | "quarantined";
+  readonly reason: string;
+}
+
 export interface Finding {
+  readonly id?: string;
   readonly title: string;
   readonly severity: FindingSeverity;
   readonly steps: string;
   readonly expected: string;
   readonly actual: string;
+  readonly evidence?: readonly FindingEvidence[];
+  readonly reproduction?: FindingReproduction;
 }
 
 export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
-export type SessionVerdict = "passed" | "failed" | "blocked" | "unknown";
+export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
 
 export interface SessionArtifacts {
   readonly video: string | null;
   readonly trace: string | null;
   readonly telemetry: string | null;
+  readonly scenario?: string | null;
 }
 
 export interface SessionUsage {
@@ -57,6 +76,8 @@ export interface SessionRecord {
   readonly verdict: SessionVerdict;
   readonly summary: string | null;
   readonly findings: readonly Finding[];
+  readonly quarantinedFindings?: readonly Finding[];
+  readonly referee?: RefereeReport | null;
   readonly error: string | null;
   readonly startedAt: number;
   readonly finishedAt: number | null;

@@ -1,0 +1,116 @@
+import { assert } from "../manifest.ts";
+import type { FindingSeverity, SessionVerdict } from "../server/types.ts";
+
+export type Verdict = Exclude<SessionVerdict, "unknown">;
+
+export interface VerdictInput {
+  readonly mode: "ad-hoc" | "verified";
+  readonly requiredClaimsTotal: number;
+  readonly requiredClaimsPassed: number;
+  readonly requiredClaimsFailed: number;
+  readonly requiredClaimsBlocked: number;
+  readonly confirmedFindings: number;
+  readonly quarantinedFindings: number;
+  readonly detectorIssues: number;
+  readonly coverageMet: boolean;
+  readonly budgetExhausted: boolean;
+  readonly runtimeBlocked: boolean;
+}
+
+export interface ClaimOutcome {
+  readonly claimId: string;
+  readonly required: boolean;
+  readonly outcome: "passed" | "failed" | "blocked" | "inconclusive";
+  readonly reason: string;
+}
+
+export interface CandidateOutcome {
+  readonly candidateId: string;
+  readonly title: string;
+  readonly severity: FindingSeverity;
+  readonly outcome: "confirmed" | "quarantined";
+  readonly attempts: number;
+  readonly reproduced: number;
+  readonly reason: string;
+}
+
+export interface RefereeReport {
+  readonly version: 1;
+  readonly mode: "ad-hoc" | "verified";
+  readonly verdict: Verdict;
+  readonly summary: string;
+  readonly claims: readonly ClaimOutcome[];
+  readonly candidates: readonly CandidateOutcome[];
+  readonly confirmedFindings: number;
+  readonly quarantinedFindings: number;
+  readonly detectorIssues: number;
+  readonly coverageMet: boolean;
+  readonly budgetExhausted: boolean;
+  readonly runtimeBlocked: boolean;
+}
+
+function assertCount(value: number, label: string, max: number): void {
+  assert(Number.isInteger(value), `${label} must be an integer`);
+  assert(value >= 0 && value <= max, `${label} out of range`);
+}
+
+export function assertVerdictInput(input: VerdictInput): void {
+  assert(input.mode === "ad-hoc" || input.mode === "verified", "verdict mode must be valid");
+  assertCount(input.requiredClaimsTotal, "claims total", 200);
+  assertCount(input.requiredClaimsPassed, "claims passed", 200);
+  assertCount(input.requiredClaimsFailed, "claims failed", 200);
+  assertCount(input.requiredClaimsBlocked, "claims blocked", 200);
+  assertCount(input.confirmedFindings, "confirmed findings", 30);
+  assertCount(input.quarantinedFindings, "quarantined findings", 30);
+  assertCount(input.detectorIssues, "detector issues", 200);
+  const accounted =
+    input.requiredClaimsPassed + input.requiredClaimsFailed + input.requiredClaimsBlocked;
+  assert(accounted <= input.requiredClaimsTotal, "claim outcomes must not exceed total");
+  assert(typeof input.coverageMet === "boolean", "coverage flag must be boolean");
+  assert(typeof input.budgetExhausted === "boolean", "budget flag must be boolean");
+  assert(typeof input.runtimeBlocked === "boolean", "runtime flag must be boolean");
+  assert(input.confirmedFindings <= 30, "confirmed findings must stay bounded");
+  assert(input.quarantinedFindings <= 30, "quarantined findings must stay bounded");
+}
+
+export function deriveVerdict(input: VerdictInput): Verdict {
+  assertVerdictInput(input);
+  if (input.confirmedFindings > 0 || input.requiredClaimsFailed > 0) {
+    assertVerdictInput(input);
+    return "failed";
+  }
+  if (input.runtimeBlocked || input.requiredClaimsBlocked > 0) {
+    assertVerdictInput(input);
+    return "blocked";
+  }
+  if (input.mode === "ad-hoc") {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  if (input.requiredClaimsTotal === 0) {
+    assert(input.requiredClaimsFailed === 0, "no claims means no failed claims");
+    return "inconclusive";
+  }
+  if (input.budgetExhausted) {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  if (!input.coverageMet) {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  if (input.detectorIssues > 0) {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  if (input.quarantinedFindings > 0) {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  if (input.requiredClaimsPassed !== input.requiredClaimsTotal) {
+    assertVerdictInput(input);
+    return "inconclusive";
+  }
+  assertVerdictInput(input);
+  return "passed";
+}

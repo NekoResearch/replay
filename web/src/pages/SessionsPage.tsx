@@ -55,6 +55,7 @@ const VERDICT_OPTIONS: ReadonlyArray<{ value: VerdictFilter; label: string }> = 
   { value: "passed", label: "Passed" },
   { value: "failed", label: "Failed" },
   { value: "blocked", label: "Blocked" },
+  { value: "inconclusive", label: "Inconclusive" },
   { value: "unknown", label: "Unknown" },
 ];
 

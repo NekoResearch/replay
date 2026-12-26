@@ -1,5 +1,6 @@
 import { assert } from "../manifest.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
+import type { BrowserDetectors } from "./oracle.ts";
 
 export const BROWSER_ENGINES = ["chromium", "firefox", "webkit"] as const;
 export type BrowserEngine = (typeof BROWSER_ENGINES)[number];
@@ -70,6 +71,7 @@ export interface BrowserCapability {
   close(): Promise<BrowserToolArtifacts>;
   blockedCount(): number;
   errorCount(): number;
+  detectors(): BrowserDetectors;
   lifecycleState(): DriverLifecycleState;
 }
 
