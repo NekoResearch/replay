@@ -351,6 +351,13 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
           description: "Local admin",
           username_env: "VERIFY_ADMIN_USER",
           password_env: "VERIFY_ADMIN_PASSWORD",
+          login: {
+            path: "/login/",
+            username_selector: "input[name=username]",
+            password_selector: "input[name=password]",
+            submit_selector: "button[type=submit]",
+            success_path: "/bookmarks",
+          },
         },
       ],
       reset: { strategy: "fresh" },
@@ -361,6 +368,7 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
           id: "health",
           title: "Health check",
           required: true,
+          role: "admin",
           steps: [],
           oracle: { kind: "shell_exit_zero", command: "true" },
         },
@@ -368,6 +376,9 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     });
     expect(profile.roles.length).toBe(1);
     expect(profile.roles[0]?.passwordEnv).toBe("VERIFY_ADMIN_PASSWORD");
+    expect(profile.roles[0]?.login?.usernameSelector).toBe("input[name=username]");
+    expect(profile.roles[0]?.login?.successPath).toBe("/bookmarks");
+    expect(profile.claims[0]?.role).toBe("admin");
     expect(profile.reset.strategy).toBe("fresh");
     expect(parseVerificationProfile({ version: 1, reset: { strategy: "snapshot" } }).reset.strategy)
       .toBe("snapshot");
@@ -398,6 +409,65 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
       { version: 1, roles: [{ id: "admin", password: "plain" }] },
       { version: 1, roles: [{ id: "admin", password_env: "lowercase" }] },
       { version: 1, roles: [{ id: "admin" }, { id: "admin" }] },
+      { version: 1, roles: [{ id: "admin", username_env: "USER_ONLY" }] },
+      {
+        version: 1,
+        roles: [
+          {
+            id: "admin",
+            login: {
+              path: "/login",
+              username_selector: "input",
+              password_selector: "input",
+              submit_selector: "button",
+            },
+          },
+        ],
+      },
+      {
+        version: 1,
+        roles: [
+          {
+            id: "admin",
+            username_env: "VERIFY_USER",
+            password_env: "VERIFY_PASSWORD",
+            login: {
+              path: "//evil.example",
+              username_selector: "#u",
+              password_selector: "#p",
+              submit_selector: "#s",
+            },
+          },
+        ],
+      },
+      {
+        version: 1,
+        roles: [
+          {
+            id: "admin",
+            username_env: "VERIFY_USER",
+            password_env: "VERIFY_PASSWORD",
+            login: {
+              path: "/login",
+              username_selector: "#u\n{",
+              password_selector: "#p",
+              submit_selector: "#s",
+            },
+          },
+        ],
+      },
+      {
+        version: 1,
+        claims: [
+          {
+            id: "role-claim",
+            title: "Unknown role claim",
+            role: "missing",
+            steps: [],
+            oracle: { kind: "text_present", text: "x" },
+          },
+        ],
+      },
       { version: 1, reset: { strategy: "magic" } },
       { version: 1, reset: { strategy: "snapshot", path: "/x" } },
       { version: 1, reset: { strategy: "endpoint" } },

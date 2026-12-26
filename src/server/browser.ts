@@ -23,8 +23,12 @@ import {
   assertBrowserEngine,
   createBrowserDescriptor,
   DriverLifecycle,
+  type AuthCapability,
+  type AuthObservation,
   type BrowserToolArtifacts,
   type BrowserCapability,
+  type RoleCredentials,
+  type RoleLoginSpec,
   type BrowserEngine,
   type BrowserObservation,
   type DriverDescriptor,
@@ -371,7 +375,19 @@ function normalizeAgentUrl(targetUrl: string): string {
   return parsed.toString();
 }
 
-export class BrowserDriver implements BrowserCapability {
+function sanitizeLoginError(error: unknown, credentials: RoleCredentials): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  let clean = raw;
+  if (credentials.username.length > 0) {
+    clean = clean.split(credentials.username).join("***");
+  }
+  if (credentials.password.length > 0) {
+    clean = clean.split(credentials.password).join("***");
+  }
+  return truncate(clean, 300);
+}
+
+export class BrowserDriver implements BrowserCapability, AuthCapability {
   readonly descriptor: DriverDescriptor;
   private readonly targetUrl: string;
   private readonly origin: string;
@@ -449,6 +465,71 @@ export class BrowserDriver implements BrowserCapability {
     await this.screenshotFile("steps/0000.png");
     this.lifecycle.activate();
     return snapshot;
+  }
+
+  async login(spec: RoleLoginSpec, credentials: RoleCredentials): Promise<AuthObservation> {
+    assert(this.lifecycle.current === "active", "browser must be active before role login");
+    assert(credentials.username.length > 0, "role login needs a username");
+    assert(credentials.password.length > 0, "role login needs a password");
+    const page = this.requirePage();
+    const resolved = new URL(spec.path, this.targetUrl);
+    if (resolved.origin !== this.origin) {
+      return {
+        ok: false,
+        summary: "Role login blocked",
+        error: "login path escapes target origin",
+        screenshot: null,
+        snapshot: null,
+      };
+    }
+    let screenshot: string | null = null;
+    try {
+      await page.goto(resolved.toString(), {
+        waitUntil: "domcontentloaded",
+        timeout: NAV_TIMEOUT_MS,
+      });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.locator(spec.usernameSelector).first().fill(credentials.username, {
+        timeout: CLICK_TIMEOUT_MS,
+      });
+      await page.locator(spec.passwordSelector).first().fill(credentials.password, {
+        timeout: CLICK_TIMEOUT_MS,
+      });
+      await page.locator(spec.submitSelector).first().click({ timeout: CLICK_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS * 2);
+      screenshot = await this.screenshotFile("steps/role-login.png");
+      const finalUrl = new URL(page.url());
+      if (finalUrl.origin !== this.origin) {
+        throw new Error("role login navigated off target origin");
+      }
+      if (spec.successPath !== null && !finalUrl.pathname.startsWith(spec.successPath)) {
+        return {
+          ok: false,
+          summary: "Role login did not reach success path",
+          error: `expected path ${spec.successPath}`,
+          screenshot,
+          snapshot: await this.trySnapshot(),
+        };
+      }
+      const snapshot = await this.captureSnapshot();
+      assert(snapshot.url.length > 0, "post-login snapshot needs a URL");
+      assert(screenshot === null || screenshot.startsWith("steps/"), "login screenshot bounded");
+      return {
+        ok: true,
+        summary: "Role login reached success state",
+        error: null,
+        screenshot,
+        snapshot,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        summary: "Role login failed",
+        error: sanitizeLoginError(error, credentials),
+        screenshot,
+        snapshot: await this.trySnapshot(),
+      };
+    }
   }
 
   private matchFault(pathname: string): FaultRule | null {

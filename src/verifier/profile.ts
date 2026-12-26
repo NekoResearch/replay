@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
+import type { RoleLoginSpec } from "./contracts.ts";
 import {
   ScenarioError,
   parseScenarioSteps,
@@ -25,6 +26,7 @@ export interface VerificationClaim {
   readonly id: string;
   readonly title: string;
   readonly required: boolean;
+  readonly role: string | null;
   readonly steps: readonly ScenarioStep[];
   readonly oracle: OracleSpec;
 }
@@ -34,6 +36,7 @@ export interface VerificationRole {
   readonly description: string | null;
   readonly usernameEnv: string | null;
   readonly passwordEnv: string | null;
+  readonly login: RoleLoginSpec | null;
 }
 
 export type ResetProfile =
@@ -74,8 +77,15 @@ const PROFILE_KEYS = new Set([
   "faults",
 ]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
-const CLAIM_KEYS = new Set(["id", "title", "required", "steps", "oracle"]);
-const ROLE_KEYS = new Set(["id", "description", "username_env", "password_env"]);
+const CLAIM_KEYS = new Set(["id", "title", "required", "role", "steps", "oracle"]);
+const ROLE_KEYS = new Set(["id", "description", "username_env", "password_env", "login"]);
+const ROLE_LOGIN_KEYS = new Set([
+  "path",
+  "username_selector",
+  "password_selector",
+  "submit_selector",
+  "success_path",
+]);
 const FAULT_KEYS = new Set(["id", "match", "action", "count", "status", "delayMs"]);
 const FAULTS_MAX = 16;
 const MAX_PROFILE_BYTES = 65_536;
@@ -91,7 +101,10 @@ const FAULT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const FAULT_ACTIONS = ["abort", "status", "delay"] as const;
 const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const LOGIN_PATH_PATTERN = /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,499}$/;
+const SELECTOR_PATTERN = /^[A-Za-z0-9#._\-\[\]="'(): >+~*,^$|]{1,200}$/;
 const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
+const NON_SECRET_SELECTOR_KEYS = new Set(["password_selector"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -109,7 +122,8 @@ function assertNoSecretKeys(value: unknown, path: string, depth = 0): void {
     return;
   }
   for (const [key, child] of Object.entries(value)) {
-    if (SECRET_KEY_PATTERN.test(key) && !key.endsWith("_env")) {
+    const allowed = key.endsWith("_env") || NON_SECRET_SELECTOR_KEYS.has(key);
+    if (SECRET_KEY_PATTERN.test(key) && !allowed) {
       throw new VerificationProfileError(`${path}.${key} must not embed secrets`);
     }
     assertNoSecretKeys(child, `${path}.${key}`, depth + 1);
@@ -210,6 +224,14 @@ function parseClaim(raw: unknown): VerificationClaim {
   if (typeof required !== "boolean") {
     throw new VerificationProfileError("claim required must be a boolean");
   }
+  const roleRaw = raw["role"];
+  let role: string | null = null;
+  if (roleRaw !== undefined && roleRaw !== null) {
+    if (typeof roleRaw !== "string" || !ROLE_ID_PATTERN.test(roleRaw)) {
+      throw new VerificationProfileError("claim role must be a safe role id");
+    }
+    role = roleRaw;
+  }
   let steps: ScenarioStep[];
   try {
     steps = parseScenarioSteps(raw["steps"] ?? []);
@@ -230,7 +252,7 @@ function parseClaim(raw: unknown): VerificationClaim {
   }
   assert(steps.length <= 80, "claim steps must stay bounded");
   assert(oracle.kind.length > 0, "claim oracle must have a kind");
-  return { id, title: title.trim(), required, steps, oracle };
+  return { id, title: title.trim(), required, role, steps, oracle };
 }
 
 function parseClaims(raw: unknown): VerificationClaim[] {
@@ -265,6 +287,60 @@ function parseEnvReference(raw: unknown, label: string): string | null {
   return raw;
 }
 
+function parseLoginPath(raw: unknown, label: string): string {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > 500 ||
+    !LOGIN_PATH_PATTERN.test(raw) ||
+    raw.startsWith("//")
+  ) {
+    throw new VerificationProfileError(`${label} must be a safe absolute path`);
+  }
+  assert(raw.startsWith("/"), "login path must be absolute");
+  assert(!raw.startsWith("//"), "login path must not be protocol-relative");
+  return raw;
+}
+
+function parseRoleLogin(raw: unknown, roleId: string): RoleLoginSpec | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (!isRecord(raw)) {
+    throw new VerificationProfileError(`role ${roleId} login must be an object`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ROLE_LOGIN_KEYS.has(key)) {
+      throw new VerificationProfileError(`role ${roleId} login: unknown key "${key}"`);
+    }
+  }
+  const path = parseLoginPath(raw["path"], `role ${roleId} login.path`);
+  const selectors: string[] = [];
+  for (const key of ["username_selector", "password_selector", "submit_selector"]) {
+    const selector = raw[key];
+    if (typeof selector !== "string" || !SELECTOR_PATTERN.test(selector)) {
+      throw new VerificationProfileError(`role ${roleId} login.${key} must be a safe selector`);
+    }
+    assert(selector.length > 0 && selector.length <= 200, "login selector must be bounded");
+    selectors.push(selector);
+  }
+  const successRaw = raw["success_path"];
+  const successPath = successRaw === undefined || successRaw === null
+    ? null
+    : parseLoginPath(successRaw, `role ${roleId} login.success_path`);
+  const login: RoleLoginSpec = {
+    path,
+    usernameSelector: selectors[0] ?? "",
+    passwordSelector: selectors[1] ?? "",
+    submitSelector: selectors[2] ?? "",
+    successPath,
+  };
+  assert(login.usernameSelector.length > 0, "login username selector required");
+  assert(login.passwordSelector.length > 0, "login password selector required");
+  assert(login.submitSelector.length > 0, "login submit selector required");
+  return login;
+}
+
 function parseRoles(raw: unknown): VerificationRole[] {
   if (raw === undefined) {
     return [];
@@ -295,11 +371,21 @@ function parseRoles(raw: unknown): VerificationRole[] {
       }
     }
     ids.add(id);
+    const usernameEnv = parseEnvReference(item["username_env"], "role username_env");
+    const passwordEnv = parseEnvReference(item["password_env"], "role password_env");
+    if ((usernameEnv === null) !== (passwordEnv === null)) {
+      throw new VerificationProfileError(`role ${id} must declare both env credential names`);
+    }
+    const login = parseRoleLogin(item["login"], id);
+    if (login !== null && (usernameEnv === null || passwordEnv === null)) {
+      throw new VerificationProfileError(`role ${id} login requires username_env and password_env`);
+    }
     roles.push({
       id,
       description: typeof description === "string" ? description : null,
-      usernameEnv: parseEnvReference(item["username_env"], "role username_env"),
-      passwordEnv: parseEnvReference(item["password_env"], "role password_env"),
+      usernameEnv,
+      passwordEnv,
+      login,
     });
   }
   assert(roles.length <= MAX_ROLES, "roles must stay bounded");
@@ -447,8 +533,16 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
     throw new VerificationProfileError("verification profile version must be 1");
   }
   const shell = parseShellProfile(raw["shell"]);
-  const claims = parseClaims(raw["claims"]);
   const roles = parseRoles(raw["roles"]);
+  const claims = parseClaims(raw["claims"]);
+  const roleIds = new Set(roles.map((role) => role.id));
+  for (const claim of claims) {
+    if (claim.role !== null && !roleIds.has(claim.role)) {
+      throw new VerificationProfileError(
+        `claim ${claim.id} references unknown role "${claim.role}"`,
+      );
+    }
+  }
   const reset = parseReset(raw["reset"]);
   const flows = parseTextList(raw["flows"], "flows", MAX_FLOWS);
   const gaps = parseTextList(raw["gaps"], "gaps", MAX_GAPS);

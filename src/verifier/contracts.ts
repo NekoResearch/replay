@@ -99,6 +99,31 @@ export interface ShellCapability {
   lifecycleState(): DriverLifecycleState;
 }
 
+export interface RoleLoginSpec {
+  readonly path: string;
+  readonly usernameSelector: string;
+  readonly passwordSelector: string;
+  readonly submitSelector: string;
+  readonly successPath: string | null;
+}
+
+export interface RoleCredentials {
+  readonly username: string;
+  readonly password: string;
+}
+
+export interface AuthObservation {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly screenshot: string | null;
+  readonly snapshot: BrowserSnapshot | null;
+}
+
+export interface AuthCapability {
+  login(spec: RoleLoginSpec, credentials: RoleCredentials): Promise<AuthObservation>;
+}
+
 export interface DriverSet {
   readonly browser: BrowserCapability | null;
   readonly shell: ShellCapability | null;

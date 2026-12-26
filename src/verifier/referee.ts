@@ -16,7 +16,11 @@ import {
   type TargetPaths,
 } from "../state.ts";
 import { probeHttp, resetTarget, resetTargetSnapshot } from "../target.ts";
-import { SHELL_TOTAL_MS_MAX } from "./contracts.ts";
+import {
+  SHELL_TOTAL_MS_MAX,
+  type RoleCredentials,
+  type RoleLoginSpec,
+} from "./contracts.ts";
 import {
   MAX_CANDIDATE_FINDINGS,
   type CandidateFinding,
@@ -617,10 +621,102 @@ async function evaluateScenarioOracle(input: ScenarioOracleInput): Promise<Oracl
   );
 }
 
+interface ResolvedRole {
+  readonly login: RoleLoginSpec;
+  readonly credentials: RoleCredentials;
+}
+
+const MAX_ROLE_SECRET_CHARS = 500;
+
+function readRoleSecret(envName: string): string | null {
+  assert(envName.length > 0, "role env name must not be empty");
+  const value = process.env[envName];
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_ROLE_SECRET_CHARS) {
+    return null;
+  }
+  assert(value.length <= MAX_ROLE_SECRET_CHARS, "role secret must stay bounded");
+  return value;
+}
+
+function resolveRole(
+  profile: VerificationProfile | null,
+  roleId: string,
+): { readonly role: ResolvedRole | null; readonly error: string | null } {
+  assert(roleId.length > 0, "role id must not be empty");
+  assert(profile === null || profile.version === 1, "profile version must be 1");
+  const role = profile?.roles.find((item) => item.id === roleId);
+  if (role === undefined) {
+    return { role: null, error: `claim role "${roleId}" is not declared` };
+  }
+  if (
+    role.login === null ||
+    role.usernameEnv === null ||
+    role.passwordEnv === null
+  ) {
+    return { role: null, error: `claim role "${roleId}" has no login flow` };
+  }
+  const username = readRoleSecret(role.usernameEnv);
+  const password = readRoleSecret(role.passwordEnv);
+  if (username === null || password === null) {
+    return { role: null, error: `claim role "${roleId}" credentials are not configured` };
+  }
+  assert(username.length > 0 && password.length > 0, "role credentials must be non-empty");
+  assert(role.login.usernameSelector.length > 0, "role login needs a username selector");
+  return { role: { login: role.login, credentials: { username, password } }, error: null };
+}
+
+async function authenticateRole(
+  replay: ReplayState,
+  profile: VerificationProfile | null,
+  roleId: string,
+): Promise<{ readonly ok: boolean; readonly blocked: boolean; readonly reason: string }> {
+  const resolved = resolveRole(profile, roleId);
+  if (resolved.role === null) {
+    return { ok: false, blocked: true, reason: resolved.error ?? "role unavailable" };
+  }
+  assert(replay.browser.lifecycleState() === "active", "role login needs an active browser");
+  const auth = await replay.browser.login(resolved.role.login, resolved.role.credentials);
+  if (auth.screenshot !== null) {
+    replay.lastScreenshot = auth.screenshot;
+  }
+  if (auth.snapshot !== null) {
+    replay.snapshot = auth.snapshot;
+  }
+  if (!auth.ok) {
+    const detail = auth.error ?? auth.summary;
+    return { ok: false, blocked: true, reason: `role "${roleId}": ${detail}` };
+  }
+  assert(auth.ok, "role authentication must succeed here");
+  assert(replay.snapshot !== null, "authenticated role must provide a snapshot");
+  return { ok: true, blocked: false, reason: `role "${roleId}" authenticated` };
+}
+
+async function scenarioRoleBlock(
+  replay: ReplayState,
+  profile: VerificationProfile | null,
+  roleId: string | null,
+  replayDirRelative: string,
+): Promise<ScenarioRun | null> {
+  if (roleId === null) {
+    return null;
+  }
+  assert(replayDirRelative.length > 0, "role replay directory must not be empty");
+  const auth = await authenticateRole(replay, profile, roleId);
+  if (auth.ok) {
+    return null;
+  }
+  assert(!auth.ok, "blocked role auth result must be recorded");
+  assert(auth.reason.length > 0, "blocked role auth needs a reason");
+  const screenshot = replay.lastScreenshot;
+  const evidence = screenshot === null ? [] : [`${replayDirRelative}/${screenshot}`];
+  return { outcome: "blocked", reason: auth.reason, evidence };
+}
+
 async function runScenario(
   options: RefereeOptions,
   context: TargetContext,
   profile: VerificationProfile | null,
+  roleId: string | null,
   steps: readonly ScenarioStep[],
   oracle: OracleSpec,
   label: string,
@@ -639,21 +735,20 @@ async function runScenario(
     const opened = await openReplay(options, reset.state.entryUrl, replayDir, label, profile);
     browser = opened.browser;
     replayState = opened.replay;
-    const preShell = await preMetamorphicShell(
+    const roleBlocked = await scenarioRoleBlock(
       replayState,
-      context,
       profile,
-      replayDir,
-      options.signal,
-      oracle,
+      roleId,
+      replayDirRelative,
+    );
+    if (roleBlocked !== null) {
+      return roleBlocked;
+    }
+    const preShell = await preMetamorphicShell(
+      replayState, context, profile, replayDir, options.signal, oracle,
     );
     const replayed = await replaySteps(
-      replayState,
-      context,
-      profile,
-      replayDir,
-      steps,
-      options.signal,
+      replayState, context, profile, replayDir, steps, options.signal,
     );
     const evidence = replayEvidence(replayDirRelative, replayState);
     if (!replayed.ok) {
@@ -704,6 +799,7 @@ async function evaluateClaim(
     options,
     context,
     options.profile,
+    claim.role,
     claim.steps,
     claim.oracle,
     `claim-${claim.id}`,
@@ -801,6 +897,7 @@ async function shrinkScenario(
         options,
         context,
         profile,
+        null,
         candidate,
         task.candidate.oracle,
         `${task.candidate.id}-shrink-${attempts}`,
@@ -871,6 +968,7 @@ async function evaluateCandidate(
       options,
       context,
       profile,
+      null,
       steps,
       candidate.oracle,
       `${candidate.id}-attempt-${attempts}`,

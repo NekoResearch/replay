@@ -313,10 +313,11 @@ If a session is active and the server has capacity, the response is immediate. S
 
 ### Verification profile
 
-An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell` and optional `claims`. No secret values are allowed.
+An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell`, `roles`, `reset`, `flows`, `gaps`, `faults` and `claims`. No secret values are allowed; roles reference server environment variable names only.
 
 - `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
-- `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `steps` and a typed `oracle`.
+- `roles` is up to 16 objects with `id`, optional description, `username_env` and `password_env` pairs, and an optional `login` flow with an absolute `path`, bounded CSS `username_selector`, `password_selector`, `submit_selector` and optional `success_path`.
+- `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `role` referencing a declared role, optional `steps` and a typed `oracle`. Claims with a role authenticate from fresh state before steps; missing environment credentials or a failed login make the claim `blocked`, and credentials never enter artifacts or events.
 - `faults` is an optional list of up to 16 deterministic browser fault rules. Each rule has `id`, a same-origin path `match` ending in `*` or exact, `action` (`abort`, `status` or `delay`), `count` 1 to 50, optional `status` 100 to 599 (default 503) and optional `delayMs` 10 to 5000 (default 500). Injected requests emit a `fault` log event and do not affect other origins.
 - `reset` defaults to `{ "strategy": "fresh" }`, which destroys and recreates the target instance. `{ "strategy": "endpoint", "path": "/__reset", "method": "POST" }` calls a bounded same-origin reset endpoint and probes target health; a failed reset blocks that reproduction. `{ "strategy": "snapshot" }` commits a bounded Dockerfile-container baseline before the agent runs and recreates from that image; it is rejected for Compose targets.
 - Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions. A confirmed candidate with more than one step is delta-shrunk against fresh state for at most six reset attempts while preserving the same oracle result.

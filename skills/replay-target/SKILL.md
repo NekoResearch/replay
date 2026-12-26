@@ -161,7 +161,18 @@ After a target passes, author an optional `.replay/target/verify.json` when the 
     "allowedServices": ["app", "postgres"]
   },
   "roles": [
-    { "id": "admin", "username_env": "VERIFY_ADMIN_USER", "password_env": "VERIFY_ADMIN_PASSWORD" }
+    {
+      "id": "admin",
+      "username_env": "VERIFY_ADMIN_USER",
+      "password_env": "VERIFY_ADMIN_PASSWORD",
+      "login": {
+        "path": "/login",
+        "username_selector": "input[name=username]",
+        "password_selector": "input[name=password]",
+        "submit_selector": "button[type=submit]",
+        "success_path": "/dashboard"
+      }
+    }
   ],
   "reset": { "strategy": "fresh" },
   "flows": ["login", "create bookmark", "search", "logout"],
@@ -177,7 +188,7 @@ After a target passes, author an optional `.replay/target/verify.json` when the 
 }
 ```
 
-Use `allowedServices` from the manifest's compose service inventory. Keep claims deterministic and reference observable state, URLs, HTTP status, shell exit/stdout or browser detectors. A claim without a checkable oracle is not a claim. Persistence claims can use `persists_after_reload`; idempotency/metamorphic claims can use `metamorphic_unchanged` with a shell command that should remain unchanged before and after scenario steps; mode parity claims can use `mode_parity` with a declared reference mode and JSON field. Run `replay verify --root . --mode <id>` again after editing the profile, then run a fresh `--kind bootstrap` verification to produce `plan.json` and `report.json`.
+Use `allowedServices` from the manifest's compose service inventory. Keep claims deterministic and reference observable state, URLs, HTTP status, shell exit/stdout or browser detectors. A claim without a checkable oracle is not a claim. Add `"role": "<id>"` to authenticate with the role's login flow using server environment credentials before replay. Persistence claims can use `persists_after_reload`; idempotency/metamorphic claims can use `metamorphic_unchanged` with a shell command that should remain unchanged before and after scenario steps; mode parity claims can use `mode_parity` with a declared reference mode and JSON field. Run `replay verify --root . --mode <id>` again after editing the profile, then run a fresh `--kind bootstrap` verification to produce `plan.json` and `report.json`.
 
 ## Workflow
 
