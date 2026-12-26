@@ -186,7 +186,8 @@ function ReproductionNote({ finding }: { readonly finding: Finding }) {
   return (
     <div className="rounded-md border border-border bg-background/60 px-2.5 py-2 text-xs">
       <div className="font-medium text-foreground">
-        Reproduction: {reproduction.reproduced}/{reproduction.attempts} fresh attempts
+        Reproduction: {reproduction.reproduced}/{reproduction.attempts} fresh attempts ·{" "}
+        {reproduction.deterministic ? "deterministic" : "flaky"}
       </div>
       <div className="mt-1 text-muted-foreground">{reproduction.reason}</div>
     </div>
@@ -373,7 +374,8 @@ function RefereeCandidateRows({
           </Badge>
           <span className="font-medium text-foreground">{candidate.title}</span>
           <span className="text-muted-foreground">
-            {candidate.reproduced}/{candidate.attempts} attempts · {candidate.reason}
+            {candidate.reproduced}/{candidate.attempts} attempts ·{" "}
+            {candidate.deterministic ? "deterministic" : "flaky"} · {candidate.reason}
           </span>
         </div>
       ))}
@@ -556,6 +558,23 @@ function SessionDriverBadges({
   );
 }
 
+function SessionExportLinks({ session }: { readonly session: SessionRecord }) {
+  return (
+    <>
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.playwrightExport ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="playwright export"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.pytestExport ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="pytest export"
+      />
+    </>
+  );
+}
+
 function SessionMetaContent({
   session,
   events,
@@ -617,6 +636,7 @@ function SessionMetaContent({
         icon={<FileJson className="size-3.5" />}
         label="telemetry.json"
       />
+      <SessionExportLinks session={session} />
     </CardContent>
   );
 }

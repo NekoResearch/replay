@@ -9,8 +9,13 @@ import type {
   Finding,
   FindingEvidence,
 } from "../server/types.ts";
-import { readManifest, targetPaths, type TargetPaths } from "../state.ts";
-import { resetTarget } from "../target.ts";
+import {
+  readInstanceState,
+  readManifest,
+  targetPaths,
+  type TargetPaths,
+} from "../state.ts";
+import { probeHttp, resetTarget, resetTargetSnapshot } from "../target.ts";
 import { SHELL_TOTAL_MS_MAX } from "./contracts.ts";
 import {
   MAX_CANDIDATE_FINDINGS,
@@ -34,6 +39,7 @@ import {
 import { SCENARIO_STEPS_MAX, type ScenarioStep } from "./scenario.ts";
 import { TargetShellDriver } from "./shell-driver.ts";
 import {
+  classifyReproduction,
   deriveVerdict,
   type CandidateOutcome,
   type ClaimOutcome,
@@ -272,11 +278,51 @@ async function fetchHttpOracle(
 
 async function resetForAttempt(
   context: TargetContext,
+  profile: VerificationProfile | null,
 ): Promise<{ readonly state: { readonly entryUrl: string }; readonly error: null } | {
   readonly state: null;
   readonly error: string;
 }> {
   try {
+    const resetProfile = profile?.reset ?? { strategy: "fresh" as const };
+    const strategy = resetProfile.strategy;
+    if (strategy === "snapshot") {
+      const next = await resetTargetSnapshot(context.paths, context.manifest, context.instance);
+      assert(next.entryUrl.length > 0, "snapshot reset state must have entry URL");
+      return { state: next, error: null };
+    }
+    if (resetProfile.strategy === "endpoint") {
+      const current = readInstanceState(context.paths, context.instance);
+      if (current === null) {
+        throw new Error(`no such target instance: ${context.instance}`);
+      }
+      const base = new URL(current.entryUrl);
+      const resetUrl = new URL(resetProfile.path, base.origin);
+      if (resetUrl.origin !== base.origin) {
+        throw new Error("endpoint reset must stay on the target origin");
+      }
+      const response = await fetch(resetUrl, {
+        method: "POST",
+        redirect: "manual",
+        signal: AbortSignal.timeout(FETCH_ORACLE_TIMEOUT_MS),
+      });
+      try {
+        await response.body?.cancel();
+      } catch {
+        void response.status;
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`endpoint reset returned ${response.status}`);
+      }
+      const probe = await probeHttp(
+        `${current.entryUrl}${context.manifest.health.path}`,
+        FETCH_ORACLE_TIMEOUT_MS,
+      );
+      if (!probe.ok || probe.status !== context.manifest.health.expectStatus) {
+        throw new Error("endpoint reset did not return the target to healthy state");
+      }
+      return { state: current, error: null };
+    }
     const reset = await resetTarget(context.paths, context.manifest, context.instance);
     assert(reset.state.entryUrl.length > 0, "reset state must have entry URL");
     return { state: reset.state, error: null };
@@ -473,7 +519,7 @@ async function runScenario(
   const replayDirRelative = `repro/${label}`;
   const replayDir = join(options.artifactsDir, replayDirRelative);
   mkdirSync(replayDir, { recursive: true });
-  const reset = await resetForAttempt(context);
+  const reset = await resetForAttempt(context, profile);
   if (reset.state === null) {
     return { outcome: "blocked", reason: `fresh reset failed: ${reset.error}`, evidence: [] };
   }
@@ -604,6 +650,53 @@ interface CandidateTask {
   readonly regression: boolean;
 }
 
+const SHRINK_ATTEMPTS_MAX = 6;
+
+async function shrinkScenario(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<{ readonly steps: readonly ScenarioStep[]; readonly attempts: number }> {
+  let current = [...task.steps];
+  let attempts = 0;
+  if (current.length <= 1) {
+    return { steps: current, attempts };
+  }
+  let changed = true;
+  while (changed && attempts < SHRINK_ATTEMPTS_MAX && current.length > 0) {
+    changed = false;
+    for (let index = 0; index < current.length && attempts < SHRINK_ATTEMPTS_MAX; index += 1) {
+      if (options.signal.aborted) {
+        return { steps: current, attempts };
+      }
+      if (performance.now() > deadline) {
+        budget.exhausted = true;
+        return { steps: current, attempts };
+      }
+      const candidate = [...current.slice(0, index), ...current.slice(index + 1)];
+      attempts += 1;
+      const run = await runScenario(
+        options,
+        context,
+        profile,
+        candidate,
+        task.candidate.oracle,
+        `${task.candidate.id}-shrink-${attempts}`,
+      );
+      if (run.outcome === "pass") {
+        current = candidate;
+        changed = true;
+        break;
+      }
+    }
+  }
+  assert(current.length <= task.steps.length, "shrink must not add steps");
+  return { steps: current, attempts };
+}
+
 async function evaluateCandidate(
   options: RefereeOptions,
   context: TargetContext | null,
@@ -667,7 +760,7 @@ async function evaluateCandidate(
     lastReason = run.reason;
     if (run.outcome === "pass") {
       reproduced += 1;
-      break;
+      continue;
     }
     if (run.outcome === "blocked" || run.outcome === "error") {
       blockedOrError = true;
@@ -676,21 +769,32 @@ async function evaluateCandidate(
       lastReason = `blocked: ${run.reason}`;
     }
   }
+  const classification = classifyReproduction(
+    attempts,
+    reproduced,
+    blockedOrError,
+    task.regression,
+  );
   const allEvidence = relevantEvidencePaths(steps, steps.length, extraEvidence);
   const hashed = hashEvidence(options.artifactsDir, allEvidence);
-  if (reproduced > 0) {
+  if (classification.outcome === "confirmed") {
+    const shrunk = task.steps.length > 1 && context !== null
+      ? await shrinkScenario(options, context, profile, task, deadline, budget)
+      : { steps, attempts: 0 };
     const reproduction = {
       attempts,
       reproduced,
+      deterministic: classification.deterministic,
       outcome: "confirmed" as const,
       reason: lastReason,
     };
     const finding: Finding = {
       ...base,
-      steps: stepsText,
+      steps: scenarioStepsText(shrunk.steps),
       evidence: hashed,
       reproduction,
     };
+    assert(shrunk.steps.length <= task.steps.length, "finding scenario must shrink or stay same");
     return {
       finding,
       outcome: {
@@ -700,11 +804,12 @@ async function evaluateCandidate(
         outcome: "confirmed",
         attempts,
         reproduced,
+        deterministic: classification.deterministic,
         reason: lastReason,
       },
     };
   }
-  if (task.regression && !blockedOrError && attempts > 0) {
+  if (classification.outcome === "passed") {
     const outcome: CandidateOutcome = {
       candidateId: candidate.id,
       title: candidate.title,
@@ -712,6 +817,7 @@ async function evaluateCandidate(
       outcome: "passed",
       attempts,
       reproduced,
+      deterministic: classification.deterministic,
       reason: lastReason,
     };
     assert(outcome.outcome === "passed", "regression miss must be reported as passed");
@@ -734,6 +840,7 @@ async function evaluateCandidate(
       outcome: "quarantined",
       attempts,
       reproduced,
+      deterministic: false,
       reason: lastReason,
     },
   };
@@ -753,7 +860,13 @@ function buildQuarantined(
     ...base,
     steps: stepsText,
     evidence,
-    reproduction: { attempts, reproduced, outcome: "quarantined", reason },
+    reproduction: {
+      attempts,
+      reproduced,
+      deterministic: false,
+      outcome: "quarantined",
+      reason,
+    },
   };
 }
 
@@ -778,6 +891,7 @@ function quarantined(
       outcome: "quarantined",
       attempts,
       reproduced,
+      deterministic: false,
       reason,
     },
   };
@@ -794,6 +908,7 @@ function legacyQuarantine(finding: Finding, index: number): CandidateOutcome {
     outcome: "quarantined",
     attempts: 0,
     reproduced: 0,
+    deterministic: false,
     reason: "finish findings lack a typed oracle; use propose_finding",
   };
 }
@@ -955,6 +1070,7 @@ function mergeLegacyFindings(
       reproduction: {
         attempts: 0,
         reproduced: 0,
+        deterministic: false,
         outcome: "quarantined",
         reason: outcome.reason,
       },
@@ -1116,7 +1232,7 @@ function buildScenarioArtifact(
     mode: options.mode,
     target: options.target,
     initial: {
-      reset: "fresh",
+      reset: options.profile?.reset.strategy ?? "fresh",
       scenarioOverflow: options.scenarioOverflow,
     },
     steps: options.scenario,

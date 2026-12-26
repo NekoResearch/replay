@@ -1,10 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromiumStatus } from "../src/server/chromium.ts";
 import { readManifest, targetPaths } from "../src/state.ts";
-import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
+import {
+  buildTarget,
+  captureInTarget,
+  downTarget,
+  loadPaths,
+  prepareTargetSnapshot,
+  upTarget,
+} from "../src/target.ts";
 import { type CandidateFinding } from "../src/verifier/findings.ts";
 import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
@@ -72,6 +79,7 @@ describe("referee fresh-state reproduction e2e", () => {
       skipBuild: true,
       mode: null,
     });
+    await prepareTargetSnapshot(paths, manifest, up.state.name);
     try {
       const artifactsDir = mkdtempSync(join(tmpdir(), "replay-referee-artifacts-"));
       const profile = parseVerificationProfile({
@@ -123,7 +131,8 @@ describe("referee fresh-state reproduction e2e", () => {
       expect(confirmed.findings.length).toBe(1);
       expect(confirmed.findings[0]?.id).toBe("cand-01");
       expect(confirmed.findings[0]?.reproduction?.outcome).toBe("confirmed");
-      expect(confirmed.findings[0]?.reproduction?.reproduced).toBe(1);
+      expect(confirmed.findings[0]?.reproduction?.reproduced).toBe(2);
+      expect(confirmed.findings[0]?.reproduction?.deterministic).toBe(true);
       const evidence = confirmed.findings[0]?.evidence ?? [];
       expect(evidence.length).toBeGreaterThan(0);
       expect(evidence[0]?.sha256.length).toBe(64);
@@ -225,9 +234,94 @@ describe("referee fresh-state reproduction e2e", () => {
       expect(failed.verdict).toBe("failed");
       expect(failed.report.claims[0]?.outcome).toBe("failed");
       expect(failed.report.confirmedFindings).toBe(0);
+
+      const shrinkScenario = [
+        { driver: "browser" as const, action: "snapshot", args: {}, evidence: [] },
+        {
+          driver: "browser" as const,
+          action: "navigate",
+          args: { url: "/" },
+          evidence: [],
+        },
+      ];
+      const shrunk = await runReferee({
+        sessionId: "s-referee-12345682",
+        artifactsDir: join(artifactsDir, "shrink"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile,
+        scenario: shrinkScenario,
+        scenarioOverflow: false,
+        candidates: [{ ...candidate, id: "cand-03", stepCount: 2 }],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(shrunk.findings.length).toBe(1);
+      const shrunkLines = shrunk.findings[0]?.steps.split("\n").filter((line) => line.length > 0)
+        ?? [];
+      expect(shrunkLines.length).toBeLessThan(2);
+
+      const endpointProfile = parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["target"] },
+        reset: { strategy: "endpoint", path: "/__reset" },
+      });
+      const endpointFailed = await runReferee({
+        sessionId: "s-referee-12345683",
+        artifactsDir: join(artifactsDir, "endpoint-fail"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: endpointProfile,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [candidate],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(endpointFailed.verdict).toBe("inconclusive");
+      expect(endpointFailed.report.candidates[0]?.outcome).toBe("quarantined");
+      expect(endpointFailed.report.candidates[0]?.reason).toContain("endpoint reset");
+
+      const mutated = await captureInTarget(paths, manifest, up.state.name, {
+        service: "target",
+        command: ["sh", "-c", "printf mutated > /www/index.html"],
+        timeoutMs: 5_000,
+        outputCharsMax: 1_000,
+      });
+      expect(mutated.code).toBe(0);
+      const snapshotProfile = parseVerificationProfile({
+        version: 1,
+        shell: { enabled: true, allowedServices: ["target"] },
+        reset: { strategy: "snapshot" },
+      });
+      const snapshotRun = await runReferee({
+        sessionId: "s-referee-12345684",
+        artifactsDir: join(artifactsDir, "snapshot-reset"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: snapshotProfile,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [{ ...candidate, id: "cand-04" }],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(snapshotRun.findings.length).toBe(1);
+      expect(snapshotRun.findings[0]?.reproduction?.outcome).toBe("confirmed");
+      expect(snapshotRun.verdict).toBe("failed");
+
       rmSync(artifactsDir, { recursive: true, force: true });
     } finally {
       await downTarget(paths, manifest, { name: up.state.name, all: false });
     }
-  }, 240_000);
+    expect(
+      existsSync(join(paths.stateDir, "snapshots", `${up.state.name}.json`)),
+    ).toBe(false);
+  }, 300_000);
 });

@@ -314,10 +314,11 @@ An optional `.replay/target/verify.json` in the target root enables deterministi
 
 - `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
 - `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `steps` and a typed `oracle`.
-- Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions.
+- `reset` defaults to `{ "strategy": "fresh" }`, which destroys and recreates the target instance. `{ "strategy": "endpoint", "path": "/__reset", "method": "POST" }` calls a bounded same-origin reset endpoint and probes target health; a failed reset blocks that reproduction. `{ "strategy": "snapshot" }` commits a bounded Dockerfile-container baseline before the agent runs and recreates from that image; it is rejected for Compose targets.
+- Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions. A confirmed candidate with more than one step is delta-shrunk against fresh state for at most six reset attempts while preserving the same oracle result.
 - Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, and `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value.
 
-The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined. Confirmed candidates are promoted to a bounded regression pack at `<targetRoot>/.replay/.state/verify/regressions.json`; commit and PR runs select up to 12 impact-matched regressions and record a `passed`, `confirmed` or `quarantined` outcome for each.
+The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined. Reproduction is deterministic only when both bounded attempts reproduce the oracle; flaky findings remain confirmed for the session verdict but are not promoted to the regression gate. Confirmed candidates are promoted to a bounded regression pack at `<targetRoot>/.replay/.state/verify/regressions.json`; commit and PR runs select up to 12 impact-matched regressions and record a `passed`, `confirmed` or `quarantined` outcome for each. Sessions with a regression pack also write `artifacts/exports/regressions.playwright.ts` and `artifacts/exports/regressions.pytest.py`, embedding the exact scenario steps and oracle data.
 
 ### Session record
 
@@ -494,6 +495,10 @@ data/web-sessions/<session-id>/
   agent-state.json
   artifacts/
     scenario.json
+    coverage.json
+    exports/
+      regressions.playwright.ts
+      regressions.pytest.py
     steps/0000.png
     steps/<step>.png
     shell/shell-0001.txt

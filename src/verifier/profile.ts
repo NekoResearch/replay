@@ -36,9 +36,12 @@ export interface VerificationRole {
   readonly passwordEnv: string | null;
 }
 
-export interface ResetProfile {
-  readonly strategy: "fresh";
-}
+export type ResetProfile =
+  | { readonly strategy: "fresh" }
+  | { readonly strategy: "endpoint"; readonly path: string; readonly method: "POST" }
+  | { readonly strategy: "snapshot" };
+
+export const RESET_PROFILE_KEYS = new Set(["strategy", "path", "method"]);
 
 export interface VerificationProfile {
   readonly version: 1;
@@ -54,7 +57,6 @@ const PROFILE_KEYS = new Set(["version", "shell", "claims", "roles", "reset", "f
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
 const CLAIM_KEYS = new Set(["id", "title", "required", "steps", "oracle"]);
 const ROLE_KEYS = new Set(["id", "description", "username_env", "password_env"]);
-const RESET_KEYS = new Set(["strategy"]);
 const MAX_PROFILE_BYTES = 65_536;
 const MAX_SERVICES = 16;
 const MAX_CLAIMS = 200;
@@ -290,14 +292,41 @@ function parseReset(raw: unknown): ResetProfile {
     throw new VerificationProfileError("reset must be an object");
   }
   for (const key of Object.keys(raw)) {
-    if (!RESET_KEYS.has(key)) {
+    if (!RESET_PROFILE_KEYS.has(key)) {
       throw new VerificationProfileError(`reset: unknown key "${key}"`);
     }
   }
-  if (raw["strategy"] !== "fresh") {
-    throw new VerificationProfileError('reset.strategy must be "fresh"');
+  const strategy = raw["strategy"];
+  if (strategy === "fresh") {
+    if (raw["path"] !== undefined || raw["method"] !== undefined) {
+      throw new VerificationProfileError("fresh reset does not accept path or method");
+    }
+    return { strategy: "fresh" };
   }
-  return { strategy: "fresh" };
+  if (strategy === "snapshot") {
+    if (raw["path"] !== undefined || raw["method"] !== undefined) {
+      throw new VerificationProfileError("snapshot reset does not accept path or method");
+    }
+    return { strategy: "snapshot" };
+  }
+  if (strategy === "endpoint") {
+    const path = raw["path"];
+    const method = raw["method"] ?? "POST";
+    if (
+      typeof path !== "string" ||
+      path.length === 0 ||
+      path.length > 500 ||
+      !path.startsWith("/") ||
+      /[\u0000-\u001f\u007f]/.test(path)
+    ) {
+      throw new VerificationProfileError("endpoint reset needs a safe absolute path");
+    }
+    if (method !== "POST") {
+      throw new VerificationProfileError("endpoint reset method must be POST");
+    }
+    return { strategy: "endpoint", path, method };
+  }
+  throw new VerificationProfileError("reset.strategy must be fresh, endpoint or snapshot");
 }
 
 function parseTextList(raw: unknown, label: string, max: number): string[] {
@@ -342,7 +371,12 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
   assert(profile.shell.enabled || profile.shell.defaultService === null, "disabled shell default");
   assert(profile.claims.length <= MAX_CLAIMS, "profile claims must stay bounded");
   assert(profile.roles.length <= MAX_ROLES, "profile roles must stay bounded");
-  assert(profile.reset.strategy === "fresh", "profile reset must be fresh");
+  assert(
+    profile.reset.strategy === "fresh" ||
+      profile.reset.strategy === "endpoint" ||
+      profile.reset.strategy === "snapshot",
+    "profile reset strategy must be valid",
+  );
   return profile;
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
 import { TargetStore, type TargetRecord } from "./targets.ts";
@@ -6,6 +6,7 @@ import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
 import { chromiumStatus } from "./chromium.ts";
 import { readManifest, targetPaths } from "../state.ts";
+import { prepareTargetSnapshot } from "../target.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
 import { readVerificationProfile, type VerificationProfile } from "../verifier/profile.ts";
 import { runReferee } from "../verifier/referee.ts";
@@ -31,6 +32,10 @@ import {
   upsertRegressions,
   type RegressionScenario,
 } from "../verifier/regressions.ts";
+import {
+  renderPlaywrightExport,
+  renderPytestExport,
+} from "../verifier/export.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -626,6 +631,8 @@ function createQueuedRecords(
         report: null,
         states: null,
         coverage: null,
+        playwrightExport: null,
+        pytestExport: null,
       },
       usage: emptyUsage(),
     };
@@ -647,7 +654,7 @@ function persistConfirmedRegressions(
   assert(root.length > 0, "regression persistence needs a target root");
   const incoming: RegressionScenario[] = [];
   for (const finding of findings) {
-    if (finding.id === undefined) {
+    if (finding.id === undefined || finding.reproduction?.deterministic !== true) {
       continue;
     }
     const candidate = candidates.find((item) => item.id === finding.id);
@@ -1168,6 +1175,8 @@ export class SessionManager {
         report: null,
         states: null,
         coverage: null,
+        playwrightExport: null,
+        pytestExport: null,
       },
       usage: emptyUsage(),
     };
@@ -1196,14 +1205,27 @@ export class SessionManager {
           throw new SessionStoppedError();
         }
       }
+      const profile = record.targetRoot === null
+        ? null
+        : readVerificationProfile(record.targetRoot);
+      if (profile?.reset.strategy === "snapshot") {
+        if (record.targetRoot === null || record.targetInstance === null) {
+          throw new Error("snapshot reset requires an attached target instance");
+        }
+        const paths = targetPaths(record.targetRoot);
+        const manifest = readManifest(paths);
+        const snapshot = await prepareTargetSnapshot(paths, manifest, record.targetInstance);
+        emit("reset.prepared", {
+          strategy: "snapshot",
+          instance: record.targetInstance,
+          imageId: snapshot.imageId,
+        });
+      }
       const launched = await this.launchBrowser(id, record, emit);
       browser = launched.browser;
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
       }
-      const profile = record.targetRoot === null
-        ? null
-        : readVerificationProfile(record.targetRoot);
       const freshCtx = this.freshContexts.get(id);
       const regressions = record.targetRoot === null
         ? []
@@ -1298,6 +1320,26 @@ export class SessionManager {
           );
         } catch (caught) {
           state.error = state.error ?? `regression persistence failed: ${messageOf(caught)}`;
+        }
+      }
+      if (record.targetRoot !== null) {
+        try {
+          const pack = loadRegressions(record.targetRoot);
+          if (pack.length > 0) {
+            const exportDir = join(this.store.artifactsDir(id), "exports");
+            mkdirSync(exportDir, { recursive: true });
+            const playwright = renderPlaywrightExport(pack);
+            const pytest = renderPytestExport(pack);
+            writeFileSync(join(exportDir, "regressions.playwright.ts"), playwright);
+            writeFileSync(join(exportDir, "regressions.pytest.py"), pytest);
+            state.artifacts = {
+              ...state.artifacts,
+              playwrightExport: "exports/regressions.playwright.ts",
+              pytestExport: "exports/regressions.pytest.py",
+            };
+          }
+        } catch (caught) {
+          state.error = state.error ?? `regression export failed: ${messageOf(caught)}`;
         }
       }
       const reportText = `${JSON.stringify({

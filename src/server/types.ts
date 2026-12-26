@@ -11,6 +11,7 @@ export interface FindingEvidence {
 export interface FindingReproduction {
   readonly attempts: number;
   readonly reproduced: number;
+  readonly deterministic: boolean;
   readonly outcome: "confirmed" | "quarantined";
   readonly reason: string;
 }
@@ -90,6 +91,8 @@ export interface SessionArtifacts {
   readonly report?: string | null;
   readonly states?: string | null;
   readonly coverage?: string | null;
+  readonly playwrightExport?: string | null;
+  readonly pytestExport?: string | null;
 }
 
 export interface SessionUsage {

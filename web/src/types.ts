@@ -19,6 +19,7 @@ export interface Finding {
   readonly reproduction?: {
     readonly attempts: number;
     readonly reproduced: number;
+    readonly deterministic?: boolean;
     readonly outcome: "confirmed" | "quarantined";
     readonly reason: string;
   };
@@ -42,6 +43,7 @@ export interface RefereeReport {
     readonly outcome: "confirmed" | "quarantined" | "passed";
     readonly attempts: number;
     readonly reproduced: number;
+    readonly deterministic?: boolean;
     readonly reason: string;
   }[];
   readonly confirmedFindings: number;
@@ -61,6 +63,8 @@ export interface SessionArtifacts {
   readonly report?: string | null;
   readonly states?: string | null;
   readonly coverage?: string | null;
+  readonly playwrightExport?: string | null;
+  readonly pytestExport?: string | null;
 }
 
 export interface SessionUsage {

@@ -105,9 +105,9 @@ Source checkouts store sessions and traces under `<repo>/data`. Installed packag
 Start the app with `replay web` from an installed package, or `bun run web` from a source checkout. It listens on `http://127.0.0.1:4174` by default.
 
 1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenRouter or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
-2. Add a running target URL on **Targets**, or store a target with an absolute `repoRoot` for fresh verification. For fresh targets, add optional `.replay/target/verify.json` with allowed shell services and deterministic claims.
+2. Add a running target URL on **Targets**, or store a target with an absolute `repoRoot` for fresh verification. For fresh targets, add optional `.replay/target/verify.json` with allowed shell services, reset strategy and deterministic claims.
 3. Start a run on **Agent**. Choose shared URL exploration, bootstrap or commit verification, and up to four exploration directions. Fresh verification builds the checked-out revision and gives every direction its own isolated target instance.
-4. Inspect the session: derived verdict, driver descriptors, fresh target binding, referee claim coverage and reproduction results, confirmed and quarantined findings with evidence links, shell steps, screenshots, page snapshots, console and network logs, optional video, Playwright trace and `scenario.json`. Sessions live under the data root.
+4. Inspect the session: derived verdict, driver descriptors, fresh target binding, referee claim coverage and reproduction results, confirmed and quarantined findings with evidence links, shell steps, screenshots, page snapshots, console and network logs, optional video, Playwright trace, `scenario.json`, `plan.json`, `report.json`, `coverage.json` and Playwright/pytest regression exports. Sessions live under the data root.
 
 Browser runs need Chromium. When it is missing, `replay run` checks server health first. On an interactive local terminal it offers to install Chromium for the server's Playwright version. Non-interactive runs and remote servers exit with the exact install command.
 

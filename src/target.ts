@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -1357,6 +1364,11 @@ export async function downTarget(
   if (errors.length > 0) {
     throw new TargetError(errors.join("\n"));
   }
+  for (const name of destroyed) {
+    if (name !== "<orphan>") {
+      await cleanupTargetSnapshot(paths, manifest, name);
+    }
+  }
   assert(options.all || destroyed.length === 1, "single down must destroy one instance");
   return destroyed;
 }
@@ -1687,6 +1699,189 @@ export async function captureInTarget(
     truncated: bounded.truncated || result.stdout.includes("...[truncated "),
     durationMs: Math.round(result.durationMs),
   };
+}
+
+export interface TargetSnapshotRecord {
+  readonly version: 1;
+  readonly name: string;
+  readonly image: string;
+  readonly imageId: string;
+  readonly imageFingerprint: string;
+  readonly rev: string;
+  readonly targetMode: string;
+  readonly createdAt: number;
+}
+
+const SNAPSHOT_IMAGE_PREFIX = "replay-snapshot-";
+const SNAPSHOT_COMMIT_TIMEOUT_MS = 30_000;
+
+function snapshotRecordFile(paths: TargetPaths, name: string): string {
+  assert(name.length > 0, "snapshot record needs an instance name");
+  const dir = resolve(paths.stateDir, "snapshots");
+  const file = resolve(dir, `${name}.json`);
+  assert(file.startsWith(paths.stateDir), "snapshot record must stay under state");
+  return file;
+}
+
+function readSnapshotRecord(paths: TargetPaths, name: string): TargetSnapshotRecord | null {
+  const file = snapshotRecordFile(paths, name);
+  if (!existsSync(file)) {
+    return null;
+  }
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return null;
+    }
+    const record = raw as Record<string, unknown>;
+    if (
+      record["version"] !== 1 ||
+      record["name"] !== name ||
+      typeof record["image"] !== "string" ||
+      typeof record["imageId"] !== "string" ||
+      typeof record["imageFingerprint"] !== "string" ||
+      typeof record["rev"] !== "string" ||
+      typeof record["targetMode"] !== "string" ||
+      typeof record["createdAt"] !== "number"
+    ) {
+      return null;
+    }
+    const parsed: TargetSnapshotRecord = {
+      version: 1,
+      name,
+      image: record["image"],
+      imageId: record["imageId"],
+      imageFingerprint: record["imageFingerprint"],
+      rev: record["rev"],
+      targetMode: record["targetMode"],
+      createdAt: record["createdAt"],
+    };
+    return parsed.image.startsWith(SNAPSHOT_IMAGE_PREFIX) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSnapshotRecord(paths: TargetPaths, record: TargetSnapshotRecord): void {
+  assert(record.name.length > 0, "snapshot record needs a name");
+  const file = snapshotRecordFile(paths, record.name);
+  mkdirSync(resolve(paths.stateDir, "snapshots"), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`);
+  renameSync(tmp, file);
+  assert(existsSync(file), "snapshot record must exist after write");
+}
+
+export async function prepareTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<TargetSnapshotRecord> {
+  assert(paths.root.length > 0, "snapshot preparation needs a target root");
+  assert(name.length > 0, "snapshot preparation needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  if (state.mode !== "container" || state.containerName === null) {
+    throw new TargetError("snapshot reset supports Dockerfile container targets only");
+  }
+  const existing = readSnapshotRecord(paths, name);
+  if (existing !== null) {
+    const existingId = await imageIdOf(existing.image);
+    if (existingId === existing.imageId) {
+      return existing;
+    }
+  }
+  const image = `${SNAPSHOT_IMAGE_PREFIX}${manifest.id}-${rootHash(paths.root)}-${name}`;
+  const commit = await dockerCapture(
+    ["commit", state.containerName, image],
+    SNAPSHOT_COMMIT_TIMEOUT_MS,
+  );
+  if (commit.code !== 0) {
+    const detail = (commit.stderr || commit.stdout).trim();
+    throw new TargetError(`docker commit snapshot failed: ${detail}`);
+  }
+  const imageId = await imageIdOf(image);
+  const imageFingerprint = await imageFingerprintOf(image);
+  if (imageId === null || imageFingerprint === null) {
+    throw new TargetError(`snapshot image ${image} could not be inspected`);
+  }
+  const record: TargetSnapshotRecord = {
+    version: 1,
+    name,
+    image,
+    imageId,
+    imageFingerprint,
+    rev: state.rev,
+    targetMode: state.targetMode,
+    createdAt: Date.now(),
+  };
+  writeSnapshotRecord(paths, record);
+  assert(record.imageId === imageId, "snapshot image id must round-trip");
+  return record;
+}
+
+export async function resetTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<InstanceState> {
+  assertInstanceName(name);
+  return withLock(paths, instanceLockKey(name), instanceLockOptions(manifest), async () => {
+    const state = readInstanceState(paths, name);
+    if (state === null) {
+      throw new TargetError(`no such target instance: ${name}`);
+    }
+    const record = readSnapshotRecord(paths, name);
+    if (record === null) {
+      throw new TargetError("snapshot reset called before snapshot preparation");
+    }
+    if (state.mode !== "container") {
+      throw new TargetError("snapshot reset supports Dockerfile container targets only");
+    }
+    const mode = resolveMode(manifest, state.targetMode);
+    const startedAt = performance.now();
+    await destroyInstance(paths, manifest, state);
+    const next = await startContainer(
+      paths,
+      manifest,
+      name,
+      record.image,
+      record.imageId,
+      record.imageFingerprint,
+      state.rev,
+      state.entryPort,
+      mode,
+    );
+    assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
+    const resetMs = performance.now() - startedAt;
+    appendRuntimeEvent(paths, name, "target.reset", {
+      targetId: manifest.id,
+      mode: next.targetMode,
+      resetMs: Math.round(resetMs),
+      strategy: "snapshot",
+    });
+    return next;
+  });
+}
+
+export async function cleanupTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<void> {
+  assert(paths.root.length > 0, "snapshot cleanup needs a root");
+  assert(name.length > 0, "snapshot cleanup needs a name");
+  const record = readSnapshotRecord(paths, name);
+  rmSync(snapshotRecordFile(paths, name), { force: true });
+  if (record === null) {
+    return;
+  }
+  if (!record.image.startsWith(`${SNAPSHOT_IMAGE_PREFIX}${manifest.id}-`)) {
+    return;
+  }
+  await dockerCapture(["image", "rm", "-f", record.image], 30_000);
 }
 
 export function loadPaths(root: string): TargetPaths {

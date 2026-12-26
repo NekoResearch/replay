@@ -72,7 +72,15 @@ import {
   parseVerificationRequest,
   VerificationRequestError,
 } from "../src/verifier/verification-request.ts";
-import { deriveVerdict, type VerdictInput } from "../src/verifier/verdict.ts";
+import {
+  renderPlaywrightExport,
+  renderPytestExport,
+} from "../src/verifier/export.ts";
+import {
+  classifyReproduction,
+  deriveVerdict,
+  type VerdictInput,
+} from "../src/verifier/verdict.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-invariants-"));
 
@@ -357,13 +365,24 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     expect(profile.roles.length).toBe(1);
     expect(profile.roles[0]?.passwordEnv).toBe("VERIFY_ADMIN_PASSWORD");
     expect(profile.reset.strategy).toBe("fresh");
+    expect(parseVerificationProfile({ version: 1, reset: { strategy: "snapshot" } }).reset.strategy)
+      .toBe("snapshot");
+    const endpoint = parseVerificationProfile({
+      version: 1,
+      reset: { strategy: "endpoint", path: "/__reset", method: "POST" },
+    });
+    expect(endpoint.reset.strategy).toBe("endpoint");
     expect(profile.flows).toEqual(["login", "create bookmark"]);
     expect(profile.gaps).toEqual(["email stub"]);
     for (const bad of [
       { version: 1, roles: [{ id: "admin", password: "plain" }] },
       { version: 1, roles: [{ id: "admin", password_env: "lowercase" }] },
       { version: 1, roles: [{ id: "admin" }, { id: "admin" }] },
-      { version: 1, reset: { strategy: "snapshot" } },
+      { version: 1, reset: { strategy: "magic" } },
+      { version: 1, reset: { strategy: "snapshot", path: "/x" } },
+      { version: 1, reset: { strategy: "endpoint" } },
+      { version: 1, reset: { strategy: "endpoint", path: "no-slash" } },
+      { version: 1, reset: { strategy: "endpoint", path: "/x", method: "GET" } },
       { version: 1, reset: { strategy: "fresh", extra: true } },
       { version: 1, flows: [""] },
       { version: 1, gaps: ["x".repeat(501)] },
@@ -585,6 +604,85 @@ describe("INV-PR-1 regression pack selection and CLI exit codes", () => {
     expect(
       runExitCode([session("completed", "blocked"), session("completed", "failed")]),
     ).toBe(1);
+  });
+});
+
+describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () => {
+  test("classifies bounded reproduction attempts for deterministic and flaky outcomes", () => {
+    let checked = 0;
+    for (let attempts = 0; attempts <= 2; attempts += 1) {
+      for (let reproduced = 0; reproduced <= attempts; reproduced += 1) {
+        for (const blocked of [false, true]) {
+          for (const regression of [false, true]) {
+            const result = classifyReproduction(attempts, reproduced, blocked, regression);
+            checked += 1;
+            if (reproduced === 2 && attempts === 2 && !blocked) {
+              expect(result).toEqual({ outcome: "confirmed", deterministic: true });
+            } else if (regression && reproduced > 0 && reproduced < 2) {
+              expect(result).toEqual({ outcome: "quarantined", deterministic: false });
+            } else if (reproduced > 0) {
+              expect(result.outcome).toBe("confirmed");
+              expect(result.deterministic).toBe(false);
+            } else if (regression && attempts > 0 && !blocked) {
+              expect(result.outcome).toBe("passed");
+              expect(result.deterministic).toBe(attempts === 2);
+            } else {
+              expect(result).toEqual({ outcome: "quarantined", deterministic: false });
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(24);
+    expect(() => classifyReproduction(3, 1, false, false)).toThrow();
+    expect(() => classifyReproduction(1, 2, false, false)).toThrow();
+  });
+
+  test("exports Playwright and pytest artifacts with identical scenario data", () => {
+    const scenarios = [
+      createRegressionScenario({
+        title: "Bookmark bug",
+        severity: "blocker",
+        expected: "no marker",
+        actual: "marker visible",
+        steps: [
+          { driver: "browser", action: "navigate", args: { url: "/bookmarks" }, evidence: [] },
+          { driver: "shell", action: "exec", args: { command: "true" }, evidence: [] },
+        ],
+        oracle: parseOracle({ kind: "text_present", text: "BUG_MARKER" }),
+        sourceSessionId: "s-test-12345678",
+        lastRevision: "abc123",
+      }),
+      createRegressionScenario({
+        title: "Settings status",
+        severity: "minor",
+        expected: "ok true",
+        actual: "ok false",
+        steps: [],
+        oracle: parseOracle({
+          kind: "http_json_equals",
+          path: "/api/status",
+          field: "ok",
+          value: true,
+        }),
+        sourceSessionId: "s-test-12345678",
+        lastRevision: null,
+      }),
+    ];
+    const playwright = renderPlaywrightExport(scenarios);
+    const pytest = renderPytestExport(scenarios);
+    expect(playwright).toContain("test.describe");
+    expect(pytest).toContain("sync_playwright");
+    expect(playwright.length).toBeLessThanOrEqual(500_000);
+    expect(pytest.length).toBeLessThanOrEqual(500_000);
+    const extract = (source: string): unknown => {
+      const match = /REPLAY_SCENARIOS_JSON = ("(?:\\.|[^"\\])*")/.exec(source);
+      expect(match).not.toBeNull();
+      const literal = JSON.parse(match?.[1] ?? "\"\"") as string;
+      return JSON.parse(literal);
+    };
+    expect(extract(playwright)).toEqual(scenarios);
+    expect(extract(pytest)).toEqual(scenarios);
   });
 });
 

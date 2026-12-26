@@ -30,6 +30,7 @@ export interface RegressionScenario {
   readonly sourceSessionId: string;
   readonly lastRevision: string | null;
   readonly verdictAtCapture: SessionVerdict;
+  readonly deterministic: boolean;
 }
 
 export interface RegressionStore {
@@ -113,6 +114,7 @@ export function createRegressionScenario(input: RegressionInput): RegressionScen
     sourceSessionId: input.sourceSessionId,
     lastRevision,
     verdictAtCapture: input.verdictAtCapture ?? "failed",
+    deterministic: true,
   };
   assert(scenario.id.length === 16, "regression id must be 16 characters");
   assert(scenario.steps.length <= SCENARIO_STEPS_MAX, "regression steps bounded");
@@ -131,6 +133,7 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
   const sourceSessionId = raw["sourceSessionId"];
   const lastRevision = raw["lastRevision"];
   const verdict = raw["verdictAtCapture"];
+  const deterministic = raw["deterministic"] === undefined ? true : raw["deterministic"];
   if (
     typeof id !== "string" || !REGRESSION_ID_PATTERN.test(id) ||
     typeof title !== "string" || title.trim().length === 0 || title.length > MAX_TITLE_CHARS ||
@@ -140,7 +143,8 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
     typeof sourceSessionId !== "string" || !SESSION_ID_PATTERN.test(sourceSessionId) ||
     (lastRevision !== null &&
       (typeof lastRevision !== "string" || !REVISION_PATTERN.test(lastRevision))) ||
-    typeof verdict !== "string" || !VERDICTS.includes(verdict as SessionVerdict)
+    typeof verdict !== "string" || !VERDICTS.includes(verdict as SessionVerdict) ||
+    typeof deterministic !== "boolean"
   ) {
     return null;
   }
@@ -169,6 +173,7 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
     sourceSessionId,
     lastRevision,
     verdictAtCapture: verdict as SessionVerdict,
+    deterministic,
   };
 }
 

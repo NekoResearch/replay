@@ -31,7 +31,40 @@ export interface CandidateOutcome {
   readonly outcome: "confirmed" | "quarantined" | "passed";
   readonly attempts: number;
   readonly reproduced: number;
+  readonly deterministic: boolean;
   readonly reason: string;
+}
+
+export interface ReproductionClassification {
+  readonly outcome: "confirmed" | "quarantined" | "passed";
+  readonly deterministic: boolean;
+}
+
+export function classifyReproduction(
+  attempts: number,
+  reproduced: number,
+  blockedOrError: boolean,
+  regression: boolean,
+): ReproductionClassification {
+  assert(attempts >= 0 && attempts <= 2, "reproduction attempts must stay bounded");
+  assert(reproduced >= 0 && reproduced <= attempts, "reproduced count cannot exceed attempts");
+  assert(typeof blockedOrError === "boolean", "blocked flag must be boolean");
+  assert(typeof regression === "boolean", "regression flag must be boolean");
+  const deterministic =
+    attempts === 2 && reproduced === 2 && !blockedOrError;
+  if (reproduced > 0) {
+    if (regression && reproduced < 2) {
+      return { outcome: "quarantined", deterministic: false };
+    }
+    return { outcome: "confirmed", deterministic };
+  }
+  if (regression) {
+    if (attempts > 0 && !blockedOrError) {
+      return { outcome: "passed", deterministic: attempts === 2 };
+    }
+    return { outcome: "quarantined", deterministic: false };
+  }
+  return { outcome: "quarantined", deterministic: false };
 }
 
 export interface RefereeReport {

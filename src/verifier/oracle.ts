@@ -282,6 +282,48 @@ function jsonFieldValue(body: string, field: string): unknown {
   return current;
 }
 
+async function httpOracleEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: "http_status" | "http_json_equals" }>,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.kind.length > 0, "HTTP oracle needs a kind");
+  if (oracle.kind === "http_status") {
+    if (ctx.fetchStatus === undefined && ctx.fetchHttp === undefined) {
+      return { passed: false, blocked: true, reason: "HTTP oracle execution is unavailable" };
+    }
+    const status = ctx.fetchStatus !== undefined
+      ? await ctx.fetchStatus(oracle.path)
+      : ((await ctx.fetchHttp?.(oracle.path))?.status ?? null);
+    const passed = status === oracle.expectStatus;
+    return {
+      passed,
+      blocked: false,
+      reason: status === null
+        ? "HTTP oracle request failed"
+        : `HTTP status ${status}, expected ${oracle.expectStatus}`,
+    };
+  }
+  if (ctx.fetchHttp === undefined) {
+    return { passed: false, blocked: true, reason: "HTTP JSON oracle execution unavailable" };
+  }
+  const response = await ctx.fetchHttp(oracle.path);
+  if (response === null) {
+    return { passed: false, blocked: false, reason: "HTTP JSON oracle request failed" };
+  }
+  if (response.status < 200 || response.status >= 300) {
+    return { passed: false, blocked: false, reason: `HTTP status ${response.status}` };
+  }
+  const actual = jsonFieldValue(response.body, oracle.field);
+  const passed = JSON.stringify(actual) === JSON.stringify(oracle.value);
+  return {
+    passed,
+    blocked: false,
+    reason: passed
+      ? "HTTP JSON field matched oracle"
+      : `HTTP JSON field ${oracle.field} did not match expected value`,
+  };
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -330,42 +372,8 @@ export async function evaluateOracle(
         : `detector ${oracle.detector} was clean`,
     };
   }
-  if (oracle.kind === "http_status") {
-    if (ctx.fetchStatus === undefined && ctx.fetchHttp === undefined) {
-      return { passed: false, blocked: true, reason: "HTTP oracle execution is unavailable" };
-    }
-    const status = ctx.fetchStatus !== undefined
-      ? await ctx.fetchStatus(oracle.path)
-      : ((await ctx.fetchHttp?.(oracle.path))?.status ?? null);
-    const passed = status === oracle.expectStatus;
-    return {
-      passed,
-      blocked: false,
-      reason: status === null
-        ? "HTTP oracle request failed"
-        : `HTTP status ${status}, expected ${oracle.expectStatus}`,
-    };
-  }
-  if (oracle.kind === "http_json_equals") {
-    if (ctx.fetchHttp === undefined) {
-      return { passed: false, blocked: true, reason: "HTTP JSON oracle execution unavailable" };
-    }
-    const response = await ctx.fetchHttp(oracle.path);
-    if (response === null) {
-      return { passed: false, blocked: false, reason: "HTTP JSON oracle request failed" };
-    }
-    if (response.status < 200 || response.status >= 300) {
-      return { passed: false, blocked: false, reason: `HTTP status ${response.status}` };
-    }
-    const actual = jsonFieldValue(response.body, oracle.field);
-    const passed = JSON.stringify(actual) === JSON.stringify(oracle.value);
-    return {
-      passed,
-      blocked: false,
-      reason: passed
-        ? "HTTP JSON field matched oracle"
-        : `HTTP JSON field ${oracle.field} did not match expected value`,
-    };
+  if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
+    return httpOracleEvaluation(oracle, ctx);
   }
   return shellEvaluation(oracle, ctx);
 }
