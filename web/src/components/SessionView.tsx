@@ -12,6 +12,8 @@ import {
   GitBranch,
   Globe,
   Loader2,
+  Pause,
+  Play,
   Square,
   Terminal,
   XCircle,
@@ -641,15 +643,49 @@ function SessionMetaContent({
   );
 }
 
+function SessionActionButtons({
+  running,
+  paused,
+  stopping,
+  onTogglePause,
+  onStop,
+}: {
+  readonly running: boolean;
+  readonly paused: boolean;
+  readonly stopping: boolean;
+  readonly onTogglePause: () => void;
+  readonly onStop: () => void;
+}) {
+  if (!running) {
+    return null;
+  }
+  return (
+    <CardAction className="flex items-center gap-2">
+      <Button onClick={onTogglePause} size="sm" variant="outline">
+        {paused ? <Play /> : <Pause />}
+        {paused ? "Resume" : "Pause"}
+      </Button>
+      <Button disabled={stopping} onClick={onStop} size="sm" variant="outline">
+        <Square />
+        {stopping ? "Stopping" : "Stop"}
+      </Button>
+    </CardAction>
+  );
+}
+
 function SessionHeader({
   session,
   events,
+  paused,
+  onTogglePause,
   stepCount,
   stopping,
   onStop,
 }: {
   readonly session: SessionRecord;
   readonly events: readonly SessionEvent[];
+  readonly paused: boolean;
+  readonly onTogglePause: () => void;
   readonly stepCount: number;
   readonly stopping: boolean;
   readonly onStop: () => void;
@@ -666,6 +702,7 @@ function SessionHeader({
           {session.verification ? (
             <Badge variant="secondary">{session.verification.kind}</Badge>
           ) : null}
+          {paused ? <Badge variant="secondary">Paused</Badge> : null}
           <SessionStarted session={session} stepCount={stepCount} />
         </CardTitle>
         <CardDescription
@@ -674,14 +711,13 @@ function SessionHeader({
         >
           {session.instruction}
         </CardDescription>
-        <CardAction className="flex items-center gap-2">
-          {running ? (
-            <Button disabled={stopping} onClick={onStop} size="sm" variant="outline">
-              <Square />
-              {stopping ? "Stopping" : "Stop"}
-            </Button>
-          ) : null}
-        </CardAction>
+        <SessionActionButtons
+          onStop={onStop}
+          onTogglePause={onTogglePause}
+          paused={paused}
+          running={running}
+          stopping={stopping}
+        />
       </CardHeader>
       <SessionMetaContent events={events} session={session} />
     </Card>
@@ -1032,6 +1068,10 @@ function logSummary(event: SessionEvent): string {
   }
   if (channel === "pageerror") {
     return `Page error: ${stringOf(data, "message")}`;
+  }
+  if (channel === "fault") {
+    const label = `Fault ${stringOf(data, "ruleId")}: ${stringOf(data, "action")}`;
+    return `${label} ${stringOf(data, "path")}`;
   }
   const level = stringOf(data, "level");
   return `${level}: ${stringOf(data, "text")}`.trim();
@@ -1783,6 +1823,7 @@ function SessionTabs({
 export function SessionView({ sessionId }: { readonly sessionId: string }) {
   const data = useSessionData(sessionId);
   const [stopping, setStopping] = useState(false);
+  const [paused, setPaused] = useState(false);
   if (data.error !== null) {
     return <SessionFallback error={data.error} />;
   }
@@ -1808,11 +1849,25 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
       setStopping(false);
     }
   };
+  const onTogglePause = async (): Promise<void> => {
+    const action = paused ? "resume" : "pause";
+    try {
+      const result = await apiPost<{ paused?: boolean }>(
+        `/api/sessions/${encodeURIComponent(session.id)}/${action}`,
+        {},
+      );
+      setPaused(result.paused === true);
+    } catch {
+      return;
+    }
+  };
   return (
     <div className="space-y-4">
       <SessionHeader
         events={events}
         onStop={() => void onStop()}
+        onTogglePause={() => void onTogglePause()}
+        paused={paused}
         session={session}
         stepCount={Math.max(session.stepCount, data.steps.length)}
         stopping={stopping}

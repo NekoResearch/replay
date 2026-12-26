@@ -43,6 +43,15 @@ export type ResetProfile =
 
 export const RESET_PROFILE_KEYS = new Set(["strategy", "path", "method"]);
 
+export interface FaultRule {
+  readonly id: string;
+  readonly match: string;
+  readonly action: "abort" | "status" | "delay";
+  readonly count: number;
+  readonly status: number;
+  readonly delayMs: number;
+}
+
 export interface VerificationProfile {
   readonly version: 1;
   readonly shell: ShellProfile;
@@ -51,12 +60,24 @@ export interface VerificationProfile {
   readonly reset: ResetProfile;
   readonly flows: readonly string[];
   readonly gaps: readonly string[];
+  readonly faults: readonly FaultRule[];
 }
 
-const PROFILE_KEYS = new Set(["version", "shell", "claims", "roles", "reset", "flows", "gaps"]);
+const PROFILE_KEYS = new Set([
+  "version",
+  "shell",
+  "claims",
+  "roles",
+  "reset",
+  "flows",
+  "gaps",
+  "faults",
+]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
 const CLAIM_KEYS = new Set(["id", "title", "required", "steps", "oracle"]);
 const ROLE_KEYS = new Set(["id", "description", "username_env", "password_env"]);
+const FAULT_KEYS = new Set(["id", "match", "action", "count", "status", "delayMs"]);
+const FAULTS_MAX = 16;
 const MAX_PROFILE_BYTES = 65_536;
 const MAX_SERVICES = 16;
 const MAX_CLAIMS = 200;
@@ -66,6 +87,8 @@ const MAX_GAPS = 100;
 const MAX_TEXT_CHARS = 500;
 const CLAIM_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ROLE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const FAULT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const FAULT_ACTIONS = ["abort", "status", "delay"] as const;
 const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
@@ -347,6 +370,69 @@ function parseTextList(raw: unknown, label: string, max: number): string[] {
   return items;
 }
 
+function parseFaults(raw: unknown): FaultRule[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw) || raw.length > FAULTS_MAX) {
+    throw new VerificationProfileError(
+      `faults must be an array of at most ${FAULTS_MAX} entries`,
+    );
+  }
+  const faults: FaultRule[] = [];
+  const ids = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      throw new VerificationProfileError("faults entries must be objects");
+    }
+    for (const key of Object.keys(item)) {
+      if (!FAULT_KEYS.has(key)) {
+        throw new VerificationProfileError(`fault: unknown key "${key}"`);
+      }
+    }
+    const id = item["id"];
+    const match = item["match"];
+    const action = item["action"];
+    if (typeof id !== "string" || !FAULT_ID_PATTERN.test(id) || ids.has(id)) {
+      throw new VerificationProfileError("fault id must be unique and safe");
+    }
+    if (
+      typeof match !== "string" ||
+      match.length === 0 ||
+      match.length > 200 ||
+      !match.startsWith("/") ||
+      /[\u0000-\u001f\u007f]/.test(match)
+    ) {
+      throw new VerificationProfileError("fault match must be a safe absolute path pattern");
+    }
+    if (typeof action !== "string" || !FAULT_ACTIONS.includes(action as FaultRule["action"])) {
+      throw new VerificationProfileError("fault action must be abort, status or delay");
+    }
+    const count = item["count"] ?? 1;
+    const status = item["status"] ?? 503;
+    const delayMs = item["delayMs"] ?? 500;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 50) {
+      throw new VerificationProfileError("fault count must be an integer in [1, 50]");
+    }
+    if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+      throw new VerificationProfileError("fault status must be an HTTP status code");
+    }
+    if (
+      typeof delayMs !== "number" ||
+      !Number.isInteger(delayMs) ||
+      delayMs < 10 ||
+      delayMs > 5_000
+    ) {
+      throw new VerificationProfileError("fault delayMs must be an integer in [10, 5000]");
+    }
+    ids.add(id);
+    faults.push({ id, match, action: action as FaultRule["action"], count, status, delayMs });
+  }
+  assert(faults.length <= FAULTS_MAX, "parsed faults must stay bounded");
+  assert(ids.size === faults.length, "fault ids must be unique");
+  return faults;
+}
+
 export function parseVerificationProfile(raw: unknown): VerificationProfile {
   if (!isRecord(raw)) {
     throw new VerificationProfileError("verification profile must be a JSON object");
@@ -366,7 +452,17 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
   const reset = parseReset(raw["reset"]);
   const flows = parseTextList(raw["flows"], "flows", MAX_FLOWS);
   const gaps = parseTextList(raw["gaps"], "gaps", MAX_GAPS);
-  const profile: VerificationProfile = { version: 1, shell, claims, roles, reset, flows, gaps };
+  const faults = parseFaults(raw["faults"]);
+  const profile: VerificationProfile = {
+    version: 1,
+    shell,
+    claims,
+    roles,
+    reset,
+    flows,
+    gaps,
+    faults,
+  };
   assert(profile.version === 1, "profile version must stay 1");
   assert(profile.shell.enabled || profile.shell.defaultService === null, "disabled shell default");
   assert(profile.claims.length <= MAX_CLAIMS, "profile claims must stay bounded");

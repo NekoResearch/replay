@@ -37,6 +37,7 @@ import {
   StateGraph,
   type StateGraphSnapshot,
 } from "../verifier/state-graph.ts";
+import type { AgentControl } from "../verifier/human-control.ts";
 import { createLanguageModel, pricingForModel } from "./providers.ts";
 import { readSourceFile, SourceContextError } from "./source.ts";
 import type {
@@ -101,6 +102,7 @@ export interface AgentContext {
   readonly browser: BrowserCapability;
   readonly shell: ShellCapability | null;
   readonly shellServices?: readonly string[];
+  readonly control?: AgentControl | null;
   readonly initialSnapshot: BrowserSnapshot;
   readonly state: AgentStateStore;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
@@ -912,6 +914,18 @@ function recordScenario(
   assert(state.scenario.steps.length <= 80, "recorded scenario must stay bounded");
 }
 
+async function awaitHumanControl(state: RunState): Promise<void> {
+  const control = state.ctx.control;
+  if (control === undefined || control === null) {
+    return;
+  }
+  await control.waitIfPaused(state.ctx.signal);
+  if (state.ctx.signal.aborted) {
+    throw new SessionStoppedError();
+  }
+  assert(state.ctx.control === control, "human control must remain stable");
+}
+
 function createBrowserTool(
   state: RunState,
   name: (typeof BROWSER_TOOLS)[number],
@@ -930,6 +944,7 @@ function createBrowserTool(
       if (state.finish !== null) {
         return "Session already finished.";
       }
+      await awaitHumanControl(state);
       if (state.actions.value >= state.ctx.maxSteps) {
         const result: AgentFinish = {
           verdict: "blocked",
@@ -1030,6 +1045,7 @@ function createShellTool(state: RunState) {
       if (state.finish !== null) {
         return "Session already finished.";
       }
+      await awaitHumanControl(state);
       if (state.ctx.shell === null) {
         return "Shell is not available for this target.";
       }
@@ -1091,6 +1107,7 @@ function createProposeFindingTool(state: RunState) {
       if (state.finish !== null) {
         return "Session already finished.";
       }
+      await awaitHumanControl(state);
       const parsed = candidateSchema.safeParse(input);
       if (!parsed.success) {
         return "Invalid finding candidate. Provide title, severity, expected, actual and oracle.";

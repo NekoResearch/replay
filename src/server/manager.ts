@@ -36,6 +36,7 @@ import {
   renderPlaywrightExport,
   renderPytestExport,
 } from "../verifier/export.ts";
+import { PauseGate } from "../verifier/human-control.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -119,6 +120,7 @@ export class SessionInputError extends Error {
 
 interface ActiveSession {
   readonly controller: AbortController;
+  readonly gate: PauseGate;
   browser: BrowserDriver | null;
 }
 
@@ -821,7 +823,7 @@ export class SessionManager {
         this.freshContexts.set(record.id, freshContext);
       }
       const controller = new AbortController();
-      this.active.set(record.id, { controller, browser: null });
+      this.active.set(record.id, { controller, gate: new PauseGate(), browser: null });
       void this.run(record.id, record, controller);
     }
     assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
@@ -836,6 +838,44 @@ export class SessionManager {
     }
     active.controller.abort();
     return true;
+  }
+
+  private emitSystemEvent(id: string, type: string, data: Record<string, unknown>): void {
+    assert(id.length > 0, "system event needs a session id");
+    assert(type.length > 0, "system event needs a type");
+    try {
+      const events = this.store.readEvents(id);
+      const seq = (events[events.length - 1]?.seq ?? -1) + 1;
+      const event: SessionEvent = { seq, ts: Date.now(), type, data };
+      this.store.appendEvent(id, event);
+      this.notify(id, event);
+    } catch {
+      return;
+    }
+  }
+
+  pause(id: string): boolean {
+    assert(id.length > 0, "pause needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      return false;
+    }
+    if (active.gate.pause()) {
+      this.emitSystemEvent(id, "human.pause", { paused: true });
+    }
+    return active.gate.paused;
+  }
+
+  resume(id: string): boolean {
+    assert(id.length > 0, "resume needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      return false;
+    }
+    if (active.gate.resume()) {
+      this.emitSystemEvent(id, "human.resume", { paused: false });
+    }
+    return active.gate.paused;
   }
 
   close(): void {
@@ -861,7 +901,7 @@ export class SessionManager {
         continue;
       }
       const controller = new AbortController();
-      this.active.set(session.id, { controller, browser: null });
+      this.active.set(session.id, { controller, gate: new PauseGate(), browser: null });
       void this.run(session.id, session, controller);
       started += 1;
     }
@@ -885,6 +925,7 @@ export class SessionManager {
     id: string,
     record: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
+    profile: VerificationProfile | null,
   ): Promise<{ readonly browser: BrowserDriver; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
@@ -894,6 +935,7 @@ export class SessionManager {
       artifactsDir: this.store.artifactsDir(id),
       recording: record.recording ?? "full",
       engine: record.verification?.driverConfig.browser.engine ?? "chromium",
+      faults: profile?.faults ?? [],
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
     const active = this.active.get(id);
@@ -1221,7 +1263,7 @@ export class SessionManager {
           imageId: snapshot.imageId,
         });
       }
-      const launched = await this.launchBrowser(id, record, emit);
+      const launched = await this.launchBrowser(id, record, emit, profile);
       browser = launched.browser;
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
@@ -1262,6 +1304,7 @@ export class SessionManager {
         browser,
         shell,
         shellServices: launchedShell?.services ?? [],
+        control: this.active.get(id)?.gate ?? null,
         initialSnapshot: launched.snapshot,
         state: {
           load: () => this.store.readAgentState(id),

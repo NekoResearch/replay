@@ -452,6 +452,17 @@ async function commandStop(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+async function commandPauseResume(args: readonly string[], resume: boolean): Promise<number> {
+  const id = flagValue(args, "--id") ?? args.find((arg) => !arg.startsWith("--")) ?? null;
+  if (id === null) {
+    throw new CliError(`${resume ? "resume" : "pause"} needs a session id`, 2);
+  }
+  const action = resume ? "resume" : "pause";
+  const result = await request("POST", `/api/sessions/${encodeURIComponent(id)}/${action}`, {});
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
 async function commandSettings(args: readonly string[]): Promise<number> {
   const response = await request("GET", "/api/settings");
   if (hasFlag(args, "--json")) {
@@ -477,6 +488,8 @@ Session commands:
       [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
       [--wait] [--timeout seconds] [--json]
   stop <id>                                Stop a running session
+  pause <id>                               Pause before the next agent action
+  resume <id>                              Resume a paused session
   settings [--json]                        Show model provider settings
 
 Environment:
@@ -489,6 +502,8 @@ const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise
   show: commandShow,
   run: commandRun,
   stop: commandStop,
+  pause: (args) => commandPauseResume(args, false),
+  resume: (args) => commandPauseResume(args, true),
   settings: commandSettings,
 };
 

@@ -280,6 +280,8 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `POST /api/sessions` | Session request | `201 { sessions, groupId }`. |
 | `GET /api/sessions/:id` | | `{ session, events }`. |
 | `POST /api/sessions/:id/stop` | | `{ stopped: boolean }`. |
+| `POST /api/sessions/:id/pause` | | `{ paused: boolean }`. Holds the next agent browser or shell action. |
+| `POST /api/sessions/:id/resume` | | `{ paused: boolean }`. Releases paused actions. |
 | `GET /api/sessions/:id/events` | Header `Last-Event-ID` or query `after` | Server-Sent Events stream. |
 | `GET /api/sessions/:id/artifacts/:path` | Relative path under the session artifacts directory | File response with a fixed content type. |
 
@@ -314,6 +316,7 @@ An optional `.replay/target/verify.json` in the target root enables deterministi
 
 - `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
 - `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `steps` and a typed `oracle`.
+- `faults` is an optional list of up to 16 deterministic browser fault rules. Each rule has `id`, a same-origin path `match` ending in `*` or exact, `action` (`abort`, `status` or `delay`), `count` 1 to 50, optional `status` 100 to 599 (default 503) and optional `delayMs` 10 to 5000 (default 500). Injected requests emit a `fault` log event and do not affect other origins.
 - `reset` defaults to `{ "strategy": "fresh" }`, which destroys and recreates the target instance. `{ "strategy": "endpoint", "path": "/__reset", "method": "POST" }` calls a bounded same-origin reset endpoint and probes target health; a failed reset blocks that reproduction. `{ "strategy": "snapshot" }` commits a bounded Dockerfile-container baseline before the agent runs and recreates from that image; it is rejected for Compose targets.
 - Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions. A confirmed candidate with more than one step is delta-shrunk against fresh state for at most six reset attempts while preserving the same oracle result.
 - Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, and `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value.
@@ -421,7 +424,7 @@ interface SessionRecord {
 
 A `Finding` has optional `id`, `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected`, `actual`, optional `reproduction` (`attempts`, `reproduced`, `outcome`, `reason`) and optional hashed `evidence` links (`path`, `sha256`, `bytes`).
 
-Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `session.status` and `session.done`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
+Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `human.pause`, `human.resume`, `session.status` and `session.done`. Log events have channels including `console`, `network`, `pageerror`, `blocked` and `fault`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
 
 ### Browser and shell tools and recording
 
@@ -465,6 +468,8 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `show <id>` | `--json` | Show one session and its step events. |
 | `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
 | `stop <id>` | | Stop a running session. |
+| `pause <id>` | | Pause before the next agent browser or shell action. |
+| `resume <id>` | | Resume a paused session. |
 | `settings` | `--json` | Print public settings. |
 
 ## Local commands

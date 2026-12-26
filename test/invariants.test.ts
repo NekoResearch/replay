@@ -41,6 +41,7 @@ import {
   saveRegressions,
   upsertRegressions,
 } from "../src/verifier/regressions.ts";
+import { PauseGate } from "../src/verifier/human-control.ts";
 import { runExitCode } from "../src/web-cli.ts";
 import {
   parseVerificationProfile,
@@ -372,6 +373,22 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
       reset: { strategy: "endpoint", path: "/__reset", method: "POST" },
     });
     expect(endpoint.reset.strategy).toBe("endpoint");
+    const withFaults = parseVerificationProfile({
+      version: 1,
+      faults: [
+        {
+          id: "api-down",
+          match: "/api/*",
+          action: "status",
+          status: 503,
+          count: 2,
+        },
+        { id: "slow-login", match: "/login", action: "delay", delayMs: 250 },
+      ],
+    });
+    expect(withFaults.faults.length).toBe(2);
+    expect(withFaults.faults[0]?.status).toBe(503);
+    expect(withFaults.faults[1]?.delayMs).toBe(250);
     expect(profile.flows).toEqual(["login", "create bookmark"]);
     expect(profile.gaps).toEqual(["email stub"]);
     for (const bad of [
@@ -388,6 +405,28 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
       { version: 1, gaps: ["x".repeat(501)] },
       { version: 1, roles: "admin" },
       { version: 1, flows: "login" },
+      { version: 1, faults: [{ id: "a", match: "relative", action: "abort" }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "bogus" }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "abort", count: 0 }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "status", status: 99 }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "delay", delayMs: 1 }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "abort", count: 51 }] },
+      { version: 1, faults: [{ id: "a", match: "/x", action: "abort", extra: true }] },
+      {
+        version: 1,
+        faults: [
+          { id: "a", match: "/x", action: "abort" },
+          { id: "a", match: "/y", action: "abort" },
+        ],
+      },
+      {
+        version: 1,
+        faults: Array.from({ length: 17 }, (_, index) => ({
+          id: `f${index}`,
+          match: "/x",
+          action: "abort",
+        })),
+      },
     ]) {
       expect(() => parseVerificationProfile(bad)).toThrow(VerificationProfileError);
     }
@@ -636,6 +675,52 @@ describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () 
     expect(checked).toBe(24);
     expect(() => classifyReproduction(3, 1, false, false)).toThrow();
     expect(() => classifyReproduction(1, 2, false, false)).toThrow();
+  });
+
+  test("pause gate holds actions until resume and wakes bounded waiters on abort", async () => {
+    const gate = new PauseGate();
+    const signal = new AbortController().signal;
+    await expect(gate.waitIfPaused(signal)).resolves.toBeUndefined();
+    expect(gate.pause()).toBe(true);
+    expect(gate.pause()).toBe(false);
+    expect(gate.paused).toBe(true);
+    let resumed = false;
+    const waiting = gate.waitIfPaused(signal).then(() => {
+      resumed = true;
+    });
+    await Promise.resolve();
+    expect(resumed).toBe(false);
+    expect(gate.waiterCount).toBe(1);
+    expect(gate.resume()).toBe(true);
+    expect(gate.resume()).toBe(false);
+    await waiting;
+    expect(resumed).toBe(true);
+    expect(gate.waiterCount).toBe(0);
+    gate.pause();
+    const aborted = new AbortController();
+    const cancelled = gate.waitIfPaused(aborted.signal);
+    aborted.abort();
+    await expect(cancelled).rejects.toThrow("session stopped");
+    expect(gate.pause()).toBe(false);
+    const controllers: AbortController[] = [];
+    const waiters: Promise<void>[] = [];
+    for (let index = 0; index < 64; index += 1) {
+      const controller = new AbortController();
+      controllers.push(controller);
+      waiters.push(gate.waitIfPaused(controller.signal));
+    }
+    await Promise.resolve();
+    expect(gate.waiterCount).toBe(64);
+    const extra = new AbortController();
+    await expect(gate.waitIfPaused(extra.signal)).rejects.toThrow("full");
+    for (const controller of controllers) {
+      controller.abort();
+    }
+    const settled = await Promise.allSettled(waiters);
+    expect(settled.every((item) => item.status === "rejected")).toBe(true);
+    expect(gate.waiterCount).toBe(0);
+    expect(gate.resume()).toBe(true);
+    expect(gate.paused).toBe(false);
   });
 
   test("exports Playwright and pytest artifacts with identical scenario data", () => {

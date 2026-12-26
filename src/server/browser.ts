@@ -33,6 +33,7 @@ import {
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
 import type { BrowserDetectors } from "../verifier/oracle.ts";
+import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
 type PlaywrightBrowserType = typeof chromium;
@@ -114,7 +115,7 @@ export interface BrowserToolOutcome extends BrowserObservation {
   readonly snapshot: BrowserSnapshot | null;
 }
 
-export type BrowserLogChannel = "console" | "network" | "pageerror" | "blocked";
+export type BrowserLogChannel = "console" | "network" | "pageerror" | "blocked" | "fault";
 
 export interface BrowserLogEntry {
   readonly channel: BrowserLogChannel;
@@ -128,6 +129,7 @@ export interface BrowserOptions {
   readonly recording: "full" | "fast";
   readonly engine?: BrowserEngine;
   readonly engineFactory?: (engine: BrowserEngine) => Promise<Browser>;
+  readonly faults?: readonly FaultRule[];
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
@@ -377,6 +379,8 @@ export class BrowserDriver implements BrowserCapability {
   private readonly recording: "full" | "fast";
   private readonly engine: BrowserEngine;
   private readonly engineFactory: ((engine: BrowserEngine) => Promise<Browser>) | undefined;
+  private readonly faults: readonly FaultRule[];
+  private readonly faultRemaining = new Map<string, number>();
   private readonly onLog: (entry: BrowserLogEntry) => void;
   private readonly lifecycle = new DriverLifecycle();
   private context: BrowserContext | null = null;
@@ -400,6 +404,12 @@ export class BrowserDriver implements BrowserCapability {
     this.recording = options.recording;
     this.engine = assertBrowserEngine(options.engine ?? "chromium");
     this.engineFactory = options.engineFactory;
+    this.faults = options.faults ?? [];
+    assert(this.faults.length <= 16, "browser fault rules must stay bounded");
+    for (const rule of this.faults) {
+      assert(!this.faultRemaining.has(rule.id), "browser fault rule ids must be unique");
+      this.faultRemaining.set(rule.id, rule.count);
+    }
     this.onLog = options.onLog;
     this.descriptor = createBrowserDescriptor(this.engine, chromiumStatus().version);
     assert(this.descriptor.metadata["engine"] === this.engine, "driver engine must match option");
@@ -441,10 +451,24 @@ export class BrowserDriver implements BrowserCapability {
     return snapshot;
   }
 
-  private handleRoute(route: {
+  private matchFault(pathname: string): FaultRule | null {
+    assert(pathname.startsWith("/"), "fault path must be absolute");
+    for (const rule of this.faults) {
+      const matched = rule.match.endsWith("*")
+        ? pathname.startsWith(rule.match.slice(0, -1))
+        : pathname === rule.match;
+      if (matched) {
+        return rule;
+      }
+    }
+    return null;
+  }
+
+  private async handleRoute(route: {
     request(): { url(): string };
     continue(): Promise<void>;
     abort(errorCode?: string): Promise<void>;
+    fulfill(options: { status?: number; contentType?: string; body?: string }): Promise<void>;
   }): Promise<void> {
     const raw = route.request().url();
     let parsed: URL;
@@ -458,12 +482,38 @@ export class BrowserDriver implements BrowserCapability {
     if (localProtocol) {
       return route.continue();
     }
-    if (parsed.origin === this.origin) {
-      return route.continue();
+    if (parsed.origin !== this.origin) {
+      this.blockedRequests += 1;
+      this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
+      return route.abort("blockedbyclient");
     }
-    this.blockedRequests += 1;
-    this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
-    return route.abort("blockedbyclient");
+    const rule = this.matchFault(parsed.pathname);
+    if (rule !== null) {
+      const remaining = this.faultRemaining.get(rule.id) ?? 0;
+      if (remaining > 0) {
+        this.faultRemaining.set(rule.id, remaining - 1);
+        this.emitLog("fault", {
+          ruleId: rule.id,
+          action: rule.action,
+          path: parsed.pathname.slice(0, 200),
+          remaining: remaining - 1,
+        });
+        if (rule.action === "abort") {
+          await route.abort("failed");
+          return;
+        }
+        if (rule.action === "status") {
+          await route.fulfill({
+            status: rule.status,
+            contentType: "text/plain",
+            body: "Replay injected fault",
+          });
+          return;
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, rule.delayMs));
+      }
+    }
+    return route.continue();
   }
 
   private emitLog(channel: BrowserLogChannel, data: Record<string, unknown>): void {

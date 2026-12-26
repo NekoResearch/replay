@@ -562,6 +562,34 @@ async function handleCatalogApi(
   return null;
 }
 
+function handleSessionControl(
+  id: string,
+  rest: string,
+  method: string,
+  store: SessionStore,
+  manager: SessionManager,
+): Response | null {
+  assert(id.length > 0, "session control needs an id");
+  if (method !== "POST") {
+    return null;
+  }
+  if (!store.exists(id)) {
+    return rest === "stop" || rest === "pause" || rest === "resume"
+      ? errorResponse("session not found", 404)
+      : null;
+  }
+  if (rest === "stop") {
+    return jsonResponse({ stopped: manager.stop(id) });
+  }
+  if (rest === "pause") {
+    return jsonResponse({ paused: manager.pause(id) });
+  }
+  if (rest === "resume") {
+    return jsonResponse({ paused: manager.resume(id) });
+  }
+  return null;
+}
+
 async function handleApi(
   request: Request,
   pathname: string,
@@ -614,11 +642,9 @@ async function handleApi(
     }
     return jsonResponse(detail);
   }
-  if (rest === "stop" && method === "POST") {
-    if (!store.exists(id)) {
-      return errorResponse("session not found", 404);
-    }
-    return jsonResponse({ stopped: manager.stop(id) });
+  const controlResponse = handleSessionControl(id, rest, method, store, manager);
+  if (controlResponse !== null) {
+    return controlResponse;
   }
   if (rest === "events" && method === "GET") {
     return sessionEventsResponse(request, url, id, store, manager);

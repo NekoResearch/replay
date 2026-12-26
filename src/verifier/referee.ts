@@ -462,6 +462,7 @@ async function openReplay(
   entryUrl: string,
   replayDir: string,
   label: string,
+  profile: VerificationProfile | null,
 ): Promise<{ readonly browser: BrowserDriver; readonly replay: ReplayState }> {
   assert(entryUrl.length > 0, "replay entry URL must not be empty");
   assert(label.length > 0, "replay label must not be empty");
@@ -470,6 +471,7 @@ async function openReplay(
     sessionId: `${options.sessionId}-${label}`.slice(0, 80),
     artifactsDir: replayDir,
     recording: "fast",
+    faults: profile?.faults ?? [],
     onLog: () => {},
   });
   const initial = await browser.launch();
@@ -526,7 +528,7 @@ async function runScenario(
   let browser: BrowserDriver | null = null;
   let replayState: ReplayState | null = null;
   try {
-    const opened = await openReplay(options, reset.state.entryUrl, replayDir, label);
+    const opened = await openReplay(options, reset.state.entryUrl, replayDir, label, profile);
     browser = opened.browser;
     replayState = opened.replay;
     const replayed = await replaySteps(
