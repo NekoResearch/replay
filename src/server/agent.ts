@@ -2,6 +2,7 @@ import {
   generateText,
   stepCountIs,
   tool,
+  type LanguageModel,
   type ModelMessage,
   type StepResult,
   type ToolSet,
@@ -98,6 +99,7 @@ export interface AgentContext {
   readonly source: SourceContext | null;
   readonly maxSteps: number;
   readonly model: string;
+  readonly languageModel?: LanguageModel;
   readonly signal: AbortSignal;
   readonly browser: BrowserCapability;
   readonly shell: ShellCapability | null;
@@ -1501,7 +1503,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   const messages = initialMessages(checkpoint, ctx);
   const runState = buildRunState(checkpoint, messages, ctx);
   const tools = createTools(runState);
-  const model = createLanguageModel(ctx.model);
+  const model = ctx.languageModel ?? createLanguageModel(ctx.model);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   if (ctx.signal.aborted) {
