@@ -20,6 +20,9 @@ export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
 export const SHELL_ACTIONS = ["exec"] as const;
 export type ShellActionName = (typeof SHELL_ACTIONS)[number];
 
+export const SHELL_BACKENDS = ["target-exec", "remote-http"] as const;
+export type ShellBackend = (typeof SHELL_BACKENDS)[number];
+
 export const DRIVER_KINDS = ["browser", "shell"] as const;
 export type DriverKind = (typeof DRIVER_KINDS)[number];
 

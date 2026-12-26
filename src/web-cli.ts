@@ -351,6 +351,10 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
     : hasFlag(args, "--no-shell")
       ? false
       : undefined;
+  const shellDriver = flagValue(args, "--shell-driver");
+  if (shellDriver !== null && shellDriver !== "target-exec" && shellDriver !== "remote-http") {
+    throw new CliError("--shell-driver must be target-exec or remote-http", 2);
+  }
   const provided =
     kind !== null ||
     revision !== null ||
@@ -358,7 +362,8 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
     mode !== null ||
     engine !== null ||
     freshRaw !== undefined ||
-    shellRaw !== undefined;
+    shellRaw !== undefined ||
+    shellDriver !== null;
   if (!provided) {
     return null;
   }
@@ -379,13 +384,20 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
   if (freshRaw !== undefined) {
     verification["freshTargets"] = freshRaw;
   }
-  if (engine !== null || shellRaw !== undefined) {
+  if (engine !== null || shellRaw !== undefined || shellDriver !== null) {
     const driverConfig: Record<string, unknown> = {};
     if (engine !== null) {
       driverConfig["browser"] = { driver: "playwright", engine };
     }
+    const shellConfig: Record<string, unknown> = {};
+    if (shellDriver !== null) {
+      shellConfig["driver"] = shellDriver;
+    }
     if (shellRaw !== undefined) {
-      driverConfig["shell"] = { driver: "target-exec", enabled: shellRaw };
+      shellConfig["enabled"] = shellRaw;
+    }
+    if (Object.keys(shellConfig).length > 0) {
+      driverConfig["shell"] = shellConfig;
     }
     verification["driverConfig"] = driverConfig;
   }
@@ -551,6 +563,7 @@ Session commands:
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
       [--revision REF] [--base REF] [--mode ID]
       [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
+      [--shell-driver target-exec|remote-http]
       [--wait] [--timeout seconds] [--json]
   stop <id>                                Stop a running session
   pause <id>                               Pause before the next agent action

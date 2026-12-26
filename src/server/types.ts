@@ -1,3 +1,4 @@
+import type { ShellBackend } from "../verifier/contracts.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
 
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
@@ -46,7 +47,7 @@ export interface VerificationRequest {
       readonly engine?: BrowserEngineName;
     };
     readonly shell?: {
-      readonly driver?: "target-exec";
+      readonly driver?: ShellBackend;
       readonly enabled?: boolean;
     };
   };
@@ -66,7 +67,7 @@ export interface NormalizedVerification {
       readonly engine: BrowserEngineName;
     };
     readonly shell: {
-      readonly driver: "target-exec";
+      readonly driver: ShellBackend;
       readonly enabled: boolean | null;
     };
   };

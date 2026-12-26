@@ -303,7 +303,7 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `recording` | `full` or `fast`. Default `full`. |
 | `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |
 | `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. Not allowed with fresh targets. |
-| `verification` | Optional object: `kind` (`bootstrap`, `commit`, `pr`, `explore`), `revision`, `base`, `freshTargets`, `resetPolicy: "fresh"`, `mode` and `driverConfig`. `bootstrap`, `commit` and `pr` require fresh targets; `explore` defaults to shared URL. `driverConfig.browser` accepts `{ driver: "playwright", engine: "chromium" | "firefox" | "webkit" }`; `driverConfig.shell` accepts `{ driver: "target-exec", enabled }`. |
+| `verification` | Optional object: `kind` (`bootstrap`, `commit`, `pr`, `explore`), `revision`, `base`, `freshTargets`, `resetPolicy: "fresh"`, `mode` and `driverConfig`. `bootstrap`, `commit` and `pr` require fresh targets; `explore` defaults to shared URL. `driverConfig.browser` accepts `{ driver: "playwright", engine: "chromium" | "firefox" | "webkit" }`; `driverConfig.shell` accepts `{ driver: "target-exec" | "remote-http", enabled }`. |
 
 Fresh verification requires `targetRoot` or a saved target with `repoRoot`. It builds the target once per target root, target id and revision, allocates one dedicated target instance per direction, and verifies revision, image id, mode and loopback entry URL before launching the browser. The revision must match the checked-out HEAD of the target root; a different revision is rejected before launch. Each fresh lease is released on completion, failure or stop.
 
@@ -315,7 +315,8 @@ If a session is active and the server has capacity, the response is immediate. S
 
 An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell`, `roles`, `reset`, `flows`, `gaps`, `faults` and `claims`. No secret values are allowed; roles reference server environment variable names only.
 
-- `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
+- `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list. Shell commands always pass the profile allowlist, length, timeout and output bounds regardless of the shell driver.
+- `remote-http` shell driver sends `{ action: "exec", service, command, timeoutMs, outputCharsMax }` to `REPLAY_REMOTE_RUNNER_URL` and strictly parses a bounded JSON response `{ exitCode, stdout, stderr, timedOut, truncated }`. If set, `REPLAY_REMOTE_RUNNER_TOKEN` is sent as a bearer token and never logged or stored in artifacts. The default `target-exec` driver runs inside the selected target container or Compose service.
 - `roles` is up to 16 objects with `id`, optional description, `username_env` and `password_env` pairs, and an optional `login` flow with an absolute `path`, bounded CSS `username_selector`, `password_selector`, `submit_selector` and optional `success_path`.
 - `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `role` referencing a declared role, optional `steps` and a typed `oracle`. Claims with a role authenticate from fresh state before steps; missing environment credentials or a failed login make the claim `blocked`, and credentials never enter artifacts or events.
 - `faults` is an optional list of up to 16 deterministic browser fault rules. Each rule has `id`, a same-origin path `match` ending in `*` or exact, `action` (`abort`, `status` or `delay`), `count` 1 to 50, optional `status` 100 to 599 (default 503) and optional `delayMs` 10 to 5000 (default 500). Injected requests emit a `fault` log event and do not affect other origins.
@@ -362,7 +363,7 @@ interface SessionRecord {
     mode: string | null;
     driverConfig: {
       browser: { driver: "playwright"; engine: "chromium" | "firefox" | "webkit" };
-      shell: { driver: "target-exec"; enabled: boolean | null };
+      shell: { driver: "target-exec" | "remote-http"; enabled: boolean | null };
     };
   } | null;
   targetBinding?: {
@@ -468,7 +469,7 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `health` | | Print `/api/health`. |
 | `list` | `--json` | List sessions. |
 | `show <id>` | `--json` | Show one session and its step events. |
-| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
 | `stop <id>` | | Stop a running session. |
 | `pause <id>` | | Pause before the next agent browser or shell action. |
 | `resume <id>` | | Resume a paused session. |

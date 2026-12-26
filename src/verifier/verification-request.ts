@@ -4,7 +4,12 @@ import type {
   VerificationKind,
   VerificationRequest,
 } from "../server/types.ts";
-import { BROWSER_ENGINES, assertBrowserEngine } from "./contracts.ts";
+import {
+  BROWSER_ENGINES,
+  SHELL_BACKENDS,
+  assertBrowserEngine,
+  type ShellBackend,
+} from "./contracts.ts";
 
 export class VerificationRequestError extends Error {
   constructor(message: string) {
@@ -23,6 +28,7 @@ export interface ParsedVerificationRequest {
   readonly mode: string | null;
   readonly browserEngine: BrowserEngineName;
   readonly shellEnabled: boolean | null;
+  readonly shellDriver: ShellBackend;
 }
 
 const KINDS: readonly VerificationKind[] = ["bootstrap", "commit", "pr", "explore"];
@@ -90,9 +96,10 @@ function parseBase(raw: unknown): string | null {
 function parseDriverConfig(raw: unknown): {
   readonly browserEngine: BrowserEngineName;
   readonly shellEnabled: boolean | null;
+  readonly shellDriver: ShellBackend;
 } {
   if (raw === undefined || raw === null) {
-    return { browserEngine: "chromium", shellEnabled: null };
+    return { browserEngine: "chromium", shellEnabled: null, shellDriver: "target-exec" };
   }
   if (!isRecord(raw)) {
     throw new VerificationRequestError("verification.driverConfig must be an object");
@@ -124,14 +131,23 @@ function parseDriverConfig(raw: unknown): {
     }
   }
   let shellEnabled: boolean | null = null;
+  let shellDriver: ShellBackend = "target-exec";
   const rawShell = raw["shell"];
   if (rawShell !== undefined && rawShell !== null) {
     if (!isRecord(rawShell)) {
       throw new VerificationRequestError("driverConfig.shell must be an object");
     }
     assertKnownKeys(rawShell, SHELL_KEYS, "driverConfig.shell");
-    if (rawShell["driver"] !== undefined && rawShell["driver"] !== "target-exec") {
-      throw new VerificationRequestError("shell driver must be target-exec");
+    if (rawShell["driver"] !== undefined) {
+      if (
+        typeof rawShell["driver"] !== "string" ||
+        !SHELL_BACKENDS.includes(rawShell["driver"] as ShellBackend)
+      ) {
+        throw new VerificationRequestError(
+          "shell driver must be target-exec or remote-http",
+        );
+      }
+      shellDriver = rawShell["driver"] as ShellBackend;
     }
     if (rawShell["enabled"] !== undefined) {
       if (typeof rawShell["enabled"] !== "boolean") {
@@ -141,7 +157,8 @@ function parseDriverConfig(raw: unknown): {
     }
   }
   assert(BROWSER_ENGINES.includes(browserEngine), "parsed browser engine must be supported");
-  return { browserEngine, shellEnabled };
+  assert(SHELL_BACKENDS.includes(shellDriver), "parsed shell driver must be supported");
+  return { browserEngine, shellEnabled, shellDriver };
 }
 
 export function parseVerificationRequest(raw: unknown): ParsedVerificationRequest {
@@ -156,6 +173,7 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
       mode: null,
       browserEngine: "chromium",
       shellEnabled: null,
+      shellDriver: "target-exec",
     };
   }
   if (!isRecord(raw)) {
@@ -202,9 +220,11 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
     mode,
     browserEngine: driver.browserEngine,
     shellEnabled: driver.shellEnabled,
+    shellDriver: driver.shellDriver,
   };
   assert(parsed.kind.length > 0, "parsed verification kind must exist");
   assert(parsed.resetPolicy === "fresh", "parsed reset policy must be fresh");
+  assert(SHELL_BACKENDS.includes(parsed.shellDriver), "parsed shell backend must be supported");
   return parsed;
 }
 

@@ -42,10 +42,10 @@ export interface TargetShellDriverOptions {
 }
 
 const CALL_ID_PATTERN = /^shell-\d{4}$/;
-const MAX_SUMMARY_CHARS = 240;
-const MAX_ERROR_CHARS = 500;
+export const MAX_SUMMARY_CHARS = 240;
+export const MAX_ERROR_CHARS = 500;
 
-function truncate(value: string, limit: number): string {
+export function truncate(value: string, limit: number): string {
   assert(limit > 0, "truncate limit must be positive");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
@@ -54,13 +54,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function callIdFor(callSeq: number): string {
+export function callIdFor(callSeq: number): string {
   assert(Number.isInteger(callSeq), "shell call sequence must be an integer");
   assert(callSeq >= 1 && callSeq <= 9_999, "shell call sequence out of range");
   return `shell-${String(callSeq).padStart(4, "0")}`;
 }
 
-function invalidObservation(
+export function invalidObservation(
   callSeq: number,
   service: string,
   message: string,
@@ -84,19 +84,19 @@ function invalidObservation(
   };
 }
 
-interface ParsedShellArgs {
+export interface ParsedShellArgs {
   readonly command: string;
   readonly service: string;
   readonly timeoutMs: number;
 }
 
-interface ParsedShellArgsResult {
+export interface ParsedShellArgsResult {
   readonly parsed: ParsedShellArgs | null;
   readonly error: string | null;
   readonly service: string;
 }
 
-function parseShellArgs(
+export function parseShellArgs(
   profile: VerificationProfile,
   args: unknown,
 ): ParsedShellArgsResult {
@@ -144,7 +144,7 @@ function parseShellArgs(
   return { parsed: { command: rawCommand, service, timeoutMs }, error: null, service };
 }
 
-function shellOutputText(result: CaptureExecResult, service: string): string {
+export function shellOutputText(result: CaptureExecResult, service: string): string {
   assert(service.length > 0, "shell output needs a service");
   assert(result.stdout.length + result.stderr.length <= SHELL_OUTPUT_CHARS_MAX, "shell output cap");
   const header = [
@@ -162,7 +162,7 @@ function shellOutputText(result: CaptureExecResult, service: string): string {
   return header.join("\n");
 }
 
-function writeShellArtifact(
+export function writeShellArtifact(
   artifactsDir: string,
   callId: string,
   text: string,
@@ -177,6 +177,61 @@ function writeShellArtifact(
   assert(Buffer.byteLength(payload, "utf8") <= SHELL_ARTIFACT_BYTES_MAX, "shell artifact bounded");
   writeFileSync(file, payload);
   return relative;
+}
+
+export interface ShellExecOutcome {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly durationMs: number;
+}
+
+export function buildShellObservation(
+  parsed: ParsedShellArgs,
+  callSeq: number,
+  outcome: ShellExecOutcome,
+  artifactsDir: string,
+  command: string,
+): ShellObservation {
+  assert(callSeq >= 1, "shell observation call sequence must be positive");
+  assert(parsed.service.length > 0, "shell observation needs a service");
+  assert(
+    outcome.stdout.length + outcome.stderr.length <= SHELL_OUTPUT_CHARS_MAX,
+    "shell observation output must stay bounded",
+  );
+  const callId = callIdFor(callSeq);
+  const resultLike = {
+    code: outcome.exitCode,
+    stdout: outcome.stdout,
+    stderr: outcome.stderr,
+    timedOut: outcome.timedOut,
+    truncated: outcome.truncated,
+    durationMs: outcome.durationMs,
+  };
+  const text = shellOutputText(resultLike, parsed.service);
+  const artifact = writeShellArtifact(artifactsDir, callId, text);
+  assert(artifact === `shell/${callId}.txt`, "shell artifact path must round-trip");
+  assert(outcome.durationMs >= 0, "shell observation duration must be non-negative");
+  return {
+    ok: !outcome.timedOut && outcome.exitCode === 0,
+    summary: truncate(
+      `shell ${command} -> exit ${outcome.exitCode}${outcome.timedOut ? " (timed out)" : ""}`,
+      MAX_SUMMARY_CHARS,
+    ),
+    error: outcome.timedOut ? "shell command timed out" : null,
+    text,
+    durationMs: outcome.durationMs,
+    callId,
+    service: parsed.service,
+    exitCode: outcome.exitCode,
+    stdout: outcome.stdout,
+    stderr: outcome.stderr,
+    timedOut: outcome.timedOut,
+    truncated: outcome.truncated,
+    artifact,
+  };
 }
 
 export class TargetShellDriver implements ShellCapability {
@@ -225,7 +280,6 @@ export class TargetShellDriver implements ShellCapability {
     parsed: ParsedShellArgs,
     callSeq: number,
   ): Promise<ShellObservation> {
-    const callId = callIdFor(callSeq);
     let result: CaptureExecResult;
     try {
       result = await this.capture(this.paths, this.manifest, this.instanceName, {
@@ -239,28 +293,21 @@ export class TargetShellDriver implements ShellCapability {
       assert(message.length > 0, "shell execution error must not be empty");
       return invalidObservation(callSeq, parsed.service, message);
     }
-    const text = shellOutputText(result, parsed.service);
-    const artifact = writeShellArtifact(this.artifactsDir, callId, text);
-    assert(artifact === `shell/${callId}.txt`, "shell artifact path must round-trip");
     assert(result.stdout.length + result.stderr.length <= SHELL_OUTPUT_CHARS_MAX, "output bounded");
-    return {
-      ok: !result.timedOut && result.code === 0,
-      summary: truncate(
-        `shell ${parsed.command} -> exit ${result.code}${result.timedOut ? " (timed out)" : ""}`,
-        MAX_SUMMARY_CHARS,
-      ),
-      error: result.timedOut ? "shell command timed out" : null,
-      text,
-      durationMs: result.durationMs,
-      callId,
-      service: parsed.service,
-      exitCode: result.code,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      timedOut: result.timedOut,
-      truncated: result.truncated,
-      artifact,
-    };
+    return buildShellObservation(
+      parsed,
+      callSeq,
+      {
+        exitCode: result.code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        timedOut: result.timedOut,
+        truncated: result.truncated,
+        durationMs: result.durationMs,
+      },
+      this.artifactsDir,
+      parsed.command,
+    );
   }
 
   async execute(

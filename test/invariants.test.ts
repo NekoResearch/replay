@@ -1272,6 +1272,13 @@ describe("INV-TARGET-4 verification requests and fresh target pool", () => {
     expect(commit.freshTargets).toBe(true);
     expect(commit.browserEngine).toBe("webkit");
     expect(commit.shellEnabled).toBe(false);
+    expect(commit.shellDriver).toBe("target-exec");
+    const remote = parseVerificationRequest({
+      kind: "explore",
+      driverConfig: { shell: { driver: "remote-http", enabled: true } },
+    });
+    expect(remote.shellDriver).toBe("remote-http");
+    expect(remote.shellEnabled).toBe(true);
     expect(commit.requestedRevision).toBe("HEAD~1");
     for (const bad of [
       { kind: "bogus" },

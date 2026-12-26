@@ -8,6 +8,8 @@ import { chromiumStatus } from "./chromium.ts";
 import { readManifest, targetPaths } from "../state.ts";
 import { prepareTargetSnapshot } from "../target.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
+import { RemoteShellDriver } from "../verifier/remote-shell.ts";
+import type { ShellCapability } from "../verifier/contracts.ts";
 import { readVerificationProfile, type VerificationProfile } from "../verifier/profile.ts";
 import { runReferee } from "../verifier/referee.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
@@ -453,7 +455,7 @@ function normalizeVerificationRecord(
     mode,
     driverConfig: {
       browser: { driver: "playwright", engine: parsed.browserEngine },
-      shell: { driver: "target-exec", enabled: parsed.shellEnabled },
+      shell: { driver: parsed.shellDriver, enabled: parsed.shellEnabled },
     },
   };
   assert(record.revision.length > 0, "normalized verification needs a revision");
@@ -1044,7 +1046,7 @@ export class SessionManager {
     record: SessionRecord,
     profile: VerificationProfile | null,
     emit: (type: string, data: Record<string, unknown>) => void,
-  ): Promise<{ readonly driver: TargetShellDriver; readonly services: readonly string[] } | null> {
+  ): Promise<{ readonly driver: ShellCapability; readonly services: readonly string[] } | null> {
     assert(id.length > 0, "shell session id must be set");
     assert(record.targetRoot === null || record.targetRoot.length > 0, "target root must be valid");
     if (record.targetRoot === null || record.targetInstance === null) {
@@ -1060,15 +1062,29 @@ export class SessionManager {
       }
       return null;
     }
-    const paths = targetPaths(record.targetRoot);
-    const manifest = readManifest(paths);
-    const driver = new TargetShellDriver({
-      paths,
-      manifest,
-      instanceName: record.targetInstance,
-      profile,
-      artifactsDir: this.store.artifactsDir(id),
-    });
+    const backend = record.verification?.driverConfig.shell.driver ?? "target-exec";
+    let driver: ShellCapability;
+    if (backend === "remote-http") {
+      const endpoint = process.env["REPLAY_REMOTE_RUNNER_URL"];
+      if (typeof endpoint !== "string" || endpoint.length === 0) {
+        throw new Error("remote shell driver requires REPLAY_REMOTE_RUNNER_URL");
+      }
+      driver = new RemoteShellDriver({
+        profile,
+        endpoint,
+        artifactsDir: this.store.artifactsDir(id),
+      });
+    } else {
+      const paths = targetPaths(record.targetRoot);
+      const manifest = readManifest(paths);
+      driver = new TargetShellDriver({
+        paths,
+        manifest,
+        instanceName: record.targetInstance,
+        profile,
+        artifactsDir: this.store.artifactsDir(id),
+      });
+    }
     driver.start();
     emit("driver", { kind: "shell", descriptor: driver.descriptor });
     assert(driver.lifecycleState() === "active", "shell driver must be active after start");
@@ -1119,7 +1135,7 @@ export class SessionManager {
     emit: (type: string, data: Record<string, unknown>) => void,
     state: RunState,
     browser: SerializedBrowser | null,
-    shell: TargetShellDriver | null,
+    shell: ShellCapability | null,
     lease: FreshTargetLease | null,
   ): Promise<void> {
     assert(id.length > 0, "finalize needs a session id");
@@ -1281,7 +1297,7 @@ export class SessionManager {
     controller: AbortController,
   ): Promise<void> {
     let browser: SerializedBrowser | null = null;
-    let shell: TargetShellDriver | null = null;
+    let shell: ShellCapability | null = null;
     let lease: FreshTargetLease | null = null;
     let record = queued;
     const state: RunState = {
@@ -1442,7 +1458,8 @@ export class SessionManager {
           probeMode: modeProbe === null
             ? undefined
             : (mode, path) => modeProbe.fetchMode(mode, path),
-          signal: controller.signal,
+        shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
+        signal: controller.signal,
         });
       } finally {
         if (modeProbe !== null) {

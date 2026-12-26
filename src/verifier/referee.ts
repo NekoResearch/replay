@@ -17,9 +17,12 @@ import {
 } from "../state.ts";
 import { probeHttp, resetTarget, resetTargetSnapshot } from "../target.ts";
 import {
+  SHELL_BACKENDS,
   SHELL_TOTAL_MS_MAX,
   type RoleCredentials,
   type RoleLoginSpec,
+  type ShellBackend,
+  type ShellCapability,
 } from "./contracts.ts";
 import {
   MAX_CANDIDATE_FINDINGS,
@@ -44,6 +47,7 @@ import {
 } from "./regressions.ts";
 import { SCENARIO_STEPS_MAX, type ScenarioStep } from "./scenario.ts";
 import { TargetShellDriver } from "./shell-driver.ts";
+import { RemoteShellDriver } from "./remote-shell.ts";
 import {
   classifyReproduction,
   deriveVerdict,
@@ -73,6 +77,7 @@ export interface RefereeOptions {
   readonly claimIds?: readonly string[] | null;
   readonly regressionScenarios?: readonly RegressionScenario[] | null;
   readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
+  readonly shellBackend?: ShellBackend;
   readonly signal: AbortSignal;
 }
 
@@ -285,9 +290,23 @@ function shellDriverFor(
   context: TargetContext,
   profile: VerificationProfile | null,
   artifactsDir: string,
-): TargetShellDriver {
+  backend: ShellBackend,
+): ShellCapability {
   if (profile === null || !profile.shell.enabled) {
     throw new Error("shell is unavailable without an enabled verification profile");
+  }
+  if (!SHELL_BACKENDS.includes(backend)) {
+    throw new Error("shell backend must be target-exec or remote-http");
+  }
+  if (backend === "remote-http") {
+    const endpoint = process.env["REPLAY_REMOTE_RUNNER_URL"];
+    if (typeof endpoint !== "string" || endpoint.length === 0) {
+      throw new Error("remote shell driver requires REPLAY_REMOTE_RUNNER_URL");
+    }
+    const driver = new RemoteShellDriver({ profile, endpoint, artifactsDir });
+    driver.start();
+    assert(driver.lifecycleState() === "active", "remote shell driver must start active");
+    return driver;
   }
   const driver = new TargetShellDriver({
     paths: context.paths,
@@ -297,12 +316,14 @@ function shellDriverFor(
     artifactsDir,
   });
   driver.start();
+  assert(driver.lifecycleState() === "active", "target shell driver must start active");
   return driver;
 }
 
 interface ReplayState {
   browser: BrowserDriver;
-  shell: TargetShellDriver | null;
+  shell: ShellCapability | null;
+  shellBackend: ShellBackend;
   snapshot: BrowserSnapshot | null;
   shellCalls: number;
   shellMs: number;
@@ -335,7 +356,7 @@ async function replaySteps(
       continue;
     }
     if (replay.shell === null) {
-      replay.shell = shellDriverFor(context, profile, artifactsDir);
+      replay.shell = shellDriverFor(context, profile, artifactsDir, replay.shellBackend);
     }
     const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
     if (remainingMs <= 0) {
@@ -371,7 +392,7 @@ async function replayShellCommand(
     throw new Error("session stopped");
   }
   if (replay.shell === null) {
-    replay.shell = shellDriverFor(context, profile, artifactsDir);
+    replay.shell = shellDriverFor(context, profile, artifactsDir, replay.shellBackend);
   }
   const remainingMs = SHELL_TOTAL_MS_MAX - replay.shellMs;
   if (remainingMs <= 0) {
@@ -518,6 +539,7 @@ async function openReplay(
     replay: {
       browser,
       shell: null,
+      shellBackend: options.shellBackend ?? "target-exec",
       snapshot: initial,
       shellCalls: 0,
       shellMs: 0,
