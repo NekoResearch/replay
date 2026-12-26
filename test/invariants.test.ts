@@ -42,6 +42,7 @@ import {
   upsertRegressions,
 } from "../src/verifier/regressions.ts";
 import { PauseGate } from "../src/verifier/human-control.ts";
+import { buildCoverageReport } from "../src/verifier/coverage.ts";
 import { runExitCode } from "../src/web-cli.ts";
 import {
   parseVerificationProfile,
@@ -721,6 +722,39 @@ describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () 
     expect(gate.waiterCount).toBe(0);
     expect(gate.resume()).toBe(true);
     expect(gate.paused).toBe(false);
+  });
+
+  test("coverage reports only exercised passed required claims as covered", () => {
+    const base = {
+      sessionId: "s-test-12345678",
+      states: { nodes: 3, edges: 2, frontier: 1, overflow: false },
+      selectedClaims: ["a", "b"],
+      selectedRegressionIds: ["reg-0123456789ab"],
+      gaps: ["stub gap"],
+      detectorIssues: 0,
+    };
+    const allPassed = buildCoverageReport({
+      ...base,
+      claims: [
+        { claimId: "a", required: true, outcome: "passed", reason: "ok" },
+        { claimId: "b", required: true, outcome: "passed", reason: "ok" },
+      ],
+    });
+    expect(allPassed.coverageMet).toBe(true);
+    for (const badOutcome of ["failed", "blocked", "inconclusive"] as const) {
+      const report = buildCoverageReport({
+        ...base,
+        claims: [
+          { claimId: "a", required: true, outcome: "passed", reason: "ok" },
+          { claimId: "b", required: true, outcome: badOutcome, reason: "no" },
+        ],
+      });
+      expect(report.coverageMet).toBe(false);
+      expect(report.claims.every((claim) => claim.outcome !== "passed" || claim.claimId === "a"))
+        .toBe(true);
+    }
+    expect(buildCoverageReport({ ...base, claims: [] }).coverageMet).toBe(false);
+    expect(() => buildCoverageReport({ ...base, claims: [], sessionId: "" })).toThrow();
   });
 
   test("exports Playwright and pytest artifacts with identical scenario data", () => {

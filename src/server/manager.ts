@@ -37,6 +37,7 @@ import {
   renderPytestExport,
 } from "../verifier/export.ts";
 import { PauseGate } from "../verifier/human-control.ts";
+import { buildCoverageReport } from "../verifier/coverage.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -1396,8 +1397,7 @@ export class SessionManager {
       }, null, 2)}\n`;
       assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
-      const coverageText = `${JSON.stringify({
-        version: 1,
+      const coverage = buildCoverageReport({
         sessionId: id,
         states: {
           nodes: result.stateGraph.nodes.length,
@@ -1409,9 +1409,9 @@ export class SessionManager {
         selectedRegressionIds: plan.selectedRegressionIds,
         claims: referee.report.claims,
         detectorIssues: referee.report.detectorIssues,
-        coverageMet: referee.report.coverageMet,
         gaps: plan.gaps,
-      }, null, 2)}\n`;
+      });
+      const coverageText = `${JSON.stringify(coverage, null, 2)}\n`;
       assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");
       writeFileSync(join(this.store.artifactsDir(id), "coverage.json"), coverageText);
       state.artifacts = {

@@ -1,8 +1,9 @@
 # Verifier v2: architecture, diagnosis and plan
 
-Status: design proposal, 2026-12-27. Phase 0 units P0.1 to P0.5 are
+Status: design and implementation record, 2026-12-27. Phases 0, 1 and 2 are
 implemented locally. The accepted decisions and invariant catalog are in
-`workingdocs/VERIFIER_V2_DECISIONS.md`.
+`workingdocs/VERIFIER_V2_DECISIONS.md`; final local verification evidence is in
+`workingdocs/VERIFIER_V2_READINESS.md`.
 
 ## 1. Problem
 
