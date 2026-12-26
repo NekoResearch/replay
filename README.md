@@ -10,7 +10,7 @@
 
 </div>
 
-Replay boots an application in a disposable, hermetic deployment, drives it in a real browser and an optional target shell with an agent, and records reproducible evidence. Every run becomes a session with derived verdicts, typed claims, scenarios, screenshots, logs and optional video.
+Replay boots an application in a disposable, hermetic deployment, drives it in a real browser and an optional target shell with an agent, and records reproducible evidence. Every run becomes a session with derived verdicts, typed claims, regression scenarios, screenshots, logs and optional video.
 
 ## How it works
 

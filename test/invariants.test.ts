@@ -790,9 +790,29 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
       { ...base, fetchStatus: async () => 500 },
     );
     expect(httpFail.passed).toBe(false);
+    const jsonOracle = parseOracle({
+      kind: "http_json_equals",
+      path: "/api",
+      field: "data.ok",
+      value: true,
+    });
+    const jsonPass = await evaluateOracle(jsonOracle, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"data":{"ok":true}}' }),
+    });
+    expect(jsonPass.passed).toBe(true);
+    const jsonFail = await evaluateOracle(jsonOracle, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"data":{"ok":false}}' }),
+    });
+    expect(jsonFail.passed).toBe(false);
+    const jsonBlocked = await evaluateOracle(jsonOracle, base);
+    expect(jsonBlocked.blocked).toBe(true);
     for (const bad of [
       { kind: "http_status", path: "https://evil", expectStatus: 200 },
       { kind: "http_status", path: "/x", expectStatus: 99 },
+      { kind: "http_json_equals", path: "/x", field: "a..b", value: 1 },
+      { kind: "http_json_equals", path: "/x", field: "a", value: { nested: true } },
       { kind: "shell_exit_zero", command: "" },
       { kind: "unknown" },
     ]) {

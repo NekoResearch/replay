@@ -130,6 +130,41 @@ describe("referee fresh-state reproduction e2e", () => {
       expect(evidence[0]?.bytes).toBeGreaterThan(0);
       expect(confirmed.scenarioJson).toContain("BUG_MARKER");
 
+      const mixed = await runReferee({
+        sessionId: "s-referee-12345681",
+        artifactsDir: join(artifactsDir, "mixed"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [
+          candidate,
+          {
+            id: "cand-02",
+            title: "Backend file contains bug marker",
+            severity: "major",
+            expected: "file does not contain marker",
+            actual: "cat shows marker",
+            oracle: {
+              kind: "shell_stdout_contains",
+              command: "cat /www/index.html",
+              text: "BUG_MARKER",
+            },
+            stepCount: 0,
+          },
+        ],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(mixed.findings.length).toBe(2);
+      expect(mixed.findings.map((finding) => finding.id).sort()).toEqual(["cand-01", "cand-02"]);
+      expect(mixed.findings.every((finding) => (finding.evidence ?? []).length > 0)).toBe(true);
+      expect(mixed.findings.every((finding) => finding.reproduction?.outcome === "confirmed"))
+        .toBe(true);
+
       const fabricated: CandidateFinding = {
         id: "cand-02",
         title: "Fabricated missing text",

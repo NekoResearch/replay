@@ -141,6 +141,58 @@ function CompareMeta({
   );
 }
 
+function CompareClaimBadges({
+  claims,
+}: {
+  readonly claims: NonNullable<SessionRecord["referee"]>["claims"];
+}) {
+  if (claims.length === 0) {
+    return null;
+  }
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {claims.map((claim) => (
+        <Badge
+          key={`${claim.claimId}-${claim.outcome}`}
+          variant={
+            claim.outcome === "passed"
+              ? "outline"
+              : claim.outcome === "failed"
+                ? "destructive"
+                : "secondary"
+          }
+        >
+          {claim.claimId}: {claim.outcome}
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
+function CompareFindingBadges({
+  findings,
+  total,
+}: {
+  readonly findings: SessionRecord["findings"];
+  readonly total: number;
+}) {
+  if (findings.length === 0) {
+    return null;
+  }
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {findings.map((finding, index) => (
+        <Badge key={`${finding.title}-${index}`} variant="destructive">
+          {truncate(finding.title, 36)}
+        </Badge>
+      ))}
+      {total > findings.length ? (
+        <Badge variant="outline">+{total - findings.length}</Badge>
+      ) : null}
+    </div>
+  );
+}
+
 function CompareCardBody({
   detail,
   onOpen,
@@ -153,6 +205,7 @@ function CompareCardBody({
   const video = artifactUrl(session.id, session.artifacts.video);
   const stepCount = Math.max(session.stepCount, stepCountOf(detail.events));
   const findings = session.findings.slice(0, 3);
+  const claims = session.referee?.claims ?? [];
   return (
     <Card className="min-w-0 gap-3 overflow-hidden">
       <CardHeader className="gap-2">
@@ -189,18 +242,8 @@ function CompareCardBody({
         <p className="line-clamp-4 text-sm text-muted-foreground">
           {session.summary ?? session.error ?? "No result yet."}
         </p>
-        {findings.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5">
-            {findings.map((finding, index) => (
-              <Badge key={`${finding.title}-${index}`} variant="destructive">
-                {truncate(finding.title, 36)}
-              </Badge>
-            ))}
-            {session.findings.length > findings.length ? (
-              <Badge variant="outline">+{session.findings.length - findings.length}</Badge>
-            ) : null}
-          </div>
-        ) : null}
+        <CompareClaimBadges claims={claims} />
+        <CompareFindingBadges findings={findings} total={session.findings.length} />
         <CompareCardFooter onOpen={onOpen} session={session} video={video} />
       </CardContent>
     </Card>

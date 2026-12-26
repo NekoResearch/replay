@@ -360,7 +360,15 @@ function RefereeCandidateRows({
           }
           key={candidate.candidateId}
         >
-          <Badge variant={candidate.outcome === "confirmed" ? "destructive" : "secondary"}>
+          <Badge
+            variant={
+              candidate.outcome === "confirmed"
+                ? "destructive"
+                : candidate.outcome === "passed"
+                  ? "outline"
+                  : "secondary"
+            }
+          >
             {candidate.outcome}
           </Badge>
           <span className="font-medium text-foreground">{candidate.title}</span>

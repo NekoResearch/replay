@@ -22,6 +22,7 @@ import {
   evaluateOracle,
   type BrowserDetectors,
   type DetectorKind,
+  type HttpOracleResponse,
   type OracleSpec,
   type ShellOracleResult,
 } from "./oracle.ts";
@@ -92,6 +93,9 @@ const MAX_ARTIFACT_CHARS = 1_000_000;
 const MAX_STEP_TEXT_CHARS = 2_000;
 const SHELL_REPLAY_TIMEOUT_MS = 20_000;
 const FETCH_ORACLE_TIMEOUT_MS = 5_000;
+const MAX_HTTP_BODY_CHARS = 16_000;
+const MAX_HTTP_BODY_BYTES = 65_536;
+const MAX_HTTP_READ_CHUNKS = 64;
 const ERROR_CHARS = 300;
 
 function truncate(value: string, limit: number): string {
@@ -213,7 +217,38 @@ function relevantEvidencePaths(
   return paths;
 }
 
-async function fetchTargetStatus(targetUrl: string, path: string): Promise<number | null> {
+async function readBoundedHttpBody(response: Response): Promise<string> {
+  if (response.body === null) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let chunks = 0;
+  while (chunks < MAX_HTTP_READ_CHUNKS && bytes < MAX_HTTP_BODY_BYTES) {
+    chunks += 1;
+    const chunk = await reader.read();
+    if (chunk.done) {
+      break;
+    }
+    bytes += chunk.value.byteLength;
+    text += decoder.decode(chunk.value, { stream: true });
+    if (text.length >= MAX_HTTP_BODY_CHARS || bytes >= MAX_HTTP_BODY_BYTES) {
+      await reader.cancel();
+      break;
+    }
+  }
+  text += decoder.decode();
+  const bounded = text.slice(0, MAX_HTTP_BODY_CHARS);
+  assert(bounded.length <= MAX_HTTP_BODY_CHARS, "HTTP oracle body must stay bounded");
+  return bounded;
+}
+
+async function fetchHttpOracle(
+  targetUrl: string,
+  path: string,
+): Promise<HttpOracleResponse | null> {
   assert(path.startsWith("/"), "HTTP oracle path must be absolute");
   const target = new URL(targetUrl);
   const resolved = new URL(path, target.origin);
@@ -227,13 +262,9 @@ async function fetchTargetStatus(targetUrl: string, path: string): Promise<numbe
       signal: AbortSignal.timeout(FETCH_ORACLE_TIMEOUT_MS),
     });
     const status = response.status;
-    try {
-      await response.body?.cancel();
-    } catch {
-      return status;
-    }
     assert(status >= 100 && status <= 599, "HTTP status must be valid");
-    return status;
+    const body = await readBoundedHttpBody(response);
+    return { status, body };
   } catch {
     return null;
   }
@@ -374,7 +405,7 @@ async function evaluateReplayOracle(
     snapshot: replay.snapshot,
     detectors: replay.browser.detectors(),
     runShell,
-    fetchStatus: (path) => fetchTargetStatus(targetUrl, path),
+    fetchHttp: (path) => fetchHttpOracle(targetUrl, path),
   });
   assert(evaluation.reason.length > 0, "oracle evaluation needs a reason");
   return evaluation;

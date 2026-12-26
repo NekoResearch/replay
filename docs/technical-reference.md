@@ -315,9 +315,9 @@ An optional `.replay/target/verify.json` in the target root enables deterministi
 - `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list.
 - `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `steps` and a typed `oracle`.
 - Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions.
-- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent` and `http_status` with a target-relative path and expected status.
+- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, and `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value.
 
-The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined.
+The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined. Confirmed candidates are promoted to a bounded regression pack at `<targetRoot>/.replay/.state/verify/regressions.json`; commit and PR runs select up to 12 impact-matched regressions and record a `passed`, `confirmed` or `quarantined` outcome for each.
 
 ### Session record
 
@@ -446,7 +446,7 @@ Agent limits: each tool result is truncated to 16,000 characters. Source reads a
 | `/targets/:id` | Edit or delete a target. |
 | `/sessions` | Session list with search and filters. |
 | `/sessions/:id` | Session result, timeline, screenshots, step details, logs, trace and video. |
-| `/compare/:groupId` | Compare sessions in one direction group. |
+| `/compare/:groupId` | Compare sessions in one direction group, including per-claim outcomes and confirmed findings. |
 | `/agents` | Instructions for connecting external coding agents to the CLI. |
 | `/settings/providers` | Provider keys and model catalog. |
 | `/settings/general` | General settings. |

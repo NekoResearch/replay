@@ -74,6 +74,18 @@ export const oracleSchema = z.discriminatedUnion("kind", [
       expectStatus: z.number().int().min(100).max(599),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal("http_json_equals"),
+      path: z.string().min(1).max(500).regex(PATH_PATTERN),
+      field: z
+        .string()
+        .min(1)
+        .max(200)
+        .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/),
+      value: z.union([z.string().max(500), z.number().finite(), z.boolean()]),
+    })
+    .strict(),
 ]);
 
 export type OracleSpec = z.infer<typeof oracleSchema>;
@@ -146,6 +158,11 @@ export interface ShellOracleResult {
   readonly truncated: boolean;
 }
 
+export interface HttpOracleResponse {
+  readonly status: number;
+  readonly body: string;
+}
+
 export interface OracleContext {
   readonly snapshot: BrowserSnapshot | null;
   readonly detectors: BrowserDetectors;
@@ -154,6 +171,7 @@ export interface OracleContext {
     service: string | null,
   ) => Promise<ShellOracleResult>;
   readonly fetchStatus?: (path: string) => Promise<number | null>;
+  readonly fetchHttp?: (path: string) => Promise<HttpOracleResponse | null>;
 }
 
 export interface OracleEvaluation {
@@ -228,6 +246,42 @@ async function shellEvaluation(
   };
 }
 
+function jsonFieldValue(body: string, field: string): unknown {
+  assert(field.length > 0, "JSON oracle field must not be empty");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  const segments = field.split(".");
+  if (segments.length === 0 || segments.length > 8) {
+    return undefined;
+  }
+  let current: unknown = parsed;
+  for (const segment of segments) {
+    if (Array.isArray(current)) {
+      if (!/^\d{1,6}$/.test(segment)) {
+        return undefined;
+      }
+      const index = Number(segment);
+      if (index >= current.length) {
+        return undefined;
+      }
+      current = current[index];
+      continue;
+    }
+    if (typeof current !== "object" || current === null) {
+      return undefined;
+    }
+    if (!Object.prototype.hasOwnProperty.call(current, segment)) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -277,10 +331,12 @@ export async function evaluateOracle(
     };
   }
   if (oracle.kind === "http_status") {
-    if (ctx.fetchStatus === undefined) {
+    if (ctx.fetchStatus === undefined && ctx.fetchHttp === undefined) {
       return { passed: false, blocked: true, reason: "HTTP oracle execution is unavailable" };
     }
-    const status = await ctx.fetchStatus(oracle.path);
+    const status = ctx.fetchStatus !== undefined
+      ? await ctx.fetchStatus(oracle.path)
+      : ((await ctx.fetchHttp?.(oracle.path))?.status ?? null);
     const passed = status === oracle.expectStatus;
     return {
       passed,
@@ -288,6 +344,27 @@ export async function evaluateOracle(
       reason: status === null
         ? "HTTP oracle request failed"
         : `HTTP status ${status}, expected ${oracle.expectStatus}`,
+    };
+  }
+  if (oracle.kind === "http_json_equals") {
+    if (ctx.fetchHttp === undefined) {
+      return { passed: false, blocked: true, reason: "HTTP JSON oracle execution unavailable" };
+    }
+    const response = await ctx.fetchHttp(oracle.path);
+    if (response === null) {
+      return { passed: false, blocked: false, reason: "HTTP JSON oracle request failed" };
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return { passed: false, blocked: false, reason: `HTTP status ${response.status}` };
+    }
+    const actual = jsonFieldValue(response.body, oracle.field);
+    const passed = JSON.stringify(actual) === JSON.stringify(oracle.value);
+    return {
+      passed,
+      blocked: false,
+      reason: passed
+        ? "HTTP JSON field matched oracle"
+        : `HTTP JSON field ${oracle.field} did not match expected value`,
     };
   }
   return shellEvaluation(oracle, ctx);
