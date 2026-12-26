@@ -41,6 +41,7 @@ import {
 import { PauseGate } from "../verifier/human-control.ts";
 import { buildCoverageReport } from "../verifier/coverage.ts";
 import { TargetModeProbe } from "../verifier/mode-probe.ts";
+import { BaseTargetProbe } from "../verifier/base-probe.ts";
 import { SerializedBrowser, BrowserBusyError } from "../verifier/browser-lock.ts";
 import {
   parseTakeoverRequest,
@@ -1439,7 +1440,28 @@ export class SessionManager {
         const manifest = readManifest(paths);
         modeProbe = new TargetModeProbe(paths, manifest, record.targetInstance);
       }
+      const usesBaseProbe = profile?.claims.some(
+        (claim) => claim.oracle.kind === "differential_json",
+      ) === true;
+      let baseProbe: BaseTargetProbe | null = null;
+      if (
+        usesBaseProbe &&
+        record.targetRoot !== null &&
+        record.verification?.base !== null &&
+        record.verification?.base !== undefined
+      ) {
+        baseProbe = new BaseTargetProbe({
+          root: record.targetRoot,
+          baseRef: record.verification.base,
+          modeId: record.targetBinding?.mode ?? record.verification.mode ?? null,
+        });
+        const provisioned = await baseProbe.provision();
+        if (!provisioned) {
+          emit("base_probe.failed", { error: baseProbe.error });
+        }
+      }
       let referee: Awaited<ReturnType<typeof runReferee>>;
+      const baseProbeForRun = baseProbe;
       try {
         referee = await runReferee({
           sessionId: id,
@@ -1458,12 +1480,18 @@ export class SessionManager {
           probeMode: modeProbe === null
             ? undefined
             : (mode, path) => modeProbe.fetchMode(mode, path),
-        shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
-        signal: controller.signal,
+          probeBase: baseProbeForRun === null
+            ? undefined
+            : (path) => baseProbeForRun.fetchBase(path),
+          shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
+          signal: controller.signal,
         });
       } finally {
         if (modeProbe !== null) {
           await modeProbe.close();
+        }
+        if (baseProbe !== null) {
+          await baseProbe.close();
         }
       }
       state.verdict = referee.verdict;

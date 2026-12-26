@@ -77,6 +77,7 @@ export interface RefereeOptions {
   readonly claimIds?: readonly string[] | null;
   readonly regressionScenarios?: readonly RegressionScenario[] | null;
   readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
+  readonly probeBase?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly shellBackend?: ShellBackend;
   readonly signal: AbortSignal;
 }
@@ -459,6 +460,7 @@ async function evaluateReplayOracle(
   signal: AbortSignal,
   reloadSeq: number,
   probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>,
+  probeBase?: (path: string) => Promise<HttpOracleResponse | null>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
   if (oracle.kind === "persists_after_reload") {
     return evaluatePersistenceOracle(replay, oracle, reloadSeq);
@@ -471,6 +473,7 @@ async function evaluateReplayOracle(
     runShell,
     fetchHttp: (path) => fetchHttpOracle(targetUrl, path),
     fetchMode: probeMode,
+    fetchBase: probeBase,
   });
   assert(evaluation.reason.length > 0, "oracle evaluation needs a reason");
   return evaluation;
@@ -615,6 +618,7 @@ interface ScenarioOracleInput {
   readonly signal: AbortSignal;
   readonly stepCount: number;
   readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
+  readonly probeBase?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly preShell: ShellOracleResult | null;
 }
 
@@ -640,6 +644,7 @@ async function evaluateScenarioOracle(input: ScenarioOracleInput): Promise<Oracl
     input.signal,
     input.stepCount + 1,
     input.probeMode,
+    input.probeBase,
   );
 }
 
@@ -786,6 +791,7 @@ async function runScenario(
       signal: options.signal,
       stepCount: steps.length,
       probeMode: options.probeMode,
+      probeBase: options.probeBase,
       preShell,
     });
     if (evaluation.blocked) {

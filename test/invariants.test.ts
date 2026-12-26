@@ -1124,6 +1124,36 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
     expect(parityDiffPass.passed).toBe(true);
     const parityBlocked = await evaluateOracle(parityEqual, base);
     expect(parityBlocked.blocked).toBe(true);
+    const differential = parseOracle({
+      kind: "differential_json",
+      path: "/api",
+      field: "version",
+      relation: "different",
+    });
+    const differentialPass = await evaluateOracle(differential, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"version":"v2","stable":true}' }),
+      fetchBase: async () => ({ status: 200, body: '{"version":"v1","stable":true}' }),
+    });
+    expect(differentialPass.passed).toBe(true);
+    const differentialSame = parseOracle({
+      kind: "differential_json",
+      path: "/api",
+      field: "stable",
+    });
+    const differentialSamePass = await evaluateOracle(differentialSame, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"version":"v2","stable":true}' }),
+      fetchBase: async () => ({ status: 200, body: '{"version":"v1","stable":true}' }),
+    });
+    expect(differentialSamePass.passed).toBe(true);
+    expect((await evaluateOracle(differential, base)).blocked).toBe(true);
+    const differentialNullBase = await evaluateOracle(differential, {
+      ...base,
+      fetchHttp: async () => ({ status: 200, body: '{"version":"v2"}' }),
+      fetchBase: async () => null,
+    });
+    expect(differentialNullBase.blocked).toBe(true);
     const reloadOracle = parseOracle({
       kind: "persists_after_reload",
       text: "saved",
@@ -1139,6 +1169,8 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
       { kind: "metamorphic_unchanged", command: "" },
       { kind: "mode_parity", referenceMode: "Bad", path: "/api", field: "ok" },
       { kind: "mode_parity", referenceMode: "mock", path: "no-slash", field: "ok" },
+      { kind: "differential_json", path: "no-slash", field: "ok" },
+      { kind: "differential_json", path: "/api", field: "a..b" },
     ]) {
       expect(() => parseOracle(bad)).toThrow();
     }

@@ -113,6 +113,18 @@ export const oracleSchema = z.discriminatedUnion("kind", [
       relation: z.enum(["equal", "different"]).optional(),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal("differential_json"),
+      path: z.string().min(1).max(500).regex(PATH_PATTERN),
+      field: z
+        .string()
+        .min(1)
+        .max(200)
+        .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/),
+      relation: z.enum(["same", "different"]).optional(),
+    })
+    .strict(),
 ]);
 
 export type OracleSpec = z.infer<typeof oracleSchema>;
@@ -200,6 +212,7 @@ export interface OracleContext {
   readonly fetchStatus?: (path: string) => Promise<number | null>;
   readonly fetchHttp?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly fetchMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
+  readonly fetchBase?: (path: string) => Promise<HttpOracleResponse | null>;
 }
 
 export interface OracleEvaluation {
@@ -391,6 +404,42 @@ async function modeParityEvaluation(
   };
 }
 
+async function differentialEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: "differential_json" }>,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.path.startsWith("/"), "differential oracle path must be absolute");
+  if (ctx.fetchHttp === undefined || ctx.fetchBase === undefined) {
+    return { passed: false, blocked: true, reason: "differential base probe is unavailable" };
+  }
+  const [current, base] = await Promise.all([
+    ctx.fetchHttp(oracle.path),
+    ctx.fetchBase(oracle.path),
+  ]);
+  if (current === null || base === null) {
+    return { passed: false, blocked: true, reason: "differential probe failed" };
+  }
+  if (current.status < 200 || current.status >= 300 || base.status < 200 || base.status >= 300) {
+    return {
+      passed: false,
+      blocked: false,
+      reason: `differential statuses were ${current.status} and ${base.status}`,
+    };
+  }
+  const left = jsonFieldValue(current.body, oracle.field);
+  const right = jsonFieldValue(base.body, oracle.field);
+  const equal = JSON.stringify(left) === JSON.stringify(right);
+  const wantSame = oracle.relation !== "different";
+  const passed = wantSame ? equal : !equal;
+  return {
+    passed,
+    blocked: false,
+    reason: passed
+      ? `differential ${wantSame ? "matched" : "changed"} for ${oracle.field}`
+      : `differential mismatch for ${oracle.field}`,
+  };
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -444,6 +493,9 @@ export async function evaluateOracle(
   }
   if (oracle.kind === "mode_parity") {
     return modeParityEvaluation(oracle, ctx);
+  }
+  if (oracle.kind === "differential_json") {
+    return differentialEvaluation(oracle, ctx);
   }
   if (oracle.kind === "persists_after_reload" || oracle.kind === "metamorphic_unchanged") {
     return { passed: false, blocked: true, reason: "oracle requires referee replay context" };
