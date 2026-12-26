@@ -1,0 +1,1543 @@
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { createServer } from "node:net";
+import { resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { TargetError } from "./errors.ts";
+import {
+  assert,
+  resolveInsideRoot,
+  resolveMode,
+  type TargetManifest,
+  type ModeSpec,
+} from "./manifest.ts";
+import { withLock } from "./lock.ts";
+import { runCapture, runInherit } from "./proc.ts";
+import {
+  assertInstanceName,
+  targetPaths,
+  listInstanceNames,
+  readInstanceState,
+  removeInstanceState,
+  rootHash,
+  writeBuildRecord,
+  writeInstanceState,
+  type TargetPaths,
+  type InstanceState,
+} from "./state.ts";
+import {
+  appendRuntimeEvent,
+  prepareTelemetryDir,
+  writeComposeOverride,
+} from "./telemetry.ts";
+
+export { TargetError };
+
+export interface BuildResult {
+  readonly image: string | null;
+  readonly imageId: string | null;
+  readonly rev: string;
+  readonly buildMs: number;
+}
+
+export interface UpOptions {
+  readonly name: string;
+  readonly port: number | null;
+  readonly skipBuild: boolean;
+  readonly mode: string | null;
+  readonly rev?: string;
+}
+
+export interface UpResult {
+  readonly state: InstanceState;
+  readonly created: boolean;
+}
+
+export interface StatusReport {
+  readonly name: string;
+  readonly targetId: string;
+  readonly mode: string;
+  readonly targetMode: string;
+  readonly entryUrl: string;
+  readonly healthy: boolean;
+  readonly live: boolean;
+  readonly readyMs: number;
+  readonly image: string | null;
+}
+
+export interface ProbeResult {
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly bytes: number;
+  readonly contentType: string | null;
+  readonly error: string | null;
+}
+
+const DOCKER_QUERY_TIMEOUT_MS = 30_000;
+const MAX_PORT_ATTEMPTS = 5;
+const HEALTH_POLL_MS = 250;
+const PROBE_BODY_LIMIT_BYTES = 262_144;
+const EXEC_TIMEOUT_FLOOR_MS = 120_000;
+
+function dockerArgs(args: readonly string[]): string[] {
+  assert(args.length > 0, "docker args must not be empty");
+  return ["docker", ...args];
+}
+
+async function dockerCapture(args: readonly string[], timeoutMs = DOCKER_QUERY_TIMEOUT_MS) {
+  assert(timeoutMs > 0, "timeout must be positive");
+  assert(args.length > 0, "docker query args must not be empty");
+  return runCapture(dockerArgs(args), { timeoutMs });
+}
+
+export async function requireDocker(): Promise<string> {
+  const result = await dockerCapture(["info", "--format", "{{.ServerVersion}}"], 15_000);
+  if (result.code !== 0) {
+    const detail = (result.stderr || result.stdout).trim();
+    throw new TargetError(`Docker daemon is not reachable: ${detail}`);
+  }
+  const version = result.stdout.trim();
+  assert(version.length > 0, "docker server version must not be empty");
+  return version;
+}
+
+async function gitRev(root: string): Promise<string> {
+  assert(root.length > 0, "root must not be empty");
+  const result = await runCapture(["git", "-C", root, "rev-parse", "--short=12", "HEAD"], {
+    timeoutMs: 5_000,
+  });
+  if (result.code !== 0) {
+    return "nogit";
+  }
+  const rev = result.stdout.trim();
+  return /^[0-9a-f]{4,40}$/.test(rev) ? rev : "nogit";
+}
+
+function imageTag(manifest: TargetManifest, root: string, rev: string): string {
+  assert(manifest.id.length > 0, "target id must not be empty");
+  assert(rev.length > 0, "revision must not be empty");
+  const tag = `replay-${manifest.id}-${rootHash(root)}:${rev}`;
+  return tag;
+}
+
+async function imageIdOf(image: string): Promise<string | null> {
+  assert(image.length > 0, "image must not be empty");
+  const result = await dockerCapture(["image", "inspect", "--format", "{{.Id}}", image], 10_000);
+  if (result.code !== 0) {
+    return null;
+  }
+  const imageId = result.stdout.trim();
+  return imageId.length > 0 ? imageId : null;
+}
+
+function imageFingerprintFromInspect(stdout: string): string | null {
+  assert(stdout.length > 0, "image inspect output must not be empty");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return null;
+  }
+  const entry = parsed[0];
+  if (typeof entry !== "object" || entry === null) {
+    return null;
+  }
+  const record = entry as Record<string, unknown>;
+  const rootfs = record["RootFS"];
+  const config = record["Config"];
+  if (typeof rootfs !== "object" || rootfs === null) {
+    return null;
+  }
+  if (typeof config !== "object" || config === null) {
+    return null;
+  }
+  const layers = (rootfs as Record<string, unknown>)["Layers"];
+  if (!Array.isArray(layers)) {
+    return null;
+  }
+  const payload = JSON.stringify({ layers, config });
+  const digest = createHash("sha256").update(payload).digest("hex");
+  assert(payload.length > 0, "image fingerprint payload must not be empty");
+  assert(digest.length === 64, "image fingerprint digest must be 64 hex chars");
+  return `sha256:${digest}`;
+}
+
+async function imageFingerprintOf(image: string): Promise<string | null> {
+  assert(image.length > 0, "image must not be empty");
+  const result = await dockerCapture(["image", "inspect", image], 10_000);
+  if (result.code !== 0) {
+    return null;
+  }
+  return imageFingerprintFromInspect(result.stdout);
+}
+
+function containerName(manifest: TargetManifest, root: string, instance: string): string {
+  assertInstanceName(instance);
+  assert(manifest.id.length > 0, "target id must not be empty");
+  return `replay-${manifest.id}-${rootHash(root)}-${instance}`;
+}
+
+function composeProjectName(manifest: TargetManifest, root: string, instance: string): string {
+  assertInstanceName(instance);
+  assert(manifest.id.length > 0, "target id must not be empty");
+  return `replay-${manifest.id}-${rootHash(root)}-${instance}`;
+}
+
+interface BuildFiles {
+  readonly dockerfile: string | null;
+  readonly context: string;
+  readonly composeFile: string | null;
+}
+
+function buildFiles(root: string, manifest: TargetManifest): BuildFiles {
+  assert(root.length > 0, "root must not be empty");
+  if (manifest.build.kind === "dockerfile") {
+    const dockerfile = resolveInsideRoot(root, manifest.build.dockerfile);
+    const context = resolveInsideRoot(root, manifest.build.context);
+    if (!existsSync(dockerfile)) {
+      throw new TargetError(`Dockerfile not found: ${dockerfile}`);
+    }
+    assert(existsSync(context), "build context must exist");
+    return { dockerfile, context, composeFile: null };
+  }
+  const composeFile = resolveInsideRoot(root, manifest.build.file);
+  if (!existsSync(composeFile)) {
+    throw new TargetError(`Compose file not found: ${composeFile}`);
+  }
+  return { dockerfile: null, context: root, composeFile };
+}
+
+function instanceLockKey(name: string): string {
+  assert(name.length > 0, "instance lock needs a name");
+  return `instance-${name}`;
+}
+
+function instanceLockOptions(manifest: TargetManifest): { waitMs: number; staleMs: number } {
+  const boundMs = manifest.limits.buildTimeoutMs + manifest.limits.readyTimeoutMs + 60_000;
+  assert(boundMs > 0, "instance lock bound must be positive");
+  return { waitMs: boundMs, staleMs: boundMs + 60_000 };
+}
+
+function buildLockKey(manifest: TargetManifest, root: string): string {
+  assert(manifest.id.length > 0, "build lock needs a target id");
+  return `build-${manifest.id}-${rootHash(root)}`;
+}
+
+export async function buildTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+): Promise<BuildResult> {
+  assert(paths.root.length > 0, "root must not be empty");
+  assert(manifest.id.length > 0, "target id must not be empty");
+  const waitMs = manifest.limits.buildTimeoutMs + 60_000;
+  const options = { waitMs, staleMs: waitMs + 60_000 };
+  return withLock(paths, buildLockKey(manifest, paths.root), options, async () => {
+    await requireDocker();
+    const rev = await gitRev(paths.root);
+    const files = buildFiles(paths.root, manifest);
+    const startedAt = performance.now();
+    if (manifest.build.kind === "dockerfile") {
+      return buildDockerfileTarget(paths, manifest, rev, files, startedAt);
+    }
+    return buildComposeTarget(paths, manifest, rev, files, startedAt);
+  });
+}
+
+async function buildDockerfileTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  rev: string,
+  files: BuildFiles,
+  startedAt: number,
+): Promise<BuildResult> {
+  assert(manifest.build.kind === "dockerfile", "dockerfile build required");
+  assert(files.dockerfile !== null, "dockerfile path required");
+  const image = imageTag(manifest, paths.root, rev);
+  const args = ["build", "--progress=plain", "-f", files.dockerfile, "-t", image];
+  for (const [key, value] of Object.entries(manifest.build.args)) {
+    args.push("--build-arg", `${key}=${value}`);
+  }
+  if (manifest.build.target !== null) {
+    args.push("--target", manifest.build.target);
+  }
+  args.push(files.context);
+  const result = await runInherit(dockerArgs(args), { timeoutMs: manifest.limits.buildTimeoutMs });
+  if (result.timedOut) {
+    throw new TargetError(`docker build timed out after ${manifest.limits.buildTimeoutMs} ms`);
+  }
+  if (result.code !== 0) {
+    throw new TargetError(`docker build failed with exit code ${result.code}`);
+  }
+  const imageId = await imageIdOf(image);
+  if (imageId === null) {
+    throw new TargetError(`built image ${image} is missing`);
+  }
+  const buildMs = performance.now() - startedAt;
+  const builtAt = Date.now();
+  writeBuildRecord(paths, { targetId: manifest.id, rev, image, imageId, builtAt, buildMs });
+  assert(buildMs >= 0, "build duration must not be negative");
+  return { image, imageId, rev, buildMs };
+}
+
+async function buildComposeTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  rev: string,
+  files: BuildFiles,
+  startedAt: number,
+): Promise<BuildResult> {
+  assert(manifest.build.kind === "compose", "compose build required");
+  assert(files.composeFile !== null, "compose file required");
+  const check = await dockerCapture(["compose", "-f", files.composeFile, "config", "--quiet"]);
+  if (check.code !== 0) {
+    const detail = (check.stderr || check.stdout).trim();
+    throw new TargetError(`compose config is invalid: ${detail}`);
+  }
+  const buildMs = performance.now() - startedAt;
+  const builtAt = Date.now();
+  writeBuildRecord(paths, {
+    targetId: manifest.id,
+    rev,
+    image: null,
+    imageId: null,
+    builtAt,
+    buildMs,
+  });
+  assert(buildMs >= 0, "compose config check must not be negative");
+  return { image: null, imageId: null, rev, buildMs };
+}
+
+export function allocatePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        reject(new TargetError("could not allocate a loopback port"));
+        return;
+      }
+      const port = address.port;
+      assert(port >= 1 && port <= 65_535, "allocated port must be valid");
+      server.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function readBoundedBytes(response: Response): Promise<number> {
+  assert(PROBE_BODY_LIMIT_BYTES > 0, "probe body limit must be positive");
+  if (response.body === null) {
+    return 0;
+  }
+  const reader = response.body.getReader();
+  let total = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) {
+      return total;
+    }
+    total += chunk.value.byteLength;
+    if (total >= PROBE_BODY_LIMIT_BYTES) {
+      await reader.cancel();
+      return total;
+    }
+  }
+}
+
+export async function probeHttp(url: string, timeoutMs = 4_000): Promise<ProbeResult> {
+  assert(url.startsWith("http://127.0.0.1:"), "probe url must be loopback");
+  assert(timeoutMs > 0, "probe timeout must be positive");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal, redirect: "manual" });
+    const bytes = await readBoundedBytes(response);
+    return {
+      ok: true,
+      status: response.status,
+      bytes,
+      contentType: response.headers.get("content-type"),
+      error: null,
+    };
+  } catch (error) {
+    return { ok: false, status: null, bytes: 0, contentType: null, error: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function containerStatus(containerNameValue: string): Promise<string | null> {
+  assert(containerNameValue.length > 0, "container name must not be empty");
+  const args = ["inspect", "--format", "{{.State.Status}}", containerNameValue];
+  const result = await dockerCapture(args, 10_000);
+  if (result.code !== 0) {
+    return null;
+  }
+  return result.stdout.trim();
+}
+
+async function containerRunning(containerNameValue: string): Promise<boolean> {
+  const status = await containerStatus(containerNameValue);
+  return status === "running";
+}
+
+function containerFailed(status: string | null): boolean {
+  assert(status === null || status.length > 0, "container status must be null or non-empty");
+  return status === "exited" || status === "dead";
+}
+
+async function waitHealthy(
+  entryUrl: string,
+  manifest: TargetManifest,
+  containerNameValue: string | null,
+): Promise<void> {
+  assert(entryUrl.startsWith("http://127.0.0.1:"), "entry url must be loopback");
+  assert(manifest.limits.readyTimeoutMs > 0, "ready timeout must be positive");
+  const deadline = performance.now() + manifest.limits.readyTimeoutMs;
+  const target = `${entryUrl}${manifest.health.path}`;
+  let lastProbe: ProbeResult = {
+    ok: false,
+    status: null,
+    bytes: 0,
+    contentType: null,
+    error: "not probed",
+  };
+  let attempt = 0;
+  while (performance.now() < deadline) {
+    const shouldCheck = containerNameValue !== null && attempt % 4 === 0;
+    if (shouldCheck && containerNameValue !== null) {
+      const status = await containerStatus(containerNameValue);
+      if (containerFailed(status)) {
+        throw new TargetError(`container ${containerNameValue} exited before becoming healthy`);
+      }
+    }
+    const remainingMs = Math.floor(deadline - performance.now());
+    const probeTimeoutMs = Math.max(500, Math.min(2_000, remainingMs));
+    lastProbe = await probeHttp(target, probeTimeoutMs);
+    if (lastProbe.ok && lastProbe.status === manifest.health.expectStatus) {
+      return;
+    }
+    attempt += 1;
+    await sleep(HEALTH_POLL_MS);
+  }
+  const status = lastProbe.status ?? "none";
+  const error = lastProbe.error ?? "none";
+  throw new TargetError(
+    `target not healthy after ${manifest.limits.readyTimeoutMs} ms at ${target}: ` +
+      `status=${status} error=${error}`,
+  );
+}
+
+function mergedRuntimeEnv(
+  manifest: TargetManifest,
+  mode: ModeSpec,
+): Record<string, string> {
+  assert(manifest.id.length > 0, "manifest id must not be empty");
+  assert(mode.id.length > 0, "mode id must not be empty");
+  return { ...manifest.env, ...mode.env };
+}
+
+function runtimeEnv(
+  manifest: TargetManifest,
+  mode: ModeSpec,
+  name: string,
+  service: string,
+): Record<string, string> {
+  assert(manifest.id.length > 0, "runtime env needs a target id");
+  assert(service.length > 0, "runtime env needs a service name");
+  return {
+    REPLAY_TARGET_ID: manifest.id,
+    REPLAY_INSTANCE: name,
+    REPLAY_MODE: mode.id,
+    REPLAY_SERVICE: service,
+    REPLAY_TELEMETRY_DIR: manifest.observability.telemetryDir,
+  };
+}
+
+function containerEnvArgs(
+  manifest: TargetManifest,
+  mode: ModeSpec,
+  name: string,
+): string[] {
+  assert(name.length > 0, "container env needs an instance name");
+  const env = {
+    ...mergedRuntimeEnv(manifest, mode),
+    ...runtimeEnv(manifest, mode, name, "target"),
+  };
+  const args: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    assert(key.length > 0, "env key must not be empty");
+    args.push("--env", `${key}=${value}`);
+  }
+  return args;
+}
+
+function containerRunArgs(
+  manifest: TargetManifest,
+  root: string,
+  name: string,
+  image: string,
+  port: number,
+  mode: ModeSpec,
+  telemetryHostDir: string,
+): string[] {
+  assert(port >= 1 && port <= 65_535, "host port must be valid");
+  assert(manifest.entryPort >= 1 && manifest.entryPort <= 65_535, "entry port must be valid");
+  assert(!telemetryHostDir.includes(","), "telemetry host path must not contain a comma");
+  const target = manifest.observability.telemetryDir;
+  assert(!target.includes(","), "telemetry target path must not contain a comma");
+  const container = containerName(manifest, root, name);
+  const limits = manifest.limits;
+  return [
+    "run",
+    "-d",
+    "--name",
+    container,
+    "--label",
+    "replay.managed=true",
+    "--label",
+    `replay.target=${manifest.id}`,
+    "--label",
+    `replay.root=${rootHash(root)}`,
+    "--label",
+    `replay.instance=${name}`,
+    "-p",
+    `127.0.0.1:${port}:${manifest.entryPort}`,
+    "--cpus",
+    String(limits.cpus),
+    "--memory",
+    `${limits.memoryMb}m`,
+    "--memory-swap",
+    `${limits.memoryMb}m`,
+    "--pids-limit",
+    String(limits.pidsLimit),
+    "--stop-timeout",
+    String(limits.stopTimeoutSec),
+    "--security-opt",
+    "no-new-privileges:true",
+    "--mount",
+    `type=bind,source=${telemetryHostDir},target=${target}`,
+    ...containerEnvArgs(manifest, mode, name),
+    image,
+  ];
+}
+
+function isPortConflict(output: string): boolean {
+  assert(output.length > 0, "conflict scan needs output");
+  return output.includes("port is already allocated") || output.includes("address already in use");
+}
+
+function stateFromContainer(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  image: string,
+  imageId: string | null,
+  imageFingerprint: string | null,
+  rev: string,
+  port: number,
+  mode: ModeSpec,
+  createdAt: number,
+  readyMs: number,
+): InstanceState {
+  assert(port >= 1 && port <= 65_535, "state port must be valid");
+  assert(manifest.id.length > 0, "state target id must not be empty");
+  return {
+    version: 1,
+    name,
+    targetId: manifest.id,
+    root: paths.root,
+    mode: "container",
+    targetMode: mode.id,
+    entryPort: port,
+    entryUrl: `http://127.0.0.1:${port}`,
+    containerName: containerName(manifest, paths.root, name),
+    projectName: null,
+    composeFile: null,
+    image,
+    imageId,
+    imageFingerprint,
+    rev,
+    createdAt,
+    readyMs,
+  };
+}
+
+async function tailContainerLogs(container: string): Promise<string> {
+  assert(container.length > 0, "container name required for logs");
+  const result = await dockerCapture(["logs", "--tail", "40", container], 10_000);
+  return `${result.stdout}${result.stderr}`.trim();
+}
+
+interface ContainerAttempt {
+  readonly paths: TargetPaths;
+  readonly manifest: TargetManifest;
+  readonly name: string;
+  readonly image: string;
+  readonly imageId: string | null;
+  readonly imageFingerprint: string | null;
+  readonly rev: string;
+  readonly fixedPort: number | null;
+  readonly mode: ModeSpec;
+  readonly telemetryHostDir: string;
+}
+
+async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceState | null> {
+  assert(ctx.image.length > 0, "image must not be empty");
+  assert(ctx.name.length > 0, "instance name must not be empty");
+  const container = containerName(ctx.manifest, ctx.paths.root, ctx.name);
+  const port = ctx.fixedPort ?? (await allocatePort());
+  const startedAt = performance.now();
+  await dockerCapture(["rm", "-f", "-v", container], 15_000);
+  const runArgs = containerRunArgs(
+    ctx.manifest,
+    ctx.paths.root,
+    ctx.name,
+    ctx.image,
+    port,
+    ctx.mode,
+    ctx.telemetryHostDir,
+  );
+  const run = await dockerCapture(runArgs, 30_000);
+  if (run.code !== 0) {
+    const detail = (run.stderr || run.stdout).trim();
+    await dockerCapture(["rm", "-f", "-v", container], 15_000);
+    if (ctx.fixedPort === null && isPortConflict(detail)) {
+      return null;
+    }
+    appendRuntimeEvent(ctx.paths, ctx.name, "up.error", { reason: detail.slice(0, 500) });
+    throw new TargetError(`docker run failed: ${detail}`);
+  }
+  const createdAt = Date.now();
+  const initialMs = performance.now() - startedAt;
+  const state = stateFromContainer(
+    ctx.paths,
+    ctx.manifest,
+    ctx.name,
+    ctx.image,
+    ctx.imageId,
+    ctx.imageFingerprint,
+    ctx.rev,
+    port,
+    ctx.mode,
+    createdAt,
+    initialMs,
+  );
+  try {
+    await waitHealthy(state.entryUrl, ctx.manifest, container);
+  } catch (error) {
+    const logs = await tailContainerLogs(container);
+    await dockerCapture(["rm", "-f", "-v", container], 15_000);
+    const reason = error instanceof Error ? error.message : String(error);
+    appendRuntimeEvent(ctx.paths, ctx.name, "up.error", { reason: reason.slice(0, 500) });
+    throw new TargetError(`${reason}\n--- logs ---\n${logs}`);
+  }
+  const readyMs = performance.now() - startedAt;
+  assert(readyMs > 0, "ready time must be positive");
+  appendRuntimeEvent(ctx.paths, ctx.name, "up.ready", {
+    targetId: ctx.manifest.id,
+    mode: ctx.mode.id,
+    entryUrl: state.entryUrl,
+    readyMs: Math.round(readyMs),
+  });
+  const finalState = { ...state, readyMs };
+  writeInstanceState(ctx.paths, finalState);
+  return finalState;
+}
+
+async function startContainer(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  image: string,
+  imageId: string | null,
+  imageFingerprint: string | null,
+  rev: string,
+  fixedPort: number | null,
+  mode: ModeSpec,
+): Promise<InstanceState> {
+  assert(image.length > 0, "image must not be empty");
+  assert(name.length > 0, "instance name must not be empty");
+  const telemetryHostDir = prepareTelemetryDir(paths, name);
+  appendRuntimeEvent(paths, name, "up.start", {
+    targetId: manifest.id,
+    mode: mode.id,
+    component: "container",
+  });
+  const ctx: ContainerAttempt = {
+    paths,
+    manifest,
+    name,
+    image,
+    imageId,
+    imageFingerprint,
+    rev,
+    fixedPort,
+    mode,
+    telemetryHostDir,
+  };
+  for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
+    const state = await startContainerAttempt(ctx);
+    if (state !== null) {
+      return state;
+    }
+  }
+  throw new TargetError(`could not find a free port after ${MAX_PORT_ATTEMPTS} attempts`);
+}
+
+function composeEnv(
+  manifest: TargetManifest,
+  mode: ModeSpec,
+  port: number,
+  name: string,
+): Record<string, string> {
+  assert(port >= 1 && port <= 65_535, "compose port must be valid");
+  assert(name.length > 0, "compose instance name must not be empty");
+  const env = mergedRuntimeEnv(manifest, mode);
+  return { ...env, TARGET_ENTRY_PORT: String(port), TARGET_INSTANCE: name };
+}
+
+function composeArgsWithFiles(
+  composeFiles: readonly string[],
+  project: string,
+  profiles: readonly string[],
+  subArgs: readonly string[],
+): string[] {
+  assert(composeFiles.length > 0, "compose needs at least one file");
+  assert(project.length > 0, "compose project must not be empty");
+  assert(subArgs.length > 0, "compose subcommand must not be empty");
+  const args = ["compose"];
+  for (const file of composeFiles) {
+    assert(file.length > 0, "compose file must not be empty");
+    args.push("-f", file);
+  }
+  args.push("-p", project);
+  for (const profile of profiles) {
+    assert(profile.length > 0, "profile must not be empty");
+    args.push("--profile", profile);
+  }
+  args.push(...subArgs);
+  return args;
+}
+
+function composeArgs(
+  composeFile: string,
+  project: string,
+  profiles: readonly string[],
+  subArgs: readonly string[],
+): string[] {
+  return composeArgsWithFiles([composeFile], project, profiles, subArgs);
+}
+
+const COMPOSE_SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+
+async function listComposeServices(
+  paths: TargetPaths,
+  files: BuildFiles,
+  project: string,
+  mode: ModeSpec,
+  env: Record<string, string>,
+): Promise<string[]> {
+  assert(files.composeFile !== null, "compose file required for service list");
+  assert(project.length > 0, "compose project required for service list");
+  const args = composeArgs(files.composeFile, project, mode.profiles, ["config", "--services"]);
+  const result = await runCapture(dockerArgs(args), {
+    cwd: paths.root,
+    env,
+    timeoutMs: DOCKER_QUERY_TIMEOUT_MS,
+  });
+  if (result.code !== 0) {
+    const detail = (result.stderr || result.stdout).trim();
+    throw new TargetError(`compose service list failed: ${detail}`);
+  }
+  const services = result.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (services.length === 0) {
+    throw new TargetError("compose service list is empty");
+  }
+  for (const service of services) {
+    if (!COMPOSE_SERVICE_PATTERN.test(service)) {
+      throw new TargetError(`compose service name is invalid: ${service}`);
+    }
+  }
+  return services;
+}
+
+function composeOverrideYaml(
+  manifest: TargetManifest,
+  services: readonly string[],
+  hostTelemetryDir: string,
+  name: string,
+  mode: ModeSpec,
+): string {
+  assert(services.length > 0, "override needs services");
+  assert(!hostTelemetryDir.includes(","), "telemetry host path must not contain a comma");
+  const target = manifest.observability.telemetryDir;
+  assert(!target.includes(","), "telemetry target path must not contain a comma");
+  const lines = ["services:"];
+  for (const service of services) {
+    const env = runtimeEnv(manifest, mode, name, service);
+    lines.push(`  ${service}:`);
+    lines.push("    environment:");
+    for (const [key, value] of Object.entries(env)) {
+      lines.push(`      ${key}: ${JSON.stringify(value)}`);
+    }
+    lines.push("    volumes:");
+    lines.push("      - type: bind");
+    lines.push(`        source: ${JSON.stringify(hostTelemetryDir)}`);
+    lines.push(`        target: ${JSON.stringify(target)}`);
+  }
+  const text = `${lines.join("\n")}\n`;
+  assert(text.length > 0, "override text must not be empty");
+  return text;
+}
+
+function modeEnvById(manifest: TargetManifest, modeId: string): Record<string, string> {
+  assert(modeId.length > 0, "mode id must not be empty");
+  const found = manifest.modes.find((mode) => mode.id === modeId);
+  return found === undefined ? {} : { ...found.env };
+}
+
+function modeProfilesById(manifest: TargetManifest, modeId: string): readonly string[] {
+  assert(modeId.length > 0, "mode id must not be empty");
+  const found = manifest.modes.find((mode) => mode.id === modeId);
+  return found === undefined ? [] : found.profiles;
+}
+
+function allModeProfiles(manifest: TargetManifest): string[] {
+  assert(manifest.modes.length > 0, "manifest must have at least one mode");
+  const profiles: string[] = [];
+  for (const mode of manifest.modes) {
+    for (const profile of mode.profiles) {
+      if (!profiles.includes(profile)) {
+        profiles.push(profile);
+      }
+    }
+  }
+  return profiles;
+}
+
+async function composeDownQuiet(
+  composeFile: string,
+  project: string,
+  profiles: readonly string[],
+  env: Record<string, string>,
+  timeoutSec: number,
+): Promise<void> {
+  assert(timeoutSec >= 0, "stop timeout must not be negative");
+  const args = composeArgs(composeFile, project, profiles, [
+    "down",
+    "-v",
+    "--remove-orphans",
+    "--timeout",
+    String(timeoutSec),
+  ]);
+  await runCapture(dockerArgs(args), { timeoutMs: 60_000, env });
+}
+
+async function composeLogsText(
+  composeFile: string,
+  project: string,
+  profiles: readonly string[],
+  port: number,
+  instance: string,
+  tail: number,
+): Promise<string> {
+  assert(tail >= 1 && tail <= 10_000, "tail must stay in [1, 10000]");
+  assert(port >= 1 && port <= 65_535, "logs port must be valid");
+  const args = composeArgs(composeFile, project, profiles, [
+    "logs",
+    "--no-color",
+    "--tail",
+    String(tail),
+  ]);
+  const env = { TARGET_ENTRY_PORT: String(port), TARGET_INSTANCE: instance };
+  const result = await runCapture(dockerArgs(args), {
+    timeoutMs: DOCKER_QUERY_TIMEOUT_MS,
+    env,
+  });
+  return `${result.stdout}${result.stderr}`.trim();
+}
+
+function composeUpFailed(
+  manifest: TargetManifest,
+  paths: TargetPaths,
+  name: string,
+  files: BuildFiles,
+  project: string,
+  env: Record<string, string>,
+  profiles: readonly string[],
+): Promise<void> {
+  assert(files.composeFile !== null, "compose file required for cleanup");
+  assert(project.length > 0, "compose project required for cleanup");
+  const quiet = composeDownQuiet(
+    files.composeFile,
+    project,
+    profiles,
+    env,
+    manifest.limits.stopTimeoutSec,
+  );
+  return quiet.then(() => removeInstanceState(paths, name));
+}
+
+function buildComposeState(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  rev: string,
+  port: number,
+  mode: ModeSpec,
+  project: string,
+  composeFile: string,
+  createdAt: number,
+  readyMs: number,
+): InstanceState {
+  assert(composeFile.length > 0, "compose file required for state");
+  assert(port >= 1 && port <= 65_535, "compose state port must be valid");
+  return {
+    version: 1,
+    name,
+    targetId: manifest.id,
+    root: paths.root,
+    mode: "compose",
+    targetMode: mode.id,
+    entryPort: port,
+    entryUrl: `http://127.0.0.1:${port}`,
+    containerName: null,
+    projectName: project,
+    composeFile,
+    image: null,
+    imageId: null,
+    imageFingerprint: null,
+    rev,
+    createdAt,
+    readyMs,
+  };
+}
+
+async function awaitComposeHealthy(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  files: BuildFiles,
+  project: string,
+  port: number,
+  mode: ModeSpec,
+  env: Record<string, string>,
+  state: InstanceState,
+): Promise<void> {
+  assert(files.composeFile !== null, "compose file required for health");
+  assert(state.mode === "compose", "compose state required for health");
+  try {
+    await waitHealthy(state.entryUrl, manifest, null);
+  } catch (error) {
+    const profiles = allModeProfiles(manifest);
+    const logs = await composeLogsText(files.composeFile, project, profiles, port, name, 40);
+    await composeUpFailed(manifest, paths, name, files, project, env, profiles);
+    const reason = error instanceof Error ? error.message : String(error);
+    appendRuntimeEvent(paths, name, "up.error", { reason: reason.slice(0, 500) });
+    throw new TargetError(`${reason}\n--- logs ---\n${logs}`);
+  }
+}
+
+async function prepareComposeRuntime(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  files: BuildFiles,
+  mode: ModeSpec,
+): Promise<string> {
+  assert(manifest.build.kind === "compose", "compose runtime needs a compose manifest");
+  assert(files.composeFile !== null, "compose runtime needs a compose file");
+  const hostDir = prepareTelemetryDir(paths, name);
+  const project = composeProjectName(manifest, paths.root, name);
+  const env = composeEnv(manifest, mode, 1, name);
+  const services = await listComposeServices(paths, files, project, mode, env);
+  const yaml = composeOverrideYaml(manifest, services, hostDir, name, mode);
+  return writeComposeOverride(paths, name, yaml);
+}
+
+interface ComposeAttempt {
+  readonly paths: TargetPaths;
+  readonly manifest: TargetManifest;
+  readonly name: string;
+  readonly rev: string;
+  readonly fixedPort: number | null;
+  readonly mode: ModeSpec;
+  readonly files: BuildFiles;
+  readonly project: string;
+  readonly overrideFile: string;
+  readonly timeoutMs: number;
+}
+
+async function startComposeAttempt(ctx: ComposeAttempt): Promise<InstanceState | null> {
+  assert(ctx.files.composeFile !== null, "compose attempt needs a compose file");
+  assert(ctx.manifest.build.kind === "compose", "compose attempt needs a compose manifest");
+  const port = ctx.fixedPort ?? (await allocatePort());
+  const startedAt = performance.now();
+  const env = composeEnv(ctx.manifest, ctx.mode, port, ctx.name);
+  const upArgs = composeArgsWithFiles(
+    [ctx.files.composeFile, ctx.overrideFile],
+    ctx.project,
+    ctx.mode.profiles,
+    ["up", "-d", "--build", "--remove-orphans"],
+  );
+  const up = await runCapture(dockerArgs(upArgs), {
+    cwd: ctx.paths.root,
+    env,
+    timeoutMs: ctx.timeoutMs,
+  });
+  const output = `${up.stdout}${up.stderr}`;
+  if (output.trim().length > 0) {
+    process.stderr.write(output.endsWith("\n") ? output : `${output}\n`);
+  }
+  if (up.code !== 0) {
+    const cleanupProfiles = allModeProfiles(ctx.manifest);
+    await composeUpFailed(
+      ctx.manifest,
+      ctx.paths,
+      ctx.name,
+      ctx.files,
+      ctx.project,
+      env,
+      cleanupProfiles,
+    );
+    const reason = up.timedOut
+      ? `compose up timed out after ${ctx.timeoutMs} ms`
+      : `compose up failed with exit code ${up.code}`;
+    appendRuntimeEvent(ctx.paths, ctx.name, "up.error", { reason });
+    if (up.timedOut) {
+      throw new TargetError(reason);
+    }
+    if (ctx.fixedPort === null && isPortConflict(output)) {
+      return null;
+    }
+    throw new TargetError(reason);
+  }
+  return finishComposeStart(ctx, port, env, startedAt);
+}
+
+async function finishComposeStart(
+  ctx: ComposeAttempt,
+  port: number,
+  env: Record<string, string>,
+  startedAt: number,
+): Promise<InstanceState> {
+  assert(ctx.files.composeFile !== null, "compose start needs a compose file");
+  assert(port >= 1 && port <= 65_535, "compose start port must be valid");
+  const createdAt = Date.now();
+  const initialReadyMs = performance.now() - startedAt;
+  const state = buildComposeState(
+    ctx.paths,
+    ctx.manifest,
+    ctx.name,
+    ctx.rev,
+    port,
+    ctx.mode,
+    ctx.project,
+    ctx.files.composeFile,
+    createdAt,
+    initialReadyMs,
+  );
+  await awaitComposeHealthy(
+    ctx.paths,
+    ctx.manifest,
+    ctx.name,
+    ctx.files,
+    ctx.project,
+    port,
+    ctx.mode,
+    env,
+    state,
+  );
+  const finalReadyMs = performance.now() - startedAt;
+  assert(finalReadyMs > 0, "compose ready time must be positive");
+  appendRuntimeEvent(ctx.paths, ctx.name, "up.ready", {
+    targetId: ctx.manifest.id,
+    mode: ctx.mode.id,
+    entryUrl: state.entryUrl,
+    readyMs: Math.round(finalReadyMs),
+  });
+  const finalState = { ...state, readyMs: finalReadyMs };
+  writeInstanceState(ctx.paths, finalState);
+  return finalState;
+}
+
+async function startCompose(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  rev: string,
+  fixedPort: number | null,
+  mode: ModeSpec,
+): Promise<InstanceState> {
+  assert(manifest.build.kind === "compose", "compose build required");
+  assert(name.length > 0, "compose instance name required");
+  const files = buildFiles(paths.root, manifest);
+  assert(files.composeFile !== null, "compose file required");
+  const project = composeProjectName(manifest, paths.root, name);
+  const overrideFile = await prepareComposeRuntime(paths, manifest, name, files, mode);
+  appendRuntimeEvent(paths, name, "up.start", {
+    targetId: manifest.id,
+    mode: mode.id,
+    component: "compose",
+  });
+  const ctx: ComposeAttempt = {
+    paths,
+    manifest,
+    name,
+    rev,
+    fixedPort,
+    mode,
+    files,
+    project,
+    overrideFile,
+    timeoutMs: manifest.limits.buildTimeoutMs + manifest.limits.readyTimeoutMs,
+  };
+  for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
+    const state = await startComposeAttempt(ctx);
+    if (state !== null) {
+      return state;
+    }
+  }
+  throw new TargetError(`could not start compose target after ${MAX_PORT_ATTEMPTS} attempts`);
+}
+
+async function composeRunning(state: InstanceState): Promise<boolean> {
+  if (state.projectName === null) {
+    return false;
+  }
+  const filters = [
+    "ps",
+    "-q",
+    "--filter",
+    `label=com.docker.compose.project=${state.projectName}`,
+    "--filter",
+    "status=running",
+  ];
+  const result = await dockerCapture(filters, 10_000);
+  return result.code === 0 && result.stdout.trim().length > 0;
+}
+
+async function instanceHealthy(state: InstanceState, manifest: TargetManifest): Promise<boolean> {
+  assert(state.entryUrl.startsWith("http://127.0.0.1:"), "state entry must be loopback");
+  if (state.mode === "container") {
+    if (state.containerName === null) {
+      return false;
+    }
+    if (!(await containerRunning(state.containerName))) {
+      return false;
+    }
+  }
+  const probe = await probeHttp(`${state.entryUrl}${manifest.health.path}`, 3_000);
+  return probe.ok && probe.status === manifest.health.expectStatus;
+}
+
+async function startContainerForUp(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  options: UpOptions,
+  rev: string,
+  mode: ModeSpec,
+): Promise<UpResult> {
+  assert(manifest.build.kind === "dockerfile", "container up requires dockerfile build");
+  const existing = readInstanceState(paths, options.name);
+  let image: string;
+  let imageId: string | null;
+  let imageFingerprint: string | null;
+  if (options.skipBuild) {
+    image = imageTag(manifest, paths.root, rev);
+    imageId = await imageIdOf(image);
+    imageFingerprint = await imageFingerprintOf(image);
+    if (imageId === null || imageFingerprint === null) {
+      throw new TargetError(`image ${image} is not built; run replay build first`);
+    }
+  } else {
+    const built = await buildTarget(paths, manifest);
+    const builtImage = built.image;
+    const builtImageId = built.imageId;
+    assert(builtImage !== null && builtImageId !== null, "dockerfile build must return image");
+    image = builtImage;
+    imageId = builtImageId;
+    imageFingerprint = await imageFingerprintOf(image);
+    if (imageFingerprint === null) {
+      throw new TargetError(`built image ${image} has no readable fingerprint`);
+    }
+  }
+  const sameTarget = existing !== null && existing.targetId === manifest.id;
+  const sameImage =
+    sameTarget &&
+    existing.imageFingerprint !== null &&
+    existing.imageFingerprint === imageFingerprint;
+  const sameMode = sameTarget && existing.targetMode === mode.id;
+  if (sameImage && sameMode && (await instanceHealthy(existing, manifest))) {
+    return { state: existing, created: false };
+  }
+  if (existing !== null) {
+    await destroyInstance(paths, manifest, existing);
+  }
+  const state = await startContainer(
+    paths,
+    manifest,
+    options.name,
+    image,
+    imageId,
+    imageFingerprint,
+    rev,
+    options.port,
+    mode,
+  );
+  return { state, created: true };
+}
+
+async function upTargetLocked(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  options: UpOptions,
+  mode: ModeSpec,
+  rev: string,
+): Promise<UpResult> {
+  assert(options.name.length > 0, "locked up needs a name");
+  assert(mode.id.length > 0, "locked up needs a mode");
+  if (manifest.build.kind === "dockerfile") {
+    return startContainerForUp(paths, manifest, options, rev, mode);
+  }
+  const existing = readInstanceState(paths, options.name);
+  const modeChanged = existing !== null && existing.targetMode !== mode.id;
+  const targetChanged = existing !== null && existing.targetId !== manifest.id;
+  let previous = existing;
+  if (existing !== null && (modeChanged || targetChanged)) {
+    await destroyInstance(paths, manifest, existing);
+    previous = null;
+  }
+  const port = options.port ?? (previous !== null ? previous.entryPort : null);
+  const state = await startCompose(paths, manifest, options.name, rev, port, mode);
+  return { state, created: previous === null };
+}
+
+export async function upTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  options: UpOptions,
+): Promise<UpResult> {
+  assert(paths.root.length > 0, "root must not be empty");
+  assert(options.name.length > 0, "instance name must not be empty");
+  await requireDocker();
+  assertInstanceName(options.name);
+  const mode = resolveMode(manifest, options.mode);
+  const rev = options.rev ?? (await gitRev(paths.root));
+  const lockKey = instanceLockKey(options.name);
+  const lockOptions = instanceLockOptions(manifest);
+  return withLock(paths, lockKey, lockOptions, () =>
+    upTargetLocked(paths, manifest, options, mode, rev),
+  );
+}
+
+export async function destroyInstance(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  state: InstanceState,
+): Promise<void> {
+  assert(state.name.length > 0, "state name must not be empty");
+  assert(paths.root.length > 0, "root must not be empty");
+  if (state.mode === "container") {
+    if (state.containerName !== null) {
+      const result = await dockerCapture(["rm", "-f", "-v", state.containerName], 30_000);
+      const detail = `${result.stderr}${result.stdout}`;
+      if (result.code !== 0 && !detail.includes("No such container")) {
+        throw new TargetError(`docker rm failed: ${detail.trim()}`);
+      }
+    }
+  } else if (state.composeFile !== null && state.projectName !== null) {
+    const mode = manifest.modes.find((candidate) => candidate.id === state.targetMode);
+    const env: Record<string, string> = {
+      ...manifest.env,
+      ...(mode === undefined ? {} : mode.env),
+      TARGET_ENTRY_PORT: String(state.entryPort),
+      TARGET_INSTANCE: state.name,
+    };
+    const args = composeArgs(state.composeFile, state.projectName, allModeProfiles(manifest), [
+      "down",
+      "-v",
+      "--remove-orphans",
+      "--timeout",
+      String(manifest.limits.stopTimeoutSec),
+    ]);
+    const result = await runCapture(dockerArgs(args), { timeoutMs: 60_000, env });
+    if (result.code !== 0) {
+      throw new TargetError(`compose down failed: ${(result.stderr || result.stdout).trim()}`);
+    }
+  }
+  appendRuntimeEvent(paths, state.name, "target.down", {
+    targetId: state.targetId,
+    mode: state.targetMode,
+  });
+  removeInstanceState(paths, state.name);
+}
+
+async function reapOrphanContainers(manifest: TargetManifest, root: string): Promise<number> {
+  assert(manifest.id.length > 0, "target id must not be empty");
+  const filters = [
+    "ps",
+    "-aq",
+    "--filter",
+    "label=replay.managed=true",
+    "--filter",
+    `label=replay.target=${manifest.id}`,
+    "--filter",
+    `label=replay.root=${rootHash(root)}`,
+  ];
+  const listed = await dockerCapture(filters, 10_000);
+  const ids = listed.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (const id of ids) {
+    await dockerCapture(["rm", "-f", "-v", id], 30_000);
+  }
+  return ids.length;
+}
+
+export async function downTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  options: { name: string; all: boolean },
+): Promise<string[]> {
+  assert(paths.root.length > 0, "root must not be empty");
+  await requireDocker();
+  const names = options.all ? listInstanceNames(paths) : [options.name];
+  const destroyed: string[] = [];
+  const errors: string[] = [];
+  const lockOptions = instanceLockOptions(manifest);
+  for (const name of names) {
+    try {
+      const removed = await withLock(paths, instanceLockKey(name), lockOptions, async () => {
+        const state = readInstanceState(paths, name);
+        if (state === null) {
+          if (options.all) {
+            return false;
+          }
+          throw new TargetError(`no such target instance: ${name}`);
+        }
+        await destroyInstance(paths, manifest, state);
+        return true;
+      });
+      if (removed) {
+        destroyed.push(name);
+      }
+    } catch (error) {
+      if (!options.all) {
+        throw error;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      errors.push(`${name}: ${reason}`);
+    }
+  }
+  if (options.all) {
+    const orphans = await reapOrphanContainers(manifest, paths.root);
+    if (orphans > 0) {
+      assert(orphans > 0, "orphan count must be positive");
+      destroyed.push(...Array.from({ length: orphans }, () => "<orphan>"));
+    }
+  }
+  if (errors.length > 0) {
+    throw new TargetError(errors.join("\n"));
+  }
+  assert(options.all || destroyed.length === 1, "single down must destroy one instance");
+  return destroyed;
+}
+
+export async function statusTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string | null,
+): Promise<StatusReport[]> {
+  assert(paths.root.length > 0, "root must not be empty");
+  await requireDocker();
+  const names = name === null ? listInstanceNames(paths) : [name];
+  const reports: StatusReport[] = [];
+  for (const instanceName of names) {
+    const state = readInstanceState(paths, instanceName);
+    if (state === null) {
+      if (name === null) {
+        continue;
+      }
+      throw new TargetError(`no such target instance: ${instanceName}`);
+    }
+    const live = state.mode === "container" && state.containerName !== null
+      ? await containerRunning(state.containerName)
+      : await composeRunning(state);
+    const probe = await probeHttp(`${state.entryUrl}${manifest.health.path}`, 3_000);
+    reports.push({
+      name: state.name,
+      targetId: state.targetId,
+      mode: state.mode,
+      targetMode: state.targetMode,
+      entryUrl: state.entryUrl,
+      healthy: probe.ok && probe.status === manifest.health.expectStatus,
+      live,
+      readyMs: state.readyMs,
+      image: state.image,
+    });
+  }
+  assert(name === null || reports.length === 1, "named status must return one report");
+  return reports;
+}
+
+async function resetTargetLocked(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<{ state: InstanceState; resetMs: number }> {
+  assert(name.length > 0, "reset needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  const mode = resolveMode(manifest, state.targetMode);
+  const startedAt = performance.now();
+  await destroyInstance(paths, manifest, state);
+  let next: InstanceState;
+  if (state.mode === "container") {
+    if (state.image === null) {
+      throw new TargetError(`instance ${name} has no built image`);
+    }
+    next = await startContainer(
+      paths,
+      manifest,
+      name,
+      state.image,
+      state.imageId,
+      state.imageFingerprint,
+      state.rev,
+      state.entryPort,
+      mode,
+    );
+  } else {
+    next = await startCompose(paths, manifest, name, state.rev, state.entryPort, mode);
+  }
+  assert(next.entryUrl === state.entryUrl, "reset must keep the same entry url");
+  const resetMs = performance.now() - startedAt;
+  assert(resetMs >= 0, "reset duration must not be negative");
+  appendRuntimeEvent(paths, name, "target.reset", {
+    targetId: manifest.id,
+    mode: next.targetMode,
+    resetMs: Math.round(resetMs),
+  });
+  return { state: next, resetMs };
+}
+
+export async function resetTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<{ state: InstanceState; resetMs: number }> {
+  assertInstanceName(name);
+  const lockOptions = instanceLockOptions(manifest);
+  return withLock(paths, instanceLockKey(name), lockOptions, () =>
+    resetTargetLocked(paths, manifest, name),
+  );
+}
+
+export async function readLogs(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  options: { tail: number; service: string | null },
+): Promise<string> {
+  assert(name.length > 0, "logs need an instance name");
+  assert(options.tail >= 1 && options.tail <= 10_000, "tail must stay in [1, 10000]");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  if (state.mode === "container") {
+    if (state.containerName === null) {
+      throw new TargetError(`instance ${name} has no container`);
+    }
+    const args = ["logs", "--tail", String(options.tail), state.containerName];
+    const result = await dockerCapture(args);
+    return `${result.stdout}${result.stderr}`;
+  }
+  if (manifest.build.kind !== "compose") {
+    throw new TargetError(`instance ${name} is compose but manifest is not compose`);
+  }
+  const composeFile = resolve(paths.root, manifest.build.file);
+  const project = state.projectName ?? "";
+  const profiles = modeProfilesById(manifest, state.targetMode);
+  const env = {
+    ...manifest.env,
+    ...modeEnvById(manifest, state.targetMode),
+    TARGET_ENTRY_PORT: String(state.entryPort),
+    TARGET_INSTANCE: state.name,
+  };
+  const subArgs = ["logs", "--no-color", "--tail", String(options.tail)];
+  if (options.service !== null) {
+    subArgs.push(options.service);
+  }
+  const args = composeArgs(composeFile, project, profiles, subArgs);
+  const result = await runCapture(dockerArgs(args), {
+    timeoutMs: DOCKER_QUERY_TIMEOUT_MS,
+    env,
+  });
+  return `${result.stdout}${result.stderr}`;
+}
+
+export async function execInTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  command: readonly string[],
+  service: string | null,
+): Promise<number> {
+  assert(command.length > 0, "exec needs a command");
+  assert(name.length > 0, "exec needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  const timeoutMs = Math.max(manifest.limits.readyTimeoutMs, EXEC_TIMEOUT_FLOOR_MS);
+  if (state.mode === "container") {
+    if (state.containerName === null) {
+      throw new TargetError(`instance ${name} has no container`);
+    }
+    const args = ["exec", "-i", state.containerName, ...command];
+    const result = await runInherit(dockerArgs(args), { timeoutMs, stream: "stdout" });
+    return result.code;
+  }
+  if (manifest.build.kind !== "compose") {
+    throw new TargetError(`instance ${name} is compose but manifest is not compose`);
+  }
+  if (service === null) {
+    throw new TargetError("exec against a compose target needs --service <name>");
+  }
+  const composeFile = resolve(paths.root, manifest.build.file);
+  const project = state.projectName ?? "";
+  const profiles = modeProfilesById(manifest, state.targetMode);
+  const env = {
+    ...manifest.env,
+    ...modeEnvById(manifest, state.targetMode),
+    TARGET_ENTRY_PORT: String(state.entryPort),
+    TARGET_INSTANCE: state.name,
+  };
+  const subArgs = ["exec", "-T", service, ...command];
+  const args = composeArgs(composeFile, project, profiles, subArgs);
+  const result = await runInherit(dockerArgs(args), {
+    timeoutMs,
+    env,
+    stream: "stdout",
+  });
+  return result.code;
+}
+
+export function loadPaths(root: string): TargetPaths {
+  assert(root.length > 0, "root must not be empty");
+  return targetPaths(root);
+}

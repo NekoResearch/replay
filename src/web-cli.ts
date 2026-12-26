@@ -1,0 +1,444 @@
+import { createInterface } from "node:readline/promises";
+import { CliError } from "./errors.ts";
+import { assert } from "./manifest.ts";
+
+export { CliError } from "./errors.ts";
+
+const DEFAULT_BASE_URL = "http://127.0.0.1:4174";
+const REQUEST_TIMEOUT_MS = 15_000;
+const POLL_INTERVAL_MS = 1_000;
+const WAIT_TIMEOUT_DEFAULT_SEC = 300;
+const WAIT_TIMEOUT_MAX_SEC = 900;
+const CHROMIUM_INSTALL_TIMEOUT_MS = 10 * 60_000;
+const TERMINAL_STATUSES = new Set(["completed", "failed", "stopped"]);
+
+type Json = Record<string, unknown>;
+
+interface SessionRow {
+  readonly id: string;
+  readonly status: string;
+  readonly verdict: string;
+  readonly direction?: string | null;
+  readonly summary?: string | null;
+  readonly error?: string | null;
+  readonly stepCount?: number;
+  readonly durationMs?: number | null;
+  readonly findings?: readonly unknown[];
+  readonly artifacts?: Record<string, string | null>;
+}
+
+function baseUrl(): string {
+  const configured = process.env["REPLAY_WEB_URL"] ?? DEFAULT_BASE_URL;
+  const parsed = new URL(configured);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CliError("REPLAY_WEB_URL must be http or https");
+  }
+  return configured.replace(/\/+$/, "");
+}
+
+async function request(method: string, path: string, body?: unknown): Promise<Json> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${baseUrl()}${path}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text.length > 0 ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!response.ok) {
+      const message =
+        typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? String((parsed as Json)["error"])
+          : `request failed (${response.status})`;
+      throw new CliError(message);
+    }
+    assert(typeof parsed === "object" && parsed !== null, "API response must be an object");
+    return parsed as Json;
+  } catch (error) {
+    if (error instanceof CliError) {
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError(`could not reach Replay web at ${baseUrl()}: ${reason}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function flagValue(args: readonly string[], name: string): string | null {
+  const index = args.indexOf(name);
+  if (index === -1) {
+    return null;
+  }
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new CliError(`${name} needs a value`, 2);
+  }
+  return value;
+}
+
+function hasFlag(args: readonly string[], name: string): boolean {
+  return args.includes(name);
+}
+
+function parsePositiveInt(
+  raw: string | null,
+  name: string,
+  min: number,
+  max: number,
+): number | null {
+  if (raw === null) {
+    return null;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new CliError(`${name} must be an integer in [${min}, ${max}]`, 2);
+  }
+  return value;
+}
+
+function sessionsOf(response: Json): SessionRow[] {
+  const raw = response["sessions"];
+  if (!Array.isArray(raw)) {
+    throw new CliError("API response is missing sessions");
+  }
+  return raw as SessionRow[];
+}
+
+const CHROMIUM_VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/;
+
+interface ChromiumHealth {
+  readonly installed: boolean;
+  readonly executablePath: string;
+  readonly version: string;
+  readonly installCommand: string;
+}
+
+function parseChromiumHealth(health: Json): ChromiumHealth | null {
+  const raw = health["chromium"];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  const installed = record["installed"];
+  const executablePath = record["executablePath"];
+  const version = record["version"];
+  const installCommand = record["installCommand"];
+  if (
+    typeof installed !== "boolean" ||
+    typeof executablePath !== "string" ||
+    typeof version !== "string" ||
+    typeof installCommand !== "string" ||
+    version.length > 64 ||
+    !CHROMIUM_VERSION_PATTERN.test(version) ||
+    installCommand.length === 0
+  ) {
+    return null;
+  }
+  assert(installCommand.length > 0, "chromium install command must not be empty");
+  assert(executablePath.length > 0, "chromium executable path must not be empty");
+  return { installed, executablePath, version, installCommand };
+}
+
+function isLocalServer(): boolean {
+  const hostname = new URL(baseUrl()).hostname;
+  assert(hostname.length > 0, "server hostname must not be empty");
+  return hostname === "127.0.0.1" || hostname === "localhost" ||
+    hostname === "::1" || hostname === "[::1]";
+}
+
+async function promptConfirm(question: string): Promise<boolean> {
+  assert(question.length > 0, "prompt question must not be empty");
+  assert(process.stdin.isTTY === true, "interactive prompt needs a TTY");
+  const reader = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await reader.question(question)).trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  } finally {
+    reader.close();
+  }
+}
+
+async function installChromium(version: string): Promise<void> {
+  assert(CHROMIUM_VERSION_PATTERN.test(version), "chromium install needs a valid version");
+  const proc = Bun.spawn(
+    ["bunx", `playwright-core@${version}`, "install", "chromium"],
+    { stdin: "inherit", stdout: "inherit", stderr: "inherit" },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, CHROMIUM_INSTALL_TIMEOUT_MS);
+  const code = await proc.exited;
+  clearTimeout(timer);
+  if (timedOut) {
+    throw new CliError(`Chromium install timed out after ${CHROMIUM_INSTALL_TIMEOUT_MS} ms`);
+  }
+  if (code !== 0) {
+    throw new CliError(`Chromium install failed with exit code ${code}`);
+  }
+  assert(code === 0, "chromium install must exit cleanly");
+}
+
+async function ensureChromiumForRun(): Promise<void> {
+  const chromium = parseChromiumHealth(await request("GET", "/api/health"));
+  if (chromium === null || chromium.installed) {
+    return;
+  }
+  const missing = `Chromium is not installed at ${chromium.executablePath}.`;
+  if (!isLocalServer()) {
+    throw new CliError(
+      `${missing} Run "${chromium.installCommand}" on the Replay server host, then retry.`,
+    );
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new CliError(`${missing} Run "${chromium.installCommand}" and retry.`);
+  }
+  const question = `${missing}\nInstall it now with "${chromium.installCommand}"? [y/N] `;
+  if (!(await promptConfirm(question))) {
+    throw new CliError(`${missing} Run "${chromium.installCommand}" and retry.`);
+  }
+  await installChromium(chromium.version);
+  const updated = parseChromiumHealth(await request("GET", "/api/health"));
+  if (updated === null || !updated.installed) {
+    throw new CliError(
+      `Chromium is still missing after installation. Check write access to ` +
+        `${chromium.executablePath}.`,
+    );
+  }
+  assert(updated.installed, "chromium must be installed after installation");
+}
+
+function printSessionLine(session: SessionRow): void {
+  const direction = session.direction ? ` [${session.direction}]` : "";
+  const summary = session.summary ? ` · ${session.summary.slice(0, 80)}` : "";
+  const steps = session.stepCount ?? 0;
+  process.stdout.write(
+    `${session.id}${direction} ${session.status}/${session.verdict} steps=${steps}${summary}\n`,
+  );
+}
+
+function printSessionsHuman(sessions: readonly SessionRow[]): void {
+  if (sessions.length === 0) {
+    process.stdout.write("no sessions\n");
+    return;
+  }
+  for (const session of sessions) {
+    printSessionLine(session);
+  }
+}
+
+async function waitForSessions(
+  ids: readonly string[],
+  timeoutSec: number,
+): Promise<SessionRow[]> {
+  const deadline = Date.now() + timeoutSec * 1_000;
+  const latest = new Map<string, SessionRow>();
+  for (;;) {
+    for (const id of ids) {
+      const detail = await request("GET", `/api/sessions/${encodeURIComponent(id)}`);
+      const session = detail["session"] as SessionRow | undefined;
+      if (session !== undefined) {
+        latest.set(id, session);
+      }
+    }
+    const allDone = ids.every((id) => TERMINAL_STATUSES.has(latest.get(id)?.status ?? ""));
+    if (allDone) {
+      return ids
+        .map((id) => latest.get(id))
+        .filter((row): row is SessionRow => row !== undefined);
+    }
+    if (Date.now() >= deadline) {
+      throw new CliError(`timed out after ${timeoutSec}s waiting for sessions`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+}
+
+async function commandHealth(args: readonly string[]): Promise<number> {
+  const health = await request("GET", "/api/health");
+  process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+  return 0;
+}
+
+async function commandList(args: readonly string[]): Promise<number> {
+  const response = await request("GET", "/api/sessions");
+  const sessions = sessionsOf(response);
+  if (hasFlag(args, "--json")) {
+    process.stdout.write(`${JSON.stringify({ sessions }, null, 2)}\n`);
+  } else {
+    printSessionsHuman(sessions);
+  }
+  return 0;
+}
+
+async function commandShow(args: readonly string[]): Promise<number> {
+  const id = args.find((arg) => !arg.startsWith("--"));
+  if (id === undefined) {
+    throw new CliError("show needs a session id", 2);
+  }
+  const detail = await request("GET", `/api/sessions/${encodeURIComponent(id)}`);
+  if (hasFlag(args, "--json")) {
+    process.stdout.write(`${JSON.stringify(detail, null, 2)}\n`);
+    return 0;
+  }
+  const session = detail["session"] as SessionRow;
+  printSessionLine(session);
+  if (session.summary) {
+    process.stdout.write(`\n${session.summary}\n`);
+  }
+  const events = detail["events"];
+  if (Array.isArray(events)) {
+    for (const event of events) {
+      const row = event as Json;
+      if (row["type"] === "step") {
+        const data = row["data"] as Json;
+        const step = String(data["seq"]);
+        const tool = String(data["tool"]);
+        const summary = String(data["summary"]);
+        process.stdout.write(`  #${step} ${tool}: ${summary}\n`);
+      }
+    }
+  }
+  if (session.artifacts) {
+    process.stdout.write(`\nartifacts: ${JSON.stringify(session.artifacts)}\n`);
+  }
+  return 0;
+}
+
+async function commandRun(args: readonly string[]): Promise<number> {
+  const url = flagValue(args, "--url");
+  const instruction = flagValue(args, "--instruction");
+  if (url === null || instruction === null) {
+    throw new CliError("run needs --url and --instruction", 2);
+  }
+  const directions = parsePositiveInt(flagValue(args, "--directions"), "--directions", 1, 4) ?? 1;
+  const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
+  const timeoutSec =
+    parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
+    WAIT_TIMEOUT_DEFAULT_SEC;
+  const body: Record<string, unknown> = {
+    targetUrl: url,
+    instruction,
+    directions,
+    recording: hasFlag(args, "--fast") ? "fast" : "full",
+    maxSteps: maxSteps ?? undefined,
+    targetRoot: flagValue(args, "--target-root"),
+    targetInstance: flagValue(args, "--target-instance"),
+  };
+  await ensureChromiumForRun();
+  const started = await request("POST", "/api/sessions", body);
+  const sessions = sessionsOf(started);
+  const ids = sessions.map((session) => session.id);
+  if (!hasFlag(args, "--wait")) {
+    if (hasFlag(args, "--json")) {
+      process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
+    } else {
+      printSessionsHuman(sessions);
+    }
+    return 0;
+  }
+  const final = await waitForSessions(ids, timeoutSec);
+  if (hasFlag(args, "--json")) {
+    process.stdout.write(
+      `${JSON.stringify({ groupId: started["groupId"] ?? null, sessions: final }, null, 2)}\n`,
+    );
+  } else {
+    printSessionsHuman(final);
+  }
+  return final.every((session) => session.status === "completed" && session.verdict === "passed")
+    ? 0
+    : 1;
+}
+
+async function commandStop(args: readonly string[]): Promise<number> {
+  const id = flagValue(args, "--id") ?? args.find((arg) => !arg.startsWith("--")) ?? null;
+  if (id === null) {
+    throw new CliError("stop needs a session id", 2);
+  }
+  const result = await request("POST", `/api/sessions/${encodeURIComponent(id)}/stop`, {});
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
+async function commandSettings(args: readonly string[]): Promise<number> {
+  const response = await request("GET", "/api/settings");
+  if (hasFlag(args, "--json")) {
+    process.stdout.write(`${JSON.stringify(response, null, 2)}\n`);
+    return 0;
+  }
+  const settings = response["settings"] as Json | undefined;
+  process.stdout.write(`${JSON.stringify(settings ?? {}, null, 2)}\n`);
+  return 0;
+}
+
+const USAGE = `replay <command> [flags]
+
+Session commands:
+  health                                   Show server and model status
+  list [--json]                            List sessions
+  show <id> [--json]                       Show one session and its steps
+  run --url URL --instruction TEXT         Start an agent run
+      [--directions 1..4] [--max-steps 1..60] [--fast]
+      [--target-root DIR] [--target-instance NAME]
+      [--wait] [--timeout seconds] [--json]
+  stop <id>                                Stop a running session
+  settings [--json]                        Show model provider settings
+
+Environment:
+  REPLAY_WEB_URL                           Server URL (default ${DEFAULT_BASE_URL})
+`;
+
+const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise<number>>> = {
+  health: commandHealth,
+  list: commandList,
+  show: commandShow,
+  run: commandRun,
+  stop: commandStop,
+  settings: commandSettings,
+};
+
+export function isWebCommand(command: string): boolean {
+  assert(command.length > 0, "web command must not be empty");
+  assert(Object.keys(WEB_COMMANDS).length > 0, "web command registry must not be empty");
+  return Object.prototype.hasOwnProperty.call(WEB_COMMANDS, command);
+}
+
+export async function main(argv: readonly string[]): Promise<number> {
+  const [command, ...args] = argv;
+  if (command === undefined || command === "--help" || command === "help") {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const handler = WEB_COMMANDS[command];
+  if (handler === undefined) {
+    throw new CliError(`unknown command: ${command}`, 2);
+  }
+  return handler(args);
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      if (error instanceof CliError) {
+        process.stderr.write(`error: ${error.message}\n`);
+        process.exitCode = error.exitCode;
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`error: ${message}\n`);
+      process.exitCode = 1;
+    });
+}

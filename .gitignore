@@ -1,0 +1,13 @@
+.DS_Store
+.env
+.env.*
+node_modules/
+.replay/.state/
+.state/
+/dist/
+web/dist/
+data/
+*.log
+workingdocs/
+launch/footage/
+launch/exports/

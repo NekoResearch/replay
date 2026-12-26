@@ -1,0 +1,871 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { assert } from "../manifest.ts";
+import { TargetStore, type TargetRecord } from "./targets.ts";
+import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
+import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
+import { chromiumStatus } from "./chromium.ts";
+import {
+  runAgent,
+  SessionStoppedError,
+  type AgentCheckpoint,
+  type AgentResult,
+} from "./agent.ts";
+import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
+import { collectSourceContext, SourceContextError } from "./source.ts";
+import { activeModelSelection, parseModelParts } from "./settings.ts";
+import type {
+  BrowserSnapshot,
+  Finding,
+  SessionDetail,
+  SessionEvent,
+  SessionRecord,
+  SessionUsage,
+  SessionStatus,
+  SessionVerdict,
+  SourceContext,
+  StartSessionRequest,
+  StartSessionsResponse,
+} from "./types.ts";
+
+const MAX_ACTIVE_DEFAULT = 5;
+const MAX_ACTIVE_LIMIT = 12;
+const MAX_DIRECTIONS = 4;
+const MAX_INSTRUCTION_CHARS = 4_000;
+const MAX_URL_CHARS = 2_000;
+const MAX_TARGET_ROOT_CHARS = 500;
+const MAX_MODEL_CHARS = 200;
+const MAX_STEPS_DEFAULT = 40;
+const MAX_STEPS_LIMIT = 60;
+const TELEMETRY_TIMEOUT_MS = 15_000;
+const MAX_SESSIONS_RECOVERED = 20;
+const DIRECTION_LENSES = [
+  {
+    label: "Primary flows",
+    brief:
+      "Start from the entry state and follow the main end-to-end journey and primary controls. " +
+      "Branch into the most important next states as you discover them.",
+  },
+  {
+    label: "Edge cases",
+    brief:
+      "Branch from the entry state into empty inputs, invalid values, boundary conditions, " +
+      "error messages and recovery paths.",
+  },
+  {
+    label: "Navigation and stubs",
+    brief:
+      "Branch into menus, secondary pages, modals, deep links, back navigation and visible stubs.",
+  },
+  {
+    label: "State and reliability",
+    brief:
+      "Explore reloads, repeated actions, state persistence, back and forward navigation, " +
+      "destructive flows and responsiveness.",
+  },
+] as const;
+
+function maxActiveSessions(): number {
+  const raw = process.env["REPLAY_WEB_MAX_ACTIVE"];
+  if (raw === undefined || raw.length === 0) {
+    return MAX_ACTIVE_DEFAULT;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_ACTIVE_LIMIT) {
+    return MAX_ACTIVE_DEFAULT;
+  }
+  return value;
+}
+
+export class SessionInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionInputError";
+  }
+}
+
+interface ActiveSession {
+  readonly controller: AbortController;
+  browser: BrowserDriver | null;
+}
+
+interface RunState {
+  status: SessionStatus;
+  verdict: SessionVerdict;
+  summary: string | null;
+  findings: readonly Finding[];
+  error: string | null;
+  stepCount: number;
+  artifacts: SessionRecord["artifacts"];
+  usage: SessionUsage;
+}
+
+function emptyUsage(): SessionUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    costUsd: null,
+    estimated: false,
+    steps: 0,
+  };
+}
+
+function parseUsageEvent(data: Record<string, unknown>): SessionUsage {
+  const inputTokens = data["inputTokens"];
+  const outputTokens = data["outputTokens"];
+  const totalTokens = data["totalTokens"];
+  const costUsd = data["costUsd"];
+  const estimated = data["estimated"];
+  const steps = data["steps"];
+  if (
+    typeof inputTokens !== "number" ||
+    typeof outputTokens !== "number" ||
+    typeof totalTokens !== "number" ||
+    !Number.isFinite(inputTokens) ||
+    !Number.isFinite(outputTokens) ||
+    !Number.isFinite(totalTokens) ||
+    inputTokens < 0 ||
+    outputTokens < 0 ||
+    typeof steps !== "number" ||
+    !Number.isInteger(steps) ||
+    steps < 0
+  ) {
+    throw new Error("invalid usage event");
+  }
+  const validCost =
+    costUsd === null ||
+    (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0);
+  if (!validCost || typeof estimated !== "boolean") {
+    throw new Error("invalid usage cost");
+  }
+  return {
+    inputTokens: Math.round(inputTokens),
+    outputTokens: Math.round(outputTokens),
+    totalTokens: Math.round(totalTokens),
+    costUsd: costUsd === null ? null : Math.round((costUsd as number) * 1_000_000) / 1_000_000,
+    estimated,
+    steps,
+  };
+}
+
+export interface SessionManagerOptions {
+  readonly targets?: TargetStore;
+  readonly catalog?: ModelCatalog;
+}
+
+interface NormalizedStart {
+  readonly instruction: string;
+  readonly targetUrl: string;
+  readonly maxSteps: number;
+  readonly targetRoot: string | null;
+  readonly targetInstance: string | null;
+  readonly directions: number;
+  readonly recording: "full" | "fast";
+  readonly targetId: string | null;
+  readonly targetName: string | null;
+  readonly targetDescription: string | null;
+  readonly repoRoot: string | null;
+  readonly requestedModel: string | null;
+}
+
+function messageOf(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
+  assert(message.length <= 1_000, "error message must stay bounded");
+  return message;
+}
+
+function normalizeTargetUrl(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (value.length === 0 || value.length > MAX_URL_CHARS) {
+    throw new SessionInputError(`targetUrl must be 1 to ${MAX_URL_CHARS} characters`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new SessionInputError("targetUrl must be a valid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SessionInputError("targetUrl must use http or https");
+  }
+  const normalized = parsed.toString();
+  assert(normalized.length > 0, "normalized target URL must not be empty");
+  return normalized;
+}
+
+function normalizeTarget(
+  raw: Partial<StartSessionRequest>,
+  targets: TargetStore,
+): TargetRecord | null {
+  const rawId = raw.targetId;
+  if (rawId === undefined || rawId === null) {
+    return null;
+  }
+  if (typeof rawId !== "string" || rawId.trim().length === 0) {
+    throw new SessionInputError("targetId must be a non-empty string");
+  }
+  const target = targets.get(rawId.trim());
+  if (target === null) {
+    throw new SessionInputError("target not found");
+  }
+  assert(target.id === rawId.trim(), "resolved target must match requested id");
+  assert(target.url.length > 0, "resolved target must have a URL");
+  return target;
+}
+
+function normalizeModel(raw: Partial<StartSessionRequest>): string | null {
+  if (raw.model === undefined || raw.model === null) {
+    return null;
+  }
+  if (typeof raw.model !== "string") {
+    throw new SessionInputError("model must be a string");
+  }
+  const trimmed = raw.model.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.length > MAX_MODEL_CHARS || parseModelParts(trimmed) === null) {
+    throw new SessionInputError("model must use the provider/model format");
+  }
+  assert(trimmed.length <= MAX_MODEL_CHARS, "model must stay bounded");
+  return trimmed;
+}
+
+function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
+  const instruction = typeof raw.instruction === "string" ? raw.instruction.trim() : "";
+  if (instruction.length === 0 || instruction.length > MAX_INSTRUCTION_CHARS) {
+    throw new SessionInputError(`instruction must be 1 to ${MAX_INSTRUCTION_CHARS} characters`);
+  }
+  const target = normalizeTarget(raw, targets);
+  const targetUrl = target === null ? normalizeTargetUrl(raw.targetUrl) : target.url;
+  const rawSteps = raw.maxSteps;
+  let maxSteps = MAX_STEPS_DEFAULT;
+  if (rawSteps !== undefined) {
+    if (!Number.isInteger(rawSteps) || rawSteps < 1 || rawSteps > MAX_STEPS_LIMIT) {
+      throw new SessionInputError(`maxSteps must be an integer in [1, ${MAX_STEPS_LIMIT}]`);
+    }
+    maxSteps = rawSteps;
+  }
+  const targetRootRaw = raw.targetRoot;
+  let targetRoot: string | null = null;
+  if (typeof targetRootRaw === "string" && targetRootRaw.trim().length > 0) {
+    const trimmed = targetRootRaw.trim();
+    if (trimmed.length > MAX_TARGET_ROOT_CHARS) {
+      throw new SessionInputError(`targetRoot must be at most ${MAX_TARGET_ROOT_CHARS} characters`);
+    }
+    targetRoot = trimmed;
+  }
+  const targetInstanceRaw = raw.targetInstance;
+  let targetInstance: string | null = null;
+  if (typeof targetInstanceRaw === "string" && targetInstanceRaw.trim().length > 0) {
+    const trimmed = targetInstanceRaw.trim();
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(trimmed)) {
+      throw new SessionInputError("targetInstance must match ^[a-z0-9][a-z0-9-]{0,31}$");
+    }
+    targetInstance = trimmed;
+  }
+  const rawDirections = raw.directions;
+  let directions = 1;
+  if (rawDirections !== undefined) {
+    if (
+      !Number.isInteger(rawDirections) ||
+      rawDirections < 1 ||
+      rawDirections > MAX_DIRECTIONS
+    ) {
+      throw new SessionInputError(`directions must be an integer in [1, ${MAX_DIRECTIONS}]`);
+    }
+    directions = rawDirections;
+  }
+  const rawRecording = raw.recording;
+  let recording: "full" | "fast" = "full";
+  if (rawRecording !== undefined) {
+    if (rawRecording !== "full" && rawRecording !== "fast") {
+      throw new SessionInputError('recording must be "full" or "fast"');
+    }
+    recording = rawRecording;
+  }
+  assert(instruction.length > 0, "instruction must survive normalization");
+  assert(directions >= 1 && directions <= MAX_DIRECTIONS, "directions must stay bounded");
+  return {
+    instruction,
+    targetUrl,
+    maxSteps,
+    targetRoot,
+    targetInstance,
+    directions,
+    recording,
+    targetId: target?.id ?? null,
+    targetName: target?.name ?? null,
+    targetDescription: target?.description ?? null,
+    repoRoot: target?.repoRoot ?? null,
+    requestedModel: normalizeModel(raw),
+  };
+}
+
+function branchInstruction(base: string, index: number, directions: number): string {
+  assert(index >= 0 && index < directions, "direction index out of range");
+  if (directions === 1) {
+    return base;
+  }
+  const lens = DIRECTION_LENSES[index];
+  assert(lens !== undefined, "direction lens must exist");
+  return `${base}\n\nExploration direction: ${lens.label}. ${lens.brief}`;
+}
+
+function readBestEffortSnapshot(catalog: ModelCatalog): Promise<{
+  readonly snapshot: CatalogSnapshot | null;
+  readonly error: string | null;
+}> {
+  return catalog.snapshot()
+    .then((snapshot) => ({ snapshot, error: null }))
+    .catch((caught: unknown) => ({ snapshot: null, error: messageOf(caught) }));
+}
+
+async function resolveRunModel(
+  catalog: ModelCatalog,
+  requested: string | null,
+): Promise<{ readonly model: string; readonly snapshot: CatalogSnapshot }> {
+  let snapshot: CatalogSnapshot;
+  try {
+    snapshot = await catalog.snapshot();
+  } catch (error) {
+    throw new SessionInputError(`Model catalog unavailable: ${messageOf(error)}`);
+  }
+  if (snapshot.models.length === 0) {
+    throw new SessionInputError(
+      snapshot.error ?? "No models available. Add a provider key in Settings.",
+    );
+  }
+  const selection = requested ?? activeModelSelection(snapshot.defaultModel).model;
+  if (selection === null) {
+    throw new SessionInputError("No model selected. Add a provider key in Settings.");
+  }
+  const parts = parseModelParts(selection);
+  if (parts === null) {
+    throw new SessionInputError("model must use the provider/model format");
+  }
+  const provider = snapshot.providers.find((item) => item.id === parts.providerId);
+  if (provider === undefined) {
+    throw new SessionInputError(`Unsupported model provider "${parts.providerId}"`);
+  }
+  if (!provider.configured) {
+    throw new SessionInputError(
+      `Model provider ${provider.name} has no API key. Add one in Settings.`,
+    );
+  }
+  const base = selection.split("#")[0] ?? selection;
+  const model = snapshot.models.find((item) => item.id === base);
+  if (model === undefined) {
+    throw new SessionInputError(`model ${base} is not available for ${provider.name}`);
+  }
+  assert(snapshot.models.includes(model), "resolved model must come from snapshot");
+  return { model: base, snapshot };
+}
+
+async function collectTelemetry(
+  store: SessionStore,
+  sessionId: string,
+  record: SessionRecord,
+): Promise<string | null> {
+  assert(sessionId.length > 0, "telemetry needs a session id");
+  if (record.targetRoot === null || record.targetInstance === null) {
+    return null;
+  }
+  const binary = join(repoRoot(), "bin/replay");
+  if (!existsSync(binary)) {
+    return null;
+  }
+  const proc = Bun.spawn(
+    [
+      binary,
+      "telemetry",
+      "--root",
+      record.targetRoot,
+      "--name",
+      record.targetInstance,
+      "--json",
+    ],
+    { cwd: repoRoot(), stdout: "pipe", stderr: "pipe" },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, TELEMETRY_TIMEOUT_MS);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  if (timedOut || code !== 0 || stdout.trim().length === 0) {
+    return null;
+  }
+  const target = store.artifactPath(sessionId, "telemetry.json");
+  const body = `${stdout.trim()}\n`;
+  writeFileSync(target, body);
+  assert(stderr.length >= 0, "stderr length must be non-negative");
+  return "telemetry.json";
+}
+
+type EventListener = (event: SessionEvent) => void;
+
+async function loadSourceContext(repoRoot: string | null): Promise<SourceContext | null> {
+  assert(repoRoot === null || repoRoot.length > 0, "repository root must be valid");
+  if (repoRoot === null) {
+    return null;
+  }
+  try {
+    const source = await collectSourceContext(repoRoot);
+    assert(source !== null, "collected source context must exist");
+    return source;
+  } catch (error) {
+    if (error instanceof SourceContextError) {
+      throw new SessionInputError(`repository source context: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+export class SessionManager {
+  private readonly store: SessionStore;
+  private readonly targets: TargetStore;
+  private readonly catalog: ModelCatalog;
+  private readonly active = new Map<string, ActiveSession>();
+  private readonly listeners = new Map<string, Set<EventListener>>();
+
+  constructor(store: SessionStore, options: SessionManagerOptions = {}) {
+    this.store = store;
+    this.targets = options.targets ?? new TargetStore();
+    this.catalog = options.catalog ?? new ModelCatalog();
+  }
+
+  subscribe(id: string, afterSeq: number, listener: EventListener): () => void {
+    assert(id.length > 0, "subscribe needs a session id");
+    assert(afterSeq >= 0, "subscribe cursor must be non-negative");
+    assert(this.listeners.size <= MAX_ACTIVE_LIMIT * 10, "listener map must stay bounded");
+    let set = this.listeners.get(id);
+    if (set === undefined) {
+      set = new Set();
+      this.listeners.set(id, set);
+    }
+    set.add(listener);
+    for (const event of this.store.readEvents(id, afterSeq)) {
+      listener(event);
+    }
+    return () => {
+      const current = this.listeners.get(id);
+      if (current === undefined) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.listeners.delete(id);
+      }
+    };
+  }
+
+  private notify(id: string, event: SessionEvent): void {
+    const set = this.listeners.get(id);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of [...set]) {
+      try {
+        listener(event);
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  async health(): Promise<Record<string, unknown>> {
+    const { snapshot, error } = await readBestEffortSnapshot(this.catalog);
+    const selection = activeModelSelection(snapshot?.defaultModel ?? null);
+    const base = selection.model === null ? null : selection.model.split("#")[0];
+    const model = base === null
+      ? null
+      : snapshot?.models.find((item) => item.id === base) ?? null;
+    const provider = model === null
+      ? null
+      : snapshot?.providers.find((item) => item.id === model.providerId) ?? null;
+    const configured = model !== null && provider !== null && provider.configured;
+    const modelError = model !== null && !configured
+      ? `Model provider ${provider?.name ?? model.providerName} has no API key. Add it in Settings.`
+      : null;
+    return {
+      ok: true,
+      model: selection.model,
+      modelConfigured: configured,
+      error: modelError ?? error ?? snapshot?.error ?? null,
+      activeSessions: this.active.size,
+      maxActiveSessions: maxActiveSessions(),
+      chromium: chromiumStatus(),
+    };
+  }
+
+  list(): SessionRecord[] {
+    const sessions = this.store.list();
+    assert(sessions.length <= 100, "listed sessions must stay bounded");
+    return sessions;
+  }
+
+  detail(id: string): SessionDetail | null {
+    assert(id.length > 0, "session detail needs an id");
+    const session = this.store.read(id);
+    if (session === null) {
+      return null;
+    }
+    const events = this.store.readEvents(id);
+    assert(events.every((event) => event.seq >= 0), "event sequences must be non-negative");
+    return { session, events };
+  }
+
+  async start(raw: Partial<StartSessionRequest>): Promise<StartSessionsResponse> {
+    assert(raw !== null && typeof raw === "object", "session request must be an object");
+    assert(this.active.size <= maxActiveSessions(), "active session count must stay bounded");
+    const input = normalizeInput(raw, this.targets);
+    const resolved = await resolveRunModel(this.catalog, input.requestedModel);
+    const limit = maxActiveSessions();
+    if (this.active.size + input.directions > limit) {
+      throw new SessionInputError(
+        `too many active sessions (limit ${limit}); wait for one to finish`,
+      );
+    }
+    const chromium = chromiumStatus();
+    if (!chromium.installed) {
+      throw new SessionInputError(
+        `Chromium is not installed at ${chromium.executablePath}. ` +
+          `Run "${chromium.installCommand}" to install it.`,
+      );
+    }
+    const source = await loadSourceContext(input.repoRoot);
+    const groupId = input.directions > 1 ? newSessionId().replace(/^s-/, "g-") : null;
+    const sessions: SessionRecord[] = [];
+    const startedAt = Date.now();
+    for (let index = 0; index < input.directions; index += 1) {
+      const id = newSessionId();
+      const lens = input.directions > 1 ? DIRECTION_LENSES[index] : undefined;
+      const record: SessionRecord = {
+        id,
+        instruction: branchInstruction(input.instruction, index, input.directions),
+        targetUrl: input.targetUrl,
+        maxSteps: input.maxSteps,
+        targetRoot: input.targetRoot,
+        targetInstance: input.targetInstance,
+        targetId: input.targetId,
+        targetName: input.targetName,
+        targetDescription: input.targetDescription,
+        source,
+        groupId,
+        direction: lens?.label ?? null,
+        recording: input.recording,
+        model: resolved.model,
+        status: "queued",
+        verdict: "unknown",
+        summary: null,
+        findings: [],
+        error: null,
+        startedAt,
+        finishedAt: null,
+        durationMs: null,
+        stepCount: 0,
+        artifacts: { video: null, trace: null, telemetry: null },
+        usage: emptyUsage(),
+      };
+      this.store.create(record);
+      sessions.push(record);
+    }
+    for (const record of sessions) {
+      const controller = new AbortController();
+      this.active.set(record.id, { controller, browser: null });
+      void this.run(record.id, record, controller);
+    }
+    assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
+    return { sessions, groupId };
+  }
+
+  stop(id: string): boolean {
+    assert(id.length > 0, "stop needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      return false;
+    }
+    active.controller.abort();
+    return true;
+  }
+
+  close(): void {
+    assert(this.active.size <= maxActiveSessions(), "active sessions must be bounded");
+    for (const active of this.active.values()) {
+      active.controller.abort();
+    }
+  }
+
+  async recover(): Promise<number> {
+    const sessions = this.store.list().filter(
+      (session) =>
+        session.finishedAt === null &&
+        (session.status === "queued" || session.status === "running"),
+    );
+    let started = 0;
+    for (const session of sessions.slice(0, MAX_SESSIONS_RECOVERED)) {
+      if (this.active.has(session.id)) {
+        continue;
+      }
+      if (this.active.size >= maxActiveSessions()) {
+        this.markRecoveryFailed(session);
+        continue;
+      }
+      const controller = new AbortController();
+      this.active.set(session.id, { controller, browser: null });
+      void this.run(session.id, session, controller);
+      started += 1;
+    }
+    assert(started <= MAX_SESSIONS_RECOVERED, "recovered sessions must stay bounded");
+    return started;
+  }
+
+  private markRecoveryFailed(session: SessionRecord): void {
+    assert(session.id.length > 0, "failed recovery needs a session id");
+    const now = Date.now();
+    this.store.writeMeta({
+      ...session,
+      status: "failed",
+      error: "Too many unfinished sessions to recover",
+      finishedAt: now,
+      durationMs: Math.max(0, now - session.startedAt),
+    });
+  }
+
+  private async launchBrowser(
+    id: string,
+    record: SessionRecord,
+    emit: (type: string, data: Record<string, unknown>) => void,
+  ): Promise<{ readonly browser: BrowserDriver; readonly snapshot: BrowserSnapshot }> {
+    assert(record.targetUrl.length > 0, "browser target URL must be set");
+    assert(id.length > 0, "browser session id must be set");
+    const browser = new BrowserDriver({
+      targetUrl: record.targetUrl,
+      sessionId: id,
+      artifactsDir: this.store.artifactsDir(id),
+      recording: record.recording ?? "full",
+      onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
+    });
+    const active = this.active.get(id);
+    if (active !== undefined) {
+      active.browser = browser;
+    }
+    const snapshot = await browser.launch();
+    assert(snapshot.url.length > 0, "initial snapshot must include URL");
+    emit("initial_state", {
+      url: snapshot.url,
+      title: snapshot.title,
+      screenshot: "steps/0000.png",
+      snapshot,
+    });
+    return { browser, snapshot };
+  }
+
+  private async closeBrowser(browser: BrowserDriver | null): Promise<{
+    readonly artifacts: SessionRecord["artifacts"];
+    readonly error: string | null;
+  }> {
+    assert(browser === null || browser.blockedCount() >= 0, "browser counters must be valid");
+    if (browser === null) {
+      return { artifacts: { video: null, trace: null, telemetry: null }, error: null };
+    }
+    try {
+      const saved = await browser.close();
+      return {
+        artifacts: { video: saved.video, trace: saved.trace, telemetry: null },
+        error: null,
+      };
+    } catch (caught) {
+      return {
+        artifacts: { video: null, trace: null, telemetry: null },
+        error: messageOf(caught),
+      };
+    }
+  }
+
+  private async finalizeRun(
+    id: string,
+    queued: SessionRecord,
+    emit: (type: string, data: Record<string, unknown>) => void,
+    state: RunState,
+    browser: BrowserDriver | null,
+  ): Promise<void> {
+    assert(id.length > 0, "finalize needs a session id");
+    assert(state.stepCount >= 0, "final step count must be non-negative");
+    const closed = await this.closeBrowser(browser);
+    state.error = state.error ?? closed.error;
+    state.artifacts = { ...state.artifacts, ...closed.artifacts };
+    try {
+      const telemetry = await collectTelemetry(this.store, id, queued);
+      if (telemetry !== null) {
+        state.artifacts = { ...state.artifacts, telemetry };
+      }
+    } catch {
+      state.artifacts = { ...state.artifacts };
+    }
+    const finishedAt = Date.now();
+    const durationMs = Math.max(0, finishedAt - queued.startedAt);
+    assert(durationMs >= 0, "session duration must be non-negative");
+    const record: SessionRecord = {
+      ...queued,
+      status: state.status,
+      verdict: state.verdict,
+      summary: state.summary,
+      findings: state.findings,
+      error: state.error,
+      finishedAt,
+      durationMs,
+      stepCount: state.stepCount,
+      artifacts: state.artifacts,
+      usage: state.usage,
+    };
+    try {
+      this.store.writeMeta(record);
+    } catch (caught) {
+      state.error = state.error ?? messageOf(caught);
+    }
+    this.active.delete(id);
+    assert(!this.active.has(id), "active session must be cleared on finalize");
+    emit("artifacts", { ...state.artifacts });
+    emit("session.status", {
+      status: state.status,
+      verdict: state.verdict,
+      durationMs,
+      error: state.error,
+    });
+    emit("session.done", {
+      status: state.status,
+      verdict: state.verdict,
+      durationMs,
+      error: state.error,
+    });
+  }
+
+  private createEmitter(
+    id: string,
+    state: RunState,
+    startSeq: number,
+  ): (type: string, data: Record<string, unknown>) => void {
+    assert(id.length > 0, "emitter needs a session id");
+    assert(startSeq >= 0, "event start sequence must be non-negative");
+    let seq = startSeq;
+    return (type: string, data: Record<string, unknown>): void => {
+      assert(seq >= 0, "event sequence must be non-negative");
+      const event: SessionEvent = { seq: seq++, ts: Date.now(), type, data };
+      if (type === "step" && typeof data["seq"] === "number") {
+        state.stepCount = Math.max(state.stepCount, data["seq"]);
+      }
+      try {
+        this.store.appendEvent(id, event);
+      } catch {
+        return;
+      }
+      this.notify(id, event);
+    };
+  }
+
+  private forwardAgentEvent(
+    id: string,
+    queued: SessionRecord,
+    state: RunState,
+    emit: (type: string, data: Record<string, unknown>) => void,
+    type: string,
+    data: Record<string, unknown>,
+  ): void {
+    if (type === "usage") {
+      state.usage = parseUsageEvent(data);
+    }
+    emit(type, data);
+    if (type !== "usage") {
+      return;
+    }
+    try {
+      this.store.writeMeta({
+        ...queued,
+        status: "running",
+        startedAt: queued.startedAt,
+        usage: state.usage,
+        stepCount: state.stepCount,
+      });
+    } catch {
+      return;
+    }
+  }
+
+  private async run(
+    id: string,
+    queued: SessionRecord,
+    controller: AbortController,
+  ): Promise<void> {
+    let browser: BrowserDriver | null = null;
+    const state: RunState = {
+      status: "completed",
+      verdict: "unknown",
+      summary: null,
+      findings: [],
+      error: null,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+      usage: emptyUsage(),
+    };
+    const existing = this.store.readEvents(id);
+    const lastSeq = existing[existing.length - 1]?.seq ?? -1;
+    const emit = this.createEmitter(id, state, lastSeq + 1);
+    const agentEvent = (type: string, data: Record<string, unknown>): void => {
+      this.forwardAgentEvent(id, queued, state, emit, type, data);
+    };
+    try {
+      this.store.writeMeta({ ...queued, status: "running", startedAt: queued.startedAt });
+      emit("session.status", { status: "running" });
+      if (controller.signal.aborted) {
+        throw new SessionStoppedError();
+      }
+      const launched = await this.launchBrowser(id, queued, emit);
+      browser = launched.browser;
+      if (controller.signal.aborted) {
+        throw new SessionStoppedError();
+      }
+      const result = await runAgent({
+        sessionId: id,
+        instruction: queued.instruction,
+        targetUrl: queued.targetUrl,
+        targetName: queued.targetName ?? null,
+        targetDescription: queued.targetDescription ?? null,
+        source: queued.source ?? null,
+        maxSteps: queued.maxSteps,
+        model: queued.model,
+        signal: controller.signal,
+        browser,
+        initialSnapshot: launched.snapshot,
+        state: {
+          load: () => this.store.readAgentState(id),
+          save: (checkpoint: AgentCheckpoint) => this.store.writeAgentState(id, checkpoint),
+        },
+        onEvent: agentEvent,
+      });
+      state.verdict = result.verdict;
+      state.summary = result.summary;
+      state.findings = result.findings;
+      emit("result", { status: state.verdict, summary: state.summary, findings: state.findings });
+    } catch (caught) {
+      if (caught instanceof SessionStoppedError || controller.signal.aborted) {
+        state.status = "stopped";
+        state.error = "Stopped by user";
+      } else {
+        state.status = "failed";
+        state.error = messageOf(caught);
+        emit("error", { message: state.error });
+      }
+    } finally {
+      await this.finalizeRun(id, queued, emit, state, browser);
+    }
+    assert(state.stepCount >= 0, "run state must stay valid");
+  }
+}

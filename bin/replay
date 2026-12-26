@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ $src != /* ]] && src="$dir/$src"
+done
+root="$(cd -P "$(dirname "$src")/.." && pwd)"
+if [ -f "$root/dist/replay.js" ] && [ ! -d "$root/.git" ]; then
+  exec bun run "$root/dist/replay.js" "$@"
+fi
+if [ -f "$root/src/replay-cli.ts" ]; then
+  exec bun run "$root/src/replay-cli.ts" "$@"
+fi
+if [ -f "$root/dist/replay.js" ]; then
+  exec bun run "$root/dist/replay.js" "$@"
+fi
+echo "replay: missing src/replay-cli.ts and dist/replay.js" >&2
+exit 1

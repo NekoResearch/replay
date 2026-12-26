@@ -1,0 +1,73 @@
+{
+  "name": "@nekoresearch/replay",
+  "version": "0.1.0",
+  "description": "Replay CLI and local verification app for disposable targets and agent-driven browser runs.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NekoResearch/replay.git"
+  },
+  "homepage": "https://github.com/NekoResearch/replay#readme",
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "bin": {
+    "replay": "./bin/replay"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "src",
+    "web/dist",
+    "skills",
+    "docs/README.md",
+    "docs/architecture.md",
+    "docs/technical-reference.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "replay": "bun run src/replay-cli.ts",
+    "build": "bun run build:cli && bun run build:web",
+    "build:cli": "bun build src/replay-cli.ts --outfile dist/replay.js --target bun",
+    "prepublishOnly": "bun run build",
+    "web": "bun run src/server/server.ts",
+    "web:dev": "vite --config web/vite.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.128",
+    "@ai-sdk/google": "^4.0.149",
+    "@ai-sdk/openai": "^4.0.144",
+    "@ai-sdk/openai-compatible": "^3.0.112",
+    "ai": "^7.1.20",
+    "playwright-core": "1.66.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "^5.2.9",
+    "@tailwindcss/vite": "^4.3.2",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.0.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.94.0",
+    "radix-ui": "^1.9.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "^4.3.2",
+    "tw-animate-css": "^1.5.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.0.16"
+  }
+}

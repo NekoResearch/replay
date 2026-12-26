@@ -1,0 +1,716 @@
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Locator,
+  type Page,
+  type Response,
+} from "playwright-core";
+import { requireChromium } from "./chromium.ts";
+
+let sharedBrowser: Browser | null = null;
+let sharedLaunch: Promise<Browser> | null = null;
+
+async function acquireSharedBrowser(): Promise<Browser> {
+  if (sharedBrowser !== null && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (sharedLaunch !== null) {
+    return sharedLaunch;
+  }
+  requireChromium();
+  sharedLaunch = chromium
+    .launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+    .then((browser) => {
+      sharedBrowser = browser;
+      sharedLaunch = null;
+      browser.on("disconnected", () => {
+        if (sharedBrowser === browser) {
+          sharedBrowser = null;
+        }
+      });
+      return browser;
+    })
+    .catch((error: unknown) => {
+      sharedLaunch = null;
+      throw error;
+    });
+  return sharedLaunch;
+}
+import { assert } from "../manifest.ts";
+import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
+
+export interface BrowserToolOutcome {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly text: string;
+  readonly screenshot: string | null;
+  readonly snapshot: BrowserSnapshot | null;
+  readonly durationMs: number;
+}
+
+export type BrowserLogChannel = "console" | "network" | "pageerror" | "blocked";
+
+export interface BrowserLogEntry {
+  readonly channel: BrowserLogChannel;
+  readonly data: Record<string, unknown>;
+}
+
+export interface BrowserOptions {
+  readonly targetUrl: string;
+  readonly sessionId: string;
+  readonly artifactsDir: string;
+  readonly recording: "full" | "fast";
+  readonly onLog: (entry: BrowserLogEntry) => void;
+}
+
+export interface BrowserArtifacts {
+  readonly video: string | null;
+  readonly trace: string | null;
+}
+
+const REF_PATTERN = /^e\d{1,4}$/;
+const MAX_TEXT_CHARS = 5_000;
+const MAX_SNAPSHOT_CHARS = 12_000;
+const MAX_ELEMENTS = 90;
+const ACTION_WAIT_MS = 250;
+const CLICK_TIMEOUT_MS = 5_000;
+const NAV_TIMEOUT_MS = 15_000;
+const MAX_SCROLL_PX = 2_000;
+const KEY_NAMES = [
+  "Enter",
+  "Escape",
+  "Tab",
+  "Backspace",
+  "Delete",
+  "Space",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Control\\+[a-z]",
+  "Meta\\+[a-z]",
+  "Alt\\+[a-z]",
+];
+const KEY_PATTERN = new RegExp(`^(${KEY_NAMES.join("|")})$`);
+const ELEMENT_SELECTORS = [
+  "a[href]",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "summary",
+  "canvas",
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="radio"]',
+  '[contenteditable="true"]',
+  "[onclick]",
+];
+
+
+const CURSOR_OVERLAY_SCRIPT = String.raw`(() => {
+  if (window.top !== window) {
+    return;
+  }
+  const attach = () => {
+    if (document.getElementById("replay-cursor")) {
+      return;
+    }
+    const style = document.createElement("style");
+    style.setAttribute("data-replay-cursor-style", "");
+    style.textContent = [
+      "#replay-cursor{position:fixed;left:50vw;top:50vh;width:24px;height:24px;",
+      "margin-left:-4px;margin-top:-2px;z-index:2147483647;pointer-events:none;",
+      "transition:left 90ms linear,top 90ms linear;will-change:left,top;}",
+      "#replay-cursor svg{display:block;width:24px;height:24px;",
+      "filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));",
+      "transition:transform 80ms ease-out;transform-origin:4px 2px;}",
+      "#replay-cursor.replay-cursor-down svg{transform:scale(.84);}",
+      "#replay-cursor::after{content:'';position:absolute;left:4px;top:2px;",
+      "width:22px;height:22px;border-radius:9999px;",
+      "border:2px solid rgba(59,130,246,.9);opacity:0;",
+      "transform:translate(-11px,-11px);pointer-events:none;}",
+      "#replay-cursor.replay-cursor-pulse::after{",
+      "animation:replay-cursor-pulse 320ms ease-out forwards;}",
+      "@keyframes replay-cursor-pulse{",
+      "0%{opacity:.9;transform:translate(-11px,-11px) scale(.25);}",
+      "100%{opacity:0;transform:translate(-11px,-11px) scale(1.8);}}",
+    ].join("");
+    const cursor = document.createElement("div");
+    cursor.id = "replay-cursor";
+    cursor.setAttribute("aria-hidden", "true");
+    cursor.innerHTML =
+      '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">' +
+      '<path d="M4 2 L4 19.5 L9.3 14.7 L12.8 22.5 L16.2 20.9 ' +
+      'L12.8 13.1 L19.5 12.8 Z" fill="#ffffff" stroke="#111827" ' +
+      'stroke-width="1.6" stroke-linejoin="round"/></svg>';
+    document.documentElement.appendChild(style);
+    document.documentElement.appendChild(cursor);
+    let pulseTimer = 0;
+    const place = (x, y) => {
+      cursor.style.left = String(x) + "px";
+      cursor.style.top = String(y) + "px";
+    };
+    window.addEventListener("mousemove", (event) => place(event.clientX, event.clientY), true);
+    window.addEventListener("mousedown", (event) => {
+      place(event.clientX, event.clientY);
+      cursor.classList.add("replay-cursor-down");
+    }, true);
+    window.addEventListener("mouseup", () => {
+      cursor.classList.remove("replay-cursor-down");
+    }, true);
+    window.addEventListener("click", (event) => {
+      place(event.clientX, event.clientY);
+      cursor.classList.remove("replay-cursor-pulse");
+      void cursor.offsetWidth;
+      cursor.classList.add("replay-cursor-pulse");
+      window.clearTimeout(pulseTimer);
+      pulseTimer = window.setTimeout(
+        () => cursor.classList.remove("replay-cursor-pulse"),
+        360,
+      );
+    }, true);
+    place(Math.round(window.innerWidth / 2), Math.round(window.innerHeight / 2));
+  };
+  if (document.documentElement) {
+    attach();
+  } else {
+    window.addEventListener("DOMContentLoaded", attach, { once: true });
+  }
+})()`;
+
+const SNAPSHOT_SCRIPT = String.raw`(() => {
+  const SELECTOR = ${JSON.stringify(ELEMENT_SELECTORS.join(","))};
+  const norm = (value) => (value || "").replace(/\s+/g, " ").trim();
+  document.querySelectorAll("[data-replay-ref]").forEach((node) => {
+    node.removeAttribute("data-replay-ref");
+  });
+  const elements = [];
+  const seen = new Set();
+  let index = 1;
+  for (const node of document.querySelectorAll(SELECTOR)) {
+    if (index > ${MAX_ELEMENTS}) {
+      break;
+    }
+    if (seen.has(node)) {
+      continue;
+    }
+    seen.add(node);
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    const hidden = rect.width <= 0 || rect.height <= 0 || style.visibility === "hidden" ||
+      style.display === "none" || Number(style.opacity) === 0;
+    if (hidden) {
+      continue;
+    }
+    const tag = node.tagName.toLowerCase();
+    const ref = "e" + index++;
+    node.setAttribute("data-replay-ref", ref);
+    let role = node.getAttribute("role") || tag;
+    if (tag === "input") {
+      const type = (node.getAttribute("type") || "text").toLowerCase();
+      role = type === "checkbox" || type === "radio" ? type : "textbox";
+    } else if (tag === "select") {
+      role = "combobox";
+    } else if (tag === "textarea") {
+      role = "textbox";
+    } else if (tag === "a") {
+      role = "link";
+    } else if (tag === "button" || tag === "summary") {
+      role = "button";
+    }
+    const labelSource = node.getAttribute("aria-label") || node.getAttribute("title") ||
+      node.innerText || node.getAttribute("placeholder") || node.getAttribute("name") ||
+      node.getAttribute("alt") || (tag === "canvas" ? "[canvas]" : "");
+    const label = norm(labelSource).slice(0, 140);
+    const detail = [];
+    if (tag === "input" || tag === "textarea") {
+      const placeholder = node.getAttribute("placeholder");
+      const value = "value" in node ? String(node.value || "") : "";
+      if (placeholder) {
+        detail.push("placeholder=" + JSON.stringify(placeholder.slice(0, 60)));
+      }
+      if (value) {
+        detail.push("value=" + JSON.stringify(value.slice(0, 60)));
+      }
+      if (node.checked) {
+        detail.push("checked");
+      }
+    }
+    if (tag === "a") {
+      const href = node.getAttribute("href");
+      if (href) {
+        detail.push("href=" + JSON.stringify(href.slice(0, 100)));
+      }
+    }
+    if (node.disabled === true) {
+      detail.push("disabled");
+    }
+    elements.push({ ref, role, label, detail: detail.join(" ") });
+  }
+  const bodyText = (document.body ? document.body.innerText : "")
+    .split(/\n+/)
+    .map((line) => norm(line))
+    .filter((line) => line.length > 0)
+    .join("\n");
+  return {
+    url: location.href,
+    title: document.title || "",
+    elements,
+    text: bodyText.slice(0, ${MAX_TEXT_CHARS}),
+  };
+})()`;
+
+export function formatSnapshot(snapshot: BrowserSnapshot): string {
+  assert(snapshot.url.length > 0, "snapshot needs a URL");
+  const lines = [
+    `URL: ${snapshot.url}`,
+    `TITLE: ${snapshot.title || "(none)"}`,
+    "",
+    "INTERACTIVE:",
+  ];
+  for (const element of snapshot.elements) {
+    const detail = element.detail.length > 0 ? ` ${element.detail}` : "";
+    lines.push(`[${element.ref}] ${element.role} "${element.label}"${detail}`);
+  }
+  lines.push("", "PAGE TEXT:", snapshot.text || "(empty)");
+  const text = lines.join("\n");
+  return text.length > MAX_SNAPSHOT_CHARS ? `${text.slice(0, MAX_SNAPSHOT_CHARS)}\n...` : text;
+}
+
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+}
+
+function truncate(value: string, limit: number): string {
+  assert(limit > 0, "truncate limit must be positive");
+  return value.length > limit ? `${value.slice(0, limit)}...` : value;
+}
+
+function normalizeAgentUrl(targetUrl: string): string {
+  assert(targetUrl.length > 0, "target URL must not be empty");
+  const parsed = new URL(targetUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("target URL must use http or https");
+  }
+  return parsed.toString();
+}
+
+export class BrowserDriver {
+  private readonly targetUrl: string;
+  private readonly origin: string;
+  private readonly artifactsDir: string;
+  private readonly recording: "full" | "fast";
+  private readonly onLog: (entry: BrowserLogEntry) => void;
+  private context: BrowserContext | null = null;
+  private page: Page | null = null;
+  private tempVideoDir: string | null = null;
+  private tracingStarted = false;
+  private blockedRequests = 0;
+  private consoleErrors = 0;
+  private lastRefs = new Map<string, BrowserSnapshotElement>();
+
+  constructor(options: BrowserOptions) {
+    assert(options.sessionId.length > 0, "browser needs a session id");
+    this.targetUrl = normalizeAgentUrl(options.targetUrl);
+    this.origin = new URL(this.targetUrl).origin;
+    this.artifactsDir = options.artifactsDir;
+    this.recording = options.recording;
+    this.onLog = options.onLog;
+  }
+
+  async launch(): Promise<BrowserSnapshot> {
+    mkdirSync(join(this.artifactsDir, "steps"), { recursive: true });
+    const browser = await acquireSharedBrowser();
+    if (this.recording === "full") {
+      this.tempVideoDir = mkdtempSync(join(tmpdir(), "replay-agent-video-"));
+      this.context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        recordVideo: { dir: this.tempVideoDir, size: { width: 1440, height: 900 } },
+      });
+      await this.context.tracing.start({ screenshots: true, snapshots: true });
+      this.tracingStarted = true;
+    } else {
+      this.context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    }
+    await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
+    this.page = await this.context.newPage();
+    this.page.setDefaultTimeout(CLICK_TIMEOUT_MS);
+    this.attachListeners(this.page);
+    await this.context.route("**/*", (route) => this.handleRoute(route));
+    await this.page.goto(this.targetUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: NAV_TIMEOUT_MS,
+    });
+    await this.page.waitForTimeout(ACTION_WAIT_MS);
+    const snapshot = await this.captureSnapshot();
+    await this.screenshotFile("steps/0000.png");
+    return snapshot;
+  }
+
+  private handleRoute(route: {
+    request(): { url(): string };
+    continue(): Promise<void>;
+    abort(errorCode?: string): Promise<void>;
+  }): Promise<void> {
+    const raw = route.request().url();
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return route.abort("blockedbyclient");
+    }
+    const localProtocol =
+      parsed.protocol === "data:" || parsed.protocol === "blob:" || parsed.protocol === "about:";
+    if (localProtocol) {
+      return route.continue();
+    }
+    if (parsed.origin === this.origin) {
+      return route.continue();
+    }
+    this.blockedRequests += 1;
+    this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
+    return route.abort("blockedbyclient");
+  }
+
+  private emitLog(channel: BrowserLogChannel, data: Record<string, unknown>): void {
+    try {
+      this.onLog({ channel, data });
+    } catch {
+      return;
+    }
+  }
+
+  private attachListeners(page: Page): void {
+    page.on("console", (message) => {
+      const level = message.type();
+      if (level === "error") {
+        this.consoleErrors += 1;
+      }
+      if (level === "error" || level === "warning") {
+        this.emitLog("console", {
+          level,
+          text: truncate(message.text(), 800),
+          location: truncate(message.location().url, 200),
+        });
+      }
+    });
+    page.on("pageerror", (error) => {
+      this.consoleErrors += 1;
+      this.emitLog("pageerror", { message: truncate(error.message, 800) });
+    });
+    page.on("requestfailed", (request) => {
+      const type = request.resourceType();
+      if (type === "fetch" || type === "xhr" || type === "document") {
+        this.emitLog("network", {
+          event: "requestfailed",
+          method: request.method(),
+          url: truncate(request.url(), 400),
+          resourceType: type,
+          failure: truncate(request.failure()?.errorText ?? "failed", 200),
+        });
+      }
+    });
+    page.on("response", (response) => this.logResponse(response));
+  }
+
+  private logResponse(response: Response): void {
+    const type = response.request().resourceType();
+    if (type !== "fetch" && type !== "xhr" && type !== "document") {
+      return;
+    }
+    if (response.status() >= 400) {
+      this.emitLog("network", {
+        event: "response",
+        method: response.request().method(),
+        url: truncate(response.url(), 400),
+        resourceType: type,
+        status: response.status(),
+      });
+    }
+  }
+
+  private requirePage(): Page {
+    assert(this.page !== null, "browser page is not ready");
+    return this.page;
+  }
+
+  private async pageIsClosed(): Promise<boolean> {
+    try {
+      return this.requirePage().isClosed();
+    } catch {
+      return true;
+    }
+  }
+
+  private async captureSnapshot(): Promise<BrowserSnapshot> {
+    if (await this.pageIsClosed()) {
+      return { url: this.targetUrl, title: "", elements: [], text: "" };
+    }
+    const raw = await this.requirePage().evaluate(SNAPSHOT_SCRIPT);
+    const snapshot = raw as BrowserSnapshot;
+    this.lastRefs = new Map();
+    for (const element of snapshot.elements) {
+      this.lastRefs.set(element.ref, element);
+    }
+    return snapshot;
+  }
+
+  private async trySnapshot(): Promise<BrowserSnapshot | null> {
+    try {
+      return await this.captureSnapshot();
+    } catch {
+      return null;
+    }
+  }
+
+  private async screenshotFile(relative: string): Promise<string | null> {
+    assert(relative.startsWith("steps/"), "screenshots must live under steps/");
+    try {
+      if (await this.pageIsClosed()) {
+        return null;
+      }
+      const full = join(this.artifactsDir, relative);
+      mkdirSync(join(this.artifactsDir, "steps"), { recursive: true });
+      await this.requirePage().screenshot({ path: full, fullPage: false });
+      return existsSync(full) ? relative : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async outcome(
+    stepSeq: number,
+    summary: string,
+    ok: boolean,
+    error: string | null,
+    startedAt: number,
+  ): Promise<BrowserToolOutcome> {
+    const snapshot = await this.trySnapshot();
+    const screenshot = await this.screenshotFile(`steps/${String(stepSeq).padStart(4, "0")}.png`);
+    const baseText = snapshot === null ? "(snapshot failed)" : formatSnapshot(snapshot);
+    const text = error === null ? baseText : `${baseText}\n\nERROR: ${error}`;
+    return {
+      ok,
+      summary: truncate(summary, 240),
+      error,
+      text,
+      screenshot,
+      snapshot,
+      durationMs: Math.round(performance.now() - startedAt),
+    };
+  }
+
+  private async pointTo(page: Page, ref: string): Promise<Locator> {
+    assert(ref.length > 0, "cursor target needs a ref");
+    assert(!page.isClosed(), "cursor target page must be open");
+    const locator = page.locator(`[data-replay-ref="${ref}"]`).first();
+    try {
+      const box = await locator.boundingBox({ timeout: 1_000 });
+      if (box !== null) {
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 4 });
+        await page.waitForTimeout(120);
+      }
+    } catch {
+      return locator;
+    }
+    return locator;
+  }
+
+  private async perform(name: string, args: Record<string, unknown>): Promise<string> {
+    const page = this.requirePage();
+    if (name === "snapshot") {
+      return "Captured page snapshot";
+    }
+    if (name === "click") {
+      const ref = this.readRef(args);
+      const element = this.lastRefs.get(ref);
+      const label = element ? ` (${element.role} "${element.label}")` : "";
+      const locator = await this.pointTo(page, ref);
+      await locator.click({ timeout: CLICK_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Clicked [${ref}]${label}`;
+    }
+    if (name === "type") {
+      const ref = this.readRef(args);
+      const text = this.readTextArg(args, "text", 2_000);
+      const element = this.lastRefs.get(ref);
+      const label = element ? ` (${element.role} "${element.label}")` : "";
+      const locator = await this.pointTo(page, ref);
+      await locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Typed into [${ref}]${label}: ${truncate(text, 80)}`;
+    }
+    if (name === "press") {
+      const key = this.readStringArg(args, "key", 40);
+      if (!KEY_PATTERN.test(key)) {
+        throw new Error(`unsupported key "${key}"`);
+      }
+      await page.keyboard.press(key);
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Pressed ${key}`;
+    }
+    if (name === "navigate") {
+      const raw = this.readStringArg(args, "url", 2_000);
+      const resolved = new URL(raw, this.targetUrl);
+      if (resolved.origin !== this.origin) {
+        throw new Error("navigate is limited to the target origin");
+      }
+      await page.goto(resolved.toString(), {
+        waitUntil: "domcontentloaded",
+        timeout: NAV_TIMEOUT_MS,
+      });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Navigated to ${resolved.toString()}`;
+    }
+    if (name === "scroll") {
+      const direction = this.readStringArg(args, "direction", 16);
+      const amountRaw = args["amount"];
+      const amount =
+        typeof amountRaw === "number" && Number.isFinite(amountRaw)
+          ? Math.max(50, Math.min(MAX_SCROLL_PX, Math.round(amountRaw)))
+          : 600;
+      const delta = this.scrollDelta(direction, amount);
+      await page.mouse.wheel(delta.x, delta.y);
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Scrolled ${direction} by ${amount}px`;
+    }
+    if (name === "back") {
+      await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return "Navigated back";
+    }
+    throw new Error(`unknown tool "${name}"`);
+  }
+
+  private scrollDelta(direction: string, amount: number): { x: number; y: number } {
+    if (direction === "up") {
+      return { x: 0, y: -amount };
+    }
+    if (direction === "down") {
+      return { x: 0, y: amount };
+    }
+    if (direction === "left") {
+      return { x: -amount, y: 0 };
+    }
+    if (direction === "right") {
+      return { x: amount, y: 0 };
+    }
+    if (direction === "top") {
+      return { x: 0, y: -MAX_SCROLL_PX };
+    }
+    if (direction === "bottom") {
+      return { x: 0, y: MAX_SCROLL_PX };
+    }
+    throw new Error("scroll direction must be up, down, left, right, top or bottom");
+  }
+
+  private readRef(args: Record<string, unknown>): string {
+    const ref = this.readStringArg(args, "ref", 8);
+    if (!REF_PATTERN.test(ref)) {
+      throw new Error("ref must look like e1");
+    }
+    return ref;
+  }
+
+  private readStringArg(args: Record<string, unknown>, key: string, max: number): string {
+    const value = args[key];
+    if (typeof value !== "string" || value.length === 0 || value.length > max) {
+      throw new Error(`argument ${key} must be a non-empty string up to ${max} chars`);
+    }
+    return value;
+  }
+
+  private readTextArg(args: Record<string, unknown>, key: string, max: number): string {
+    const value = args[key];
+    if (typeof value !== "string" || value.length > max) {
+      throw new Error(`argument ${key} must be a string up to ${max} chars`);
+    }
+    return value;
+  }
+
+  async execute(
+    name: string,
+    args: Record<string, unknown>,
+    stepSeq: number,
+  ): Promise<BrowserToolOutcome> {
+    assert(stepSeq >= 0, "step sequence must be non-negative");
+    const startedAt = performance.now();
+    try {
+      const summary = await this.perform(name, args);
+      return this.outcome(stepSeq, summary, true, null, startedAt);
+    } catch (error) {
+      const reason = errorMessage(error);
+      return this.outcome(stepSeq, `Tool ${name} failed`, false, reason, startedAt);
+    }
+  }
+
+  async close(): Promise<BrowserArtifacts> {
+    const artifacts: { video: string | null; trace: string | null } = { video: null, trace: null };
+    if (this.context !== null) {
+      if (this.tracingStarted) {
+        const tracePath = join(this.artifactsDir, "trace.zip");
+        try {
+          await this.context.tracing.stop({ path: tracePath });
+          if (existsSync(tracePath)) {
+            artifacts.trace = "trace.zip";
+          }
+        } catch {
+          artifacts.trace = null;
+        }
+        this.tracingStarted = false;
+      }
+      const video = this.page?.video() ?? null;
+      try {
+        await this.context.close();
+      } catch {
+        this.context = null;
+      }
+      this.context = null;
+      if (video !== null) {
+        try {
+          const videoPath = await video.path();
+          const target = join(this.artifactsDir, "video.webm");
+          copyFileSync(videoPath, target);
+          artifacts.video = existsSync(target) ? "video.webm" : null;
+        } catch {
+          artifacts.video = null;
+        }
+      }
+    }
+    this.page = null;
+    if (this.tempVideoDir !== null) {
+      rmSync(this.tempVideoDir, { recursive: true, force: true });
+      this.tempVideoDir = null;
+    }
+    assert(artifacts.video === null || artifacts.video.endsWith(".webm"), "video artifact path");
+    return artifacts;
+  }
+
+  blockedCount(): number {
+    return this.blockedRequests;
+  }
+
+  errorCount(): number {
+    return this.consoleErrors;
+  }
+}

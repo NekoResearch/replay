@@ -1,0 +1,40 @@
+name: Publish CLI
+
+# Publishes the `@nekoresearch/replay` npm package from the repository root
+# using npm trusted publishing (OIDC). The workflow identity is attested to npm,
+# so no long-lived npm publish token is required.
+#
+# One-time setup on npmjs.com: package `@nekoresearch/replay` -> Settings ->
+# Trusted Publishers -> repository `NekoResearch/replay`, workflow filename
+# exactly `publish-cli.yml`.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "cli-v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.1.29"
+
+      # Node 24 bundles npm >= 11.5.1, the minimum for trusted publishing.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Build and publish
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          npm publish --access public
