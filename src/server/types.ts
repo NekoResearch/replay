@@ -50,6 +50,9 @@ export interface VerificationRequest {
       readonly driver?: ShellBackend;
       readonly enabled?: boolean;
     };
+    readonly faults?: {
+      readonly plan?: string | null;
+    };
   };
 }
 
@@ -69,6 +72,9 @@ export interface NormalizedVerification {
     readonly shell: {
       readonly driver: ShellBackend;
       readonly enabled: boolean | null;
+    };
+    readonly faults: {
+      readonly plan: string | null;
     };
   };
 }

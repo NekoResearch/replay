@@ -29,6 +29,7 @@ export interface ParsedVerificationRequest {
   readonly browserEngine: BrowserEngineName;
   readonly shellEnabled: boolean | null;
   readonly shellDriver: ShellBackend;
+  readonly faultPlan: string | null;
 }
 
 const KINDS: readonly VerificationKind[] = ["bootstrap", "commit", "pr", "explore"];
@@ -41,9 +42,11 @@ const TOP_KEYS = new Set([
   "mode",
   "driverConfig",
 ]);
-const DRIVER_KEYS = new Set(["browser", "shell"]);
+const DRIVER_KEYS = new Set(["browser", "shell", "faults"]);
 const BROWSER_KEYS = new Set(["driver", "engine"]);
 const SHELL_KEYS = new Set(["driver", "enabled"]);
+const FAULTS_KEYS = new Set(["plan"]);
+const PLAN_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const MODE_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const BASE_PATTERN = /^[A-Za-z0-9._/@{}^~-]{1,100}$/;
 const REVISION_PATTERN = /^[A-Za-z0-9._/@{}^~-]{1,100}$/;
@@ -97,9 +100,15 @@ function parseDriverConfig(raw: unknown): {
   readonly browserEngine: BrowserEngineName;
   readonly shellEnabled: boolean | null;
   readonly shellDriver: ShellBackend;
+  readonly faultPlan: string | null;
 } {
   if (raw === undefined || raw === null) {
-    return { browserEngine: "chromium", shellEnabled: null, shellDriver: "target-exec" };
+    return {
+      browserEngine: "chromium",
+      shellEnabled: null,
+      shellDriver: "target-exec",
+      faultPlan: null,
+    };
   }
   if (!isRecord(raw)) {
     throw new VerificationRequestError("verification.driverConfig must be an object");
@@ -156,9 +165,25 @@ function parseDriverConfig(raw: unknown): {
       shellEnabled = rawShell["enabled"];
     }
   }
+  let faultPlan: string | null = null;
+  const rawFaults = raw["faults"];
+  if (rawFaults !== undefined && rawFaults !== null) {
+    if (!isRecord(rawFaults)) {
+      throw new VerificationRequestError("driverConfig.faults must be an object");
+    }
+    assertKnownKeys(rawFaults, FAULTS_KEYS, "driverConfig.faults");
+    const rawPlan = rawFaults["plan"];
+    if (rawPlan !== undefined && rawPlan !== null) {
+      if (typeof rawPlan !== "string" || !PLAN_PATTERN.test(rawPlan)) {
+        throw new VerificationRequestError("driverConfig.faults.plan must be a safe plan id");
+      }
+      faultPlan = rawPlan;
+    }
+  }
   assert(BROWSER_ENGINES.includes(browserEngine), "parsed browser engine must be supported");
   assert(SHELL_BACKENDS.includes(shellDriver), "parsed shell driver must be supported");
-  return { browserEngine, shellEnabled, shellDriver };
+  assert(faultPlan === null || PLAN_PATTERN.test(faultPlan), "parsed fault plan must be safe");
+  return { browserEngine, shellEnabled, shellDriver, faultPlan };
 }
 
 export function parseVerificationRequest(raw: unknown): ParsedVerificationRequest {
@@ -174,6 +199,7 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
       browserEngine: "chromium",
       shellEnabled: null,
       shellDriver: "target-exec",
+      faultPlan: null,
     };
   }
   if (!isRecord(raw)) {
@@ -221,6 +247,7 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
     browserEngine: driver.browserEngine,
     shellEnabled: driver.shellEnabled,
     shellDriver: driver.shellDriver,
+    faultPlan: driver.faultPlan,
   };
   assert(parsed.kind.length > 0, "parsed verification kind must exist");
   assert(parsed.resetPolicy === "fresh", "parsed reset policy must be fresh");

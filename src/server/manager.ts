@@ -10,7 +10,11 @@ import { prepareTargetSnapshot } from "../target.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
 import { RemoteShellDriver } from "../verifier/remote-shell.ts";
 import type { ShellCapability } from "../verifier/contracts.ts";
-import { readVerificationProfile, type VerificationProfile } from "../verifier/profile.ts";
+import {
+  faultRulesFor,
+  readVerificationProfile,
+  type VerificationProfile,
+} from "../verifier/profile.ts";
 import { runReferee } from "../verifier/referee.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
 import {
@@ -457,6 +461,7 @@ function normalizeVerificationRecord(
     driverConfig: {
       browser: { driver: "playwright", engine: parsed.browserEngine },
       shell: { driver: parsed.shellDriver, enabled: parsed.shellEnabled },
+      faults: { plan: parsed.faultPlan },
     },
   };
   assert(record.revision.length > 0, "normalized verification needs a revision");
@@ -1022,7 +1027,10 @@ export class SessionManager {
       artifactsDir: this.store.artifactsDir(id),
       recording: record.recording ?? "full",
       engine: record.verification?.driverConfig.browser.engine ?? "chromium",
-      faults: profile?.faults ?? [],
+      faults: faultRulesFor(
+        profile,
+        record.verification?.driverConfig.faults.plan ?? null,
+      ),
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
     const browser = new SerializedBrowser(driver);
@@ -1484,6 +1492,7 @@ export class SessionManager {
             ? undefined
             : (path) => baseProbeForRun.fetchBase(path),
           shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
+          faultPlan: record.verification?.driverConfig.faults.plan ?? null,
           signal: controller.signal,
         });
       } finally {

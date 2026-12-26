@@ -40,7 +40,11 @@ import {
   type OracleSpec,
   type ShellOracleResult,
 } from "./oracle.ts";
-import type { VerificationClaim, VerificationProfile } from "./profile.ts";
+import {
+  faultRulesFor,
+  type VerificationClaim,
+  type VerificationProfile,
+} from "./profile.ts";
 import {
   REGRESSION_SELECTED_MAX,
   type RegressionScenario,
@@ -79,6 +83,7 @@ export interface RefereeOptions {
   readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
   readonly probeBase?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly shellBackend?: ShellBackend;
+  readonly faultPlan?: string | null;
   readonly signal: AbortSignal;
 }
 
@@ -533,7 +538,7 @@ async function openReplay(
     sessionId: `${options.sessionId}-${label}`.slice(0, 80),
     artifactsDir: replayDir,
     recording: "fast",
-    faults: profile?.faults ?? [],
+    faults: faultRulesFor(profile, options.faultPlan ?? null),
     onLog: () => {},
   });
   const initial = await browser.launch();

@@ -131,6 +131,62 @@ describe("bounded browser fault injection", () => {
   }, 30_000);
 });
 
+describe("ordered fault plan fallthrough", () => {
+  test("applies plan rules in order and falls through when a rule expires", async () => {
+    if (!chromiumStatus().installed) {
+      return;
+    }
+    const logs: BrowserLogEntry[] = [];
+    const driver = new BrowserDriver({
+      targetUrl: baseUrl(),
+      sessionId: "s-test-12345682",
+      artifactsDir: join(tempRoot, "plan"),
+      recording: "fast",
+      engine: "chromium",
+      faults: [
+        {
+          id: "first-503",
+          match: "/api/data",
+          action: "status",
+          status: 503,
+          count: 1,
+          delayMs: 10,
+        },
+        {
+          id: "second-502",
+          match: "/api/*",
+          action: "status",
+          status: 502,
+          count: 1,
+          delayMs: 10,
+        },
+      ],
+      onLog: (entry) => logs.push(entry),
+    });
+    try {
+      await driver.launch();
+      await wait(350);
+      const first = logs.filter((entry) => entry.channel === "fault");
+      expect(first.map((entry) => entry.data["ruleId"])).toEqual(["first-503"]);
+      const firstSnap = await driver.execute("snapshot", {}, 1);
+      expect(firstSnap.snapshot?.text ?? "").toContain("Replay injected fault");
+      await driver.execute("reload", {}, 2);
+      await wait(350);
+      const second = logs.filter((entry) => entry.channel === "fault");
+      expect(second.map((entry) => entry.data["ruleId"])).toEqual(["first-503", "second-502"]);
+      const secondSnap = await driver.execute("snapshot", {}, 3);
+      expect(secondSnap.snapshot?.text ?? "").toContain("Replay injected fault");
+      await driver.execute("reload", {}, 4);
+      await wait(350);
+      const cleaned = await driver.execute("snapshot", {}, 5);
+      expect(cleaned.snapshot?.text ?? "").toContain("DATA_OK");
+      expect(logs.filter((entry) => entry.channel === "fault").length).toBe(2);
+    } finally {
+      await driver.close();
+    }
+  }, 30_000);
+});
+
 describe("alternate browser engine contract", () => {
   test("runs the same BrowserDriver interface on WebKit when installed", async () => {
     const executable = webkit.executablePath();

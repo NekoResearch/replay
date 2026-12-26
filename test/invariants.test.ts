@@ -47,6 +47,7 @@ import { BrowserBusyError, SerializedBrowser } from "../src/verifier/browser-loc
 import { buildCoverageReport } from "../src/verifier/coverage.ts";
 import { runExitCode } from "../src/web-cli.ts";
 import {
+  faultRulesFor,
   parseVerificationProfile,
   readVerificationProfile,
   VerificationProfileError,
@@ -405,6 +406,26 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     expect(withFaults.faults[1]?.delayMs).toBe(250);
     expect(profile.flows).toEqual(["login", "create bookmark"]);
     expect(profile.gaps).toEqual(["email stub"]);
+    const planned = parseVerificationProfile({
+      version: 1,
+      faults: [
+        { id: "default", match: "/x", action: "abort" },
+      ],
+      fault_plans: {
+        degraded: [
+          { id: "first", match: "/api/*", action: "status", status: 503, count: 1 },
+          { id: "second", match: "/api/*", action: "delay", delayMs: 50, count: 1 },
+        ],
+      },
+    });
+    expect(planned.faultPlans.degraded?.length).toBe(2);
+    expect(planned.faultPlans.degraded?.[1]?.action).toBe("delay");
+    expect(faultRulesFor(planned, null).map((rule) => rule.id)).toEqual(["default"]);
+    expect(faultRulesFor(planned, "degraded").map((rule) => rule.id)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(() => faultRulesFor(planned, "missing")).toThrow(VerificationProfileError);
     for (const bad of [
       { version: 1, roles: [{ id: "admin", password: "plain" }] },
       { version: 1, roles: [{ id: "admin", password_env: "lowercase" }] },
@@ -499,6 +520,24 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
           match: "/x",
           action: "abort",
         })),
+      },
+      { version: 1, fault_plans: [] },
+      { version: 1, fault_plans: { "Bad Plan": [] } },
+      {
+        version: 1,
+        fault_plans: {
+          p: Array.from({ length: 9 }, (_, index) => ({
+            id: `f${index}`,
+            match: "/x",
+            action: "abort",
+          })),
+        },
+      },
+      {
+        version: 1,
+        fault_plans: Object.fromEntries(
+          Array.from({ length: 9 }, (_, index) => [`p${index}`, []]),
+        ),
       },
     ]) {
       expect(() => parseVerificationProfile(bad)).toThrow(VerificationProfileError);
@@ -1311,6 +1350,16 @@ describe("INV-TARGET-4 verification requests and fresh target pool", () => {
     });
     expect(remote.shellDriver).toBe("remote-http");
     expect(remote.shellEnabled).toBe(true);
+    const planned = parseVerificationRequest({
+      kind: "explore",
+      driverConfig: {
+        shell: { driver: "target-exec" },
+        faults: { plan: "degraded_api" },
+      },
+    });
+    expect(planned.faultPlan).toBe("degraded_api");
+    expect(planned.shellDriver).toBe("target-exec");
+    expect(parseVerificationRequest(undefined).faultPlan).toBeNull();
     expect(commit.requestedRevision).toBe("HEAD~1");
     for (const bad of [
       { kind: "bogus" },
@@ -1325,6 +1374,9 @@ describe("INV-TARGET-4 verification requests and fresh target pool", () => {
       { kind: "explore", driverConfig: { shell: { driver: "host-shell" } } },
       { kind: "explore", driverConfig: { extra: {} } },
       { kind: "explore", driverConfig: { shell: { enabled: "yes" } } },
+      { kind: "explore", driverConfig: { faults: "degraded" } },
+      { kind: "explore", driverConfig: { faults: { plan: "Bad Plan" } } },
+      { kind: "explore", driverConfig: { faults: { extra: true } } },
     ]) {
       expect(() => parseVerificationRequest(bad)).toThrow(VerificationRequestError);
     }

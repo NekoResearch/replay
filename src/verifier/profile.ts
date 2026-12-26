@@ -64,6 +64,7 @@ export interface VerificationProfile {
   readonly flows: readonly string[];
   readonly gaps: readonly string[];
   readonly faults: readonly FaultRule[];
+  readonly faultPlans: Readonly<Record<string, readonly FaultRule[]>>;
 }
 
 const PROFILE_KEYS = new Set([
@@ -75,6 +76,7 @@ const PROFILE_KEYS = new Set([
   "flows",
   "gaps",
   "faults",
+  "fault_plans",
 ]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
 const CLAIM_KEYS = new Set(["id", "title", "required", "role", "steps", "oracle"]);
@@ -88,6 +90,8 @@ const ROLE_LOGIN_KEYS = new Set([
 ]);
 const FAULT_KEYS = new Set(["id", "match", "action", "count", "status", "delayMs"]);
 const FAULTS_MAX = 16;
+const FAULT_PLANS_MAX = 8;
+const FAULT_PLAN_RULES_MAX = 8;
 const MAX_PROFILE_BYTES = 65_536;
 const MAX_SERVICES = 16;
 const MAX_CLAIMS = 200;
@@ -456,67 +460,102 @@ function parseTextList(raw: unknown, label: string, max: number): string[] {
   return items;
 }
 
-function parseFaults(raw: unknown): FaultRule[] {
+function parseFaultRule(raw: unknown, label: string, ids: Set<string>): FaultRule {
+  if (!isRecord(raw)) {
+    throw new VerificationProfileError(`${label} entries must be objects`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!FAULT_KEYS.has(key)) {
+      throw new VerificationProfileError(`${label}: unknown key "${key}"`);
+    }
+  }
+  const id = raw["id"];
+  const match = raw["match"];
+  const action = raw["action"];
+  if (typeof id !== "string" || !FAULT_ID_PATTERN.test(id) || ids.has(id)) {
+    throw new VerificationProfileError(`${label}: fault id must be unique and safe`);
+  }
+  if (
+    typeof match !== "string" ||
+    match.length === 0 ||
+    match.length > 200 ||
+    !match.startsWith("/") ||
+    /[\u0000-\u001f\u007f]/.test(match)
+  ) {
+    throw new VerificationProfileError(
+      `${label}: fault match must be a safe absolute path pattern`,
+    );
+  }
+  if (typeof action !== "string" || !FAULT_ACTIONS.includes(action as FaultRule["action"])) {
+    throw new VerificationProfileError(`${label}: fault action must be abort, status or delay`);
+  }
+  const count = raw["count"] ?? 1;
+  const status = raw["status"] ?? 503;
+  const delayMs = raw["delayMs"] ?? 500;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 50) {
+    throw new VerificationProfileError(`${label}: fault count must be an integer in [1, 50]`);
+  }
+  if (
+    typeof status !== "number" ||
+    !Number.isInteger(status) ||
+    status < 100 ||
+    status > 599
+  ) {
+    throw new VerificationProfileError(`${label}: fault status must be an HTTP status code`);
+  }
+  if (
+    typeof delayMs !== "number" ||
+    !Number.isInteger(delayMs) ||
+    delayMs < 10 ||
+    delayMs > 5_000
+  ) {
+    throw new VerificationProfileError(`${label}: fault delayMs must be an integer in [10, 5000]`);
+  }
+  ids.add(id);
+  assert(ids.size <= FAULTS_MAX, "fault id set must stay bounded");
+  return { id, match, action: action as FaultRule["action"], count, status, delayMs };
+}
+
+function parseFaultRules(raw: unknown, label: string, max: number): FaultRule[] {
+  assert(max > 0 && max <= FAULTS_MAX, "fault rule bound out of range");
   if (raw === undefined) {
     return [];
   }
-  if (!Array.isArray(raw) || raw.length > FAULTS_MAX) {
-    throw new VerificationProfileError(
-      `faults must be an array of at most ${FAULTS_MAX} entries`,
-    );
+  if (!Array.isArray(raw) || raw.length > max) {
+    throw new VerificationProfileError(`${label} must be an array of at most ${max} entries`);
   }
   const faults: FaultRule[] = [];
   const ids = new Set<string>();
   for (const item of raw) {
-    if (!isRecord(item)) {
-      throw new VerificationProfileError("faults entries must be objects");
-    }
-    for (const key of Object.keys(item)) {
-      if (!FAULT_KEYS.has(key)) {
-        throw new VerificationProfileError(`fault: unknown key "${key}"`);
-      }
-    }
-    const id = item["id"];
-    const match = item["match"];
-    const action = item["action"];
-    if (typeof id !== "string" || !FAULT_ID_PATTERN.test(id) || ids.has(id)) {
-      throw new VerificationProfileError("fault id must be unique and safe");
-    }
-    if (
-      typeof match !== "string" ||
-      match.length === 0 ||
-      match.length > 200 ||
-      !match.startsWith("/") ||
-      /[\u0000-\u001f\u007f]/.test(match)
-    ) {
-      throw new VerificationProfileError("fault match must be a safe absolute path pattern");
-    }
-    if (typeof action !== "string" || !FAULT_ACTIONS.includes(action as FaultRule["action"])) {
-      throw new VerificationProfileError("fault action must be abort, status or delay");
-    }
-    const count = item["count"] ?? 1;
-    const status = item["status"] ?? 503;
-    const delayMs = item["delayMs"] ?? 500;
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 50) {
-      throw new VerificationProfileError("fault count must be an integer in [1, 50]");
-    }
-    if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
-      throw new VerificationProfileError("fault status must be an HTTP status code");
-    }
-    if (
-      typeof delayMs !== "number" ||
-      !Number.isInteger(delayMs) ||
-      delayMs < 10 ||
-      delayMs > 5_000
-    ) {
-      throw new VerificationProfileError("fault delayMs must be an integer in [10, 5000]");
-    }
-    ids.add(id);
-    faults.push({ id, match, action: action as FaultRule["action"], count, status, delayMs });
+    faults.push(parseFaultRule(item, label, ids));
   }
-  assert(faults.length <= FAULTS_MAX, "parsed faults must stay bounded");
+  assert(faults.length <= max, "parsed fault list must stay bounded");
   assert(ids.size === faults.length, "fault ids must be unique");
   return faults;
+}
+
+function parseFaultPlans(raw: unknown): Record<string, FaultRule[]> {
+  if (raw === undefined) {
+    return {};
+  }
+  if (!isRecord(raw)) {
+    throw new VerificationProfileError("fault_plans must be an object");
+  }
+  const keys = Object.keys(raw);
+  if (keys.length > FAULT_PLANS_MAX) {
+    throw new VerificationProfileError(
+      `fault_plans must contain at most ${FAULT_PLANS_MAX} plans`,
+    );
+  }
+  const plans: Record<string, FaultRule[]> = {};
+  for (const name of keys) {
+    if (!FAULT_ID_PATTERN.test(name)) {
+      throw new VerificationProfileError("fault plan name must be a safe identifier");
+    }
+    plans[name] = parseFaultRules(raw[name], `fault_plans.${name}`, FAULT_PLAN_RULES_MAX);
+  }
+  assert(Object.keys(plans).length <= FAULT_PLANS_MAX, "fault plans must stay bounded");
+  return plans;
 }
 
 export function parseVerificationProfile(raw: unknown): VerificationProfile {
@@ -546,7 +585,8 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
   const reset = parseReset(raw["reset"]);
   const flows = parseTextList(raw["flows"], "flows", MAX_FLOWS);
   const gaps = parseTextList(raw["gaps"], "gaps", MAX_GAPS);
-  const faults = parseFaults(raw["faults"]);
+  const faults = parseFaultRules(raw["faults"], "faults", FAULTS_MAX);
+  const faultPlans = parseFaultPlans(raw["fault_plans"]);
   const profile: VerificationProfile = {
     version: 1,
     shell,
@@ -556,6 +596,7 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
     flows,
     gaps,
     faults,
+    faultPlans,
   };
   assert(profile.version === 1, "profile version must stay 1");
   assert(profile.shell.enabled || profile.shell.defaultService === null, "disabled shell default");
@@ -599,6 +640,28 @@ export function readVerificationProfile(root: string): VerificationProfile | nul
   assert(profile.version === 1, "loaded profile version must be 1");
   assert(size >= 0, "loaded profile size must be non-negative");
   return profile;
+}
+
+export function faultRulesFor(
+  profile: VerificationProfile | null,
+  planName: string | null,
+): readonly FaultRule[] {
+  assert(planName === null || planName.length > 0, "fault plan name must not be empty");
+  if (profile === null) {
+    if (planName !== null) {
+      throw new VerificationProfileError(`unknown fault plan "${planName}"`);
+    }
+    return [];
+  }
+  if (planName === null) {
+    return profile.faults;
+  }
+  const rules = profile.faultPlans[planName];
+  if (rules === undefined) {
+    throw new VerificationProfileError(`unknown fault plan "${planName}"`);
+  }
+  assert(rules.length <= FAULT_PLAN_RULES_MAX, "selected fault plan must stay bounded");
+  return rules;
 }
 
 export function shellServiceAllowed(profile: VerificationProfile, service: string): boolean {

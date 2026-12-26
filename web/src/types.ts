@@ -108,7 +108,8 @@ export interface VerificationRecord {
   readonly mode: string | null;
   readonly driverConfig: {
     readonly browser: { readonly driver: "playwright"; readonly engine: string };
-    readonly shell: { readonly driver: "target-exec"; readonly enabled: boolean | null };
+    readonly shell: { readonly driver: "target-exec" | "remote-http"; readonly enabled: boolean | null };
+    readonly faults?: { readonly plan: string | null };
   };
 }
 

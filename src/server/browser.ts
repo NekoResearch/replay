@@ -535,6 +535,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private matchFault(pathname: string): FaultRule | null {
     assert(pathname.startsWith("/"), "fault path must be absolute");
     for (const rule of this.faults) {
+      const remaining = this.faultRemaining.get(rule.id) ?? 0;
+      if (remaining <= 0) {
+        continue;
+      }
       const matched = rule.match.endsWith("*")
         ? pathname.startsWith(rule.match.slice(0, -1))
         : pathname === rule.match;
@@ -571,28 +575,27 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     const rule = this.matchFault(parsed.pathname);
     if (rule !== null) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
-      if (remaining > 0) {
-        this.faultRemaining.set(rule.id, remaining - 1);
-        this.emitLog("fault", {
-          ruleId: rule.id,
-          action: rule.action,
-          path: parsed.pathname.slice(0, 200),
-          remaining: remaining - 1,
-        });
-        if (rule.action === "abort") {
-          await route.abort("failed");
-          return;
-        }
-        if (rule.action === "status") {
-          await route.fulfill({
-            status: rule.status,
-            contentType: "text/plain",
-            body: "Replay injected fault",
-          });
-          return;
-        }
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, rule.delayMs));
+      assert(remaining > 0, "matched fault rule must have remaining count");
+      this.faultRemaining.set(rule.id, remaining - 1);
+      this.emitLog("fault", {
+        ruleId: rule.id,
+        action: rule.action,
+        path: parsed.pathname.slice(0, 200),
+        remaining: remaining - 1,
+      });
+      if (rule.action === "abort") {
+        await route.abort("failed");
+        return;
       }
+      if (rule.action === "status") {
+        await route.fulfill({
+          status: rule.status,
+          contentType: "text/plain",
+          body: "Replay injected fault",
+        });
+        return;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, rule.delayMs));
     }
     return route.continue();
   }
