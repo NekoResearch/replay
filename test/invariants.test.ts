@@ -420,6 +420,22 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     });
     expect(planned.faultPlans.degraded?.length).toBe(2);
     expect(planned.faultPlans.degraded?.[1]?.action).toBe("delay");
+    const proxied = parseVerificationProfile({
+      version: 1,
+      proxy_faults: [
+        {
+          id: "proxy-503",
+          match: "/api/*",
+          method: "GET",
+          action: "status",
+          status: 503,
+          count: 1,
+        },
+      ],
+    });
+    expect(proxied.proxyFaults.length).toBe(1);
+    expect(proxied.proxyFaults[0]?.method).toBe("GET");
+    expect(proxied.proxyFaults[0]?.status).toBe(503);
     expect(faultRulesFor(planned, null).map((rule) => rule.id)).toEqual(["default"]);
     expect(faultRulesFor(planned, "degraded").map((rule) => rule.id)).toEqual([
       "first",
@@ -517,6 +533,17 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
         version: 1,
         faults: Array.from({ length: 17 }, (_, index) => ({
           id: `f${index}`,
+          match: "/x",
+          action: "abort",
+        })),
+      },
+      { version: 1, proxy_faults: "bad" },
+      { version: 1, proxy_faults: [{ id: "a", match: "/x", action: "abort", method: "get" }] },
+      { version: 1, proxy_faults: [{ id: "a", match: "/x", action: "abort", method: "TRACE" }] },
+      {
+        version: 1,
+        proxy_faults: Array.from({ length: 17 }, (_, index) => ({
+          id: `p${index}`,
           match: "/x",
           action: "abort",
         })),

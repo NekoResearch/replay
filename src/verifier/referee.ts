@@ -84,6 +84,7 @@ export interface RefereeOptions {
   readonly probeBase?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly shellBackend?: ShellBackend;
   readonly faultPlan?: string | null;
+  readonly proxyUrl?: string | null;
   readonly signal: AbortSignal;
 }
 
@@ -763,8 +764,9 @@ async function runScenario(
   }
   let browser: BrowserDriver | null = null;
   let replayState: ReplayState | null = null;
+  const replayUrl = options.proxyUrl ?? reset.state.entryUrl;
   try {
-    const opened = await openReplay(options, reset.state.entryUrl, replayDir, label, profile);
+    const opened = await openReplay(options, replayUrl, replayDir, label, profile);
     browser = opened.browser;
     replayState = opened.replay;
     const roleBlocked = await scenarioRoleBlock(
@@ -792,7 +794,7 @@ async function runScenario(
       profile,
       replayDir,
       oracle,
-      entryUrl: reset.state.entryUrl,
+      entryUrl: replayUrl,
       signal: options.signal,
       stepCount: steps.length,
       probeMode: options.probeMode,

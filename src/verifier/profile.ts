@@ -53,6 +53,7 @@ export interface FaultRule {
   readonly count: number;
   readonly status: number;
   readonly delayMs: number;
+  readonly method?: string | null;
 }
 
 export interface VerificationProfile {
@@ -64,6 +65,7 @@ export interface VerificationProfile {
   readonly flows: readonly string[];
   readonly gaps: readonly string[];
   readonly faults: readonly FaultRule[];
+  readonly proxyFaults: readonly FaultRule[];
   readonly faultPlans: Readonly<Record<string, readonly FaultRule[]>>;
 }
 
@@ -76,6 +78,7 @@ const PROFILE_KEYS = new Set([
   "flows",
   "gaps",
   "faults",
+  "proxy_faults",
   "fault_plans",
 ]);
 const SHELL_KEYS = new Set(["enabled", "defaultService", "allowedServices"]);
@@ -88,7 +91,8 @@ const ROLE_LOGIN_KEYS = new Set([
   "submit_selector",
   "success_path",
 ]);
-const FAULT_KEYS = new Set(["id", "match", "action", "count", "status", "delayMs"]);
+const FAULT_KEYS = new Set(["id", "match", "action", "count", "status", "delayMs", "method"]);
+const FAULT_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
 const FAULTS_MAX = 16;
 const FAULT_PLANS_MAX = 8;
 const FAULT_PLAN_RULES_MAX = 8;
@@ -489,6 +493,12 @@ function parseFaultRule(raw: unknown, label: string, ids: Set<string>): FaultRul
   if (typeof action !== "string" || !FAULT_ACTIONS.includes(action as FaultRule["action"])) {
     throw new VerificationProfileError(`${label}: fault action must be abort, status or delay`);
   }
+  const method = raw["method"];
+  if (method !== undefined && method !== null) {
+    if (typeof method !== "string" || !FAULT_METHODS.includes(method as never)) {
+      throw new VerificationProfileError(`${label}: fault method must be an HTTP method`);
+    }
+  }
   const count = raw["count"] ?? 1;
   const status = raw["status"] ?? 503;
   const delayMs = raw["delayMs"] ?? 500;
@@ -513,7 +523,15 @@ function parseFaultRule(raw: unknown, label: string, ids: Set<string>): FaultRul
   }
   ids.add(id);
   assert(ids.size <= FAULTS_MAX, "fault id set must stay bounded");
-  return { id, match, action: action as FaultRule["action"], count, status, delayMs };
+  return {
+    id,
+    match,
+    action: action as FaultRule["action"],
+    count,
+    status,
+    delayMs,
+    method: typeof method === "string" ? method : null,
+  };
 }
 
 function parseFaultRules(raw: unknown, label: string, max: number): FaultRule[] {
@@ -586,6 +604,7 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
   const flows = parseTextList(raw["flows"], "flows", MAX_FLOWS);
   const gaps = parseTextList(raw["gaps"], "gaps", MAX_GAPS);
   const faults = parseFaultRules(raw["faults"], "faults", FAULTS_MAX);
+  const proxyFaults = parseFaultRules(raw["proxy_faults"], "proxy_faults", FAULTS_MAX);
   const faultPlans = parseFaultPlans(raw["fault_plans"]);
   const profile: VerificationProfile = {
     version: 1,
@@ -596,6 +615,7 @@ export function parseVerificationProfile(raw: unknown): VerificationProfile {
     flows,
     gaps,
     faults,
+    proxyFaults,
     faultPlans,
   };
   assert(profile.version === 1, "profile version must stay 1");

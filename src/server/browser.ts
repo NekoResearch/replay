@@ -532,11 +532,14 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
   }
 
-  private matchFault(pathname: string): FaultRule | null {
+  private matchFault(pathname: string, method: string): FaultRule | null {
     assert(pathname.startsWith("/"), "fault path must be absolute");
     for (const rule of this.faults) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
       if (remaining <= 0) {
+        continue;
+      }
+      if (rule.method !== undefined && rule.method !== null && rule.method !== method) {
         continue;
       }
       const matched = rule.match.endsWith("*")
@@ -550,7 +553,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private async handleRoute(route: {
-    request(): { url(): string };
+    request(): { url(): string; method(): string };
     continue(): Promise<void>;
     abort(errorCode?: string): Promise<void>;
     fulfill(options: { status?: number; contentType?: string; body?: string }): Promise<void>;
@@ -572,7 +575,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
       return route.abort("blockedbyclient");
     }
-    const rule = this.matchFault(parsed.pathname);
+    const rule = this.matchFault(parsed.pathname, route.request().method().toUpperCase());
     if (rule !== null) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
       assert(remaining > 0, "matched fault rule must have remaining count");

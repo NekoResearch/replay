@@ -48,6 +48,7 @@ import { PauseGate } from "../verifier/human-control.ts";
 import { buildCoverageReport } from "../verifier/coverage.ts";
 import { TargetModeProbe } from "../verifier/mode-probe.ts";
 import { BaseTargetProbe } from "../verifier/base-probe.ts";
+import { FaultProxyServer } from "../verifier/fault-proxy.ts";
 import { SerializedBrowser, BrowserBusyError } from "../verifier/browser-lock.ts";
 import {
   parseTakeoverRequest,
@@ -1024,11 +1025,13 @@ export class SessionManager {
     record: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
     profile: VerificationProfile | null,
+    targetUrl: string,
   ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
+    assert(targetUrl.length > 0, "browser launch URL must be set");
     const driver = new BrowserDriver({
-      targetUrl: record.targetUrl,
+      targetUrl,
       sessionId: id,
       artifactsDir: this.store.artifactsDir(id),
       recording: record.recording ?? "full",
@@ -1152,6 +1155,7 @@ export class SessionManager {
     browser: SerializedBrowser | null,
     shell: ShellCapability | null,
     lease: FreshTargetLease | null,
+    proxy: FaultProxyServer | null,
   ): Promise<void> {
     assert(id.length > 0, "finalize needs a session id");
     assert(state.stepCount >= 0, "final step count must be non-negative");
@@ -1165,6 +1169,13 @@ export class SessionManager {
     const closed = await this.closeBrowser(browser);
     state.error = state.error ?? closed.error;
     state.artifacts = { ...state.artifacts, ...closed.artifacts };
+    if (proxy !== null) {
+      try {
+        await proxy.close();
+      } catch {
+        state.error = state.error ?? "fault proxy close failed";
+      }
+    }
     try {
       const telemetry = await collectTelemetry(this.store, id, queued);
       if (telemetry !== null) {
@@ -1314,6 +1325,7 @@ export class SessionManager {
     let browser: SerializedBrowser | null = null;
     let shell: ShellCapability | null = null;
     let lease: FreshTargetLease | null = null;
+    let proxy: FaultProxyServer | null = null;
     let record = queued;
     const state: RunState = {
       status: "completed",
@@ -1379,7 +1391,26 @@ export class SessionManager {
           imageId: snapshot.imageId,
         });
       }
-      const launched = await this.launchBrowser(id, record, emit, profile);
+      let browserTargetUrl = record.targetUrl;
+      if (profile !== null && profile.proxyFaults.length > 0) {
+        proxy = new FaultProxyServer({
+          targetUrl: record.targetUrl,
+          rules: profile.proxyFaults,
+          onLog: (entry) => emit("log", { channel: "proxy_fault", ...entry }),
+        });
+        browserTargetUrl = await proxy.start();
+        emit("proxy", {
+          entryUrl: browserTargetUrl,
+          rules: profile.proxyFaults.length,
+        });
+      }
+      const launched = await this.launchBrowser(
+        id,
+        record,
+        emit,
+        profile,
+        browserTargetUrl,
+      );
       browser = launched.browser;
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
@@ -1410,7 +1441,7 @@ export class SessionManager {
       const result = await runAgent({
         sessionId: id,
         instruction: record.instruction,
-        targetUrl: record.targetUrl,
+        targetUrl: browserTargetUrl,
         targetName: record.targetName ?? null,
         targetDescription: record.targetDescription ?? null,
         source: record.source ?? null,
@@ -1499,6 +1530,7 @@ export class SessionManager {
             : (path) => baseProbeForRun.fetchBase(path),
           shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
           faultPlan: record.verification?.driverConfig.faults.plan ?? null,
+          proxyUrl: proxy?.entryUrl ?? null,
           signal: controller.signal,
         });
       } finally {
@@ -1602,7 +1634,7 @@ export class SessionManager {
         emit("error", { message: state.error });
       }
     } finally {
-      await this.finalizeRun(id, record, emit, state, browser, shell, lease);
+      await this.finalizeRun(id, record, emit, state, browser, shell, lease, proxy);
     }
     assert(state.stepCount >= 0, "run state must stay valid");
   }
