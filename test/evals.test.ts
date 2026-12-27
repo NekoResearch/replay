@@ -8,6 +8,7 @@ import { EVAL_CASES, EVAL_CATEGORIES, validateCatalog } from "../evals/catalog.t
 import { buildProfile, manifestRaw, materializeCase } from "../evals/fixtures.ts";
 import { buildReport, formatReport } from "../evals/report.ts";
 import type { EvalVariantResult } from "../evals/types.ts";
+import { REAL_CASES, validateRealCases } from "../evals/real/cases.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-evals-test-"));
 
@@ -89,6 +90,19 @@ describe("eval fixtures", () => {
     );
     expect(dockerfile.startsWith("FROM replay-eval-hidden:test")).toBe(true);
     expect(dockerfile.includes("COPY .replay/target/version.txt")).toBe(true);
+  });
+});
+
+describe("real-codebase eval catalog", () => {
+  test("has eight cases across linkding and pocketbase", () => {
+    validateRealCases(REAL_CASES);
+    expect(REAL_CASES.length).toBe(8);
+    expect(REAL_CASES.filter((item) => item.repo === "linkding").length).toBe(6);
+    expect(REAL_CASES.filter((item) => item.repo === "pocketbase").length).toBe(2);
+    for (const item of REAL_CASES) {
+      expect(item.patch.find.length).toBeGreaterThan(0);
+      expect(item.patch.find).not.toBe(item.patch.replace);
+    }
   });
 });
 

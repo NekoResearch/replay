@@ -5,7 +5,9 @@ export type EvalCategory =
   | "database"
   | "fullstack"
   | "distributed"
-  | "combined";
+  | "combined"
+  | "real-linkding"
+  | "real-pocketbase";
 
 export type EvalDifficulty = "easy" | "medium" | "hard" | "super-hard";
 export type EvalVariant = "clean" | "bug";

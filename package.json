@@ -44,7 +44,8 @@
     "verify:invariants": "bun test test/invariants.test.ts",
     "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json",
     "evals": "bun run evals/cli.ts",
-    "evals:check": "bun run evals/check.ts"
+    "evals:check": "bun run evals/check.ts",
+    "evals:real": "bun run evals/real/cli.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",

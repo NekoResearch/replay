@@ -156,7 +156,11 @@ bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json
 bun run evals -- --mode discover --tier full --category fullstack,combined --variant both
 ```
 
-See [evals/README.md](evals/README.md) for the corpus, scoring, report format and hillclimbing protocol.
+```sh
+bun run evals:real -- --report evals/reports/real-full.json
+```
+
+See [evals/README.md](evals/README.md) for the synthetic corpus, scoring, report format and hillclimbing protocol, and [evals/REAL.md](evals/REAL.md) for the real-codebase discovery benchmark.
 
 ## Documentation
 
