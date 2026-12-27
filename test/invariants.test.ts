@@ -668,6 +668,85 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     expect(JSON.parse(text).selectionReason).toBe(bootstrap.selectionReason);
     expect(text.length).toBeLessThanOrEqual(200_000);
   });
+
+  test("INV-DIRECTIONS-1 planner partitions claims and regressions by capacity", () => {
+    const profile = parseVerificationProfile({
+      version: 1,
+      claims: Array.from({ length: 5 }, (_, index) => ({
+        id: `claim-${index}`,
+        title: `Claim ${index}`,
+        steps: [],
+        oracle: { kind: "text_present", text: "ok" },
+      })),
+    });
+    const scenarios = Array.from({ length: 3 }, (_, index) =>
+      createRegressionScenario({
+        title: `Regression ${index}`,
+        severity: "major",
+        expected: "ok",
+        actual: "missing",
+        steps: [],
+        oracle: parseOracle({ kind: "text_present", text: "ok" }),
+        sourceSessionId: "s-test-12345678",
+        lastRevision: "abc123",
+      }),
+    );
+    const base = {
+      profile,
+      kind: "bootstrap" as const,
+      revision: "abc123",
+      base: null,
+      targetMode: "full",
+      freshTargets: true,
+      changedFiles: [],
+      regressionScenarios: scenarios,
+    };
+    const auto = buildVerificationPlan({ ...base, maxParallel: 8 });
+    expect(auto.directions.length).toBe(8);
+    expect(auto.directions.map((direction) => direction.id)).toEqual(
+      Array.from({ length: 8 }, (_, index) => `dir-${String(index + 1).padStart(2, "0")}`),
+    );
+    expect(auto.directions.flatMap((direction) => direction.claimIds).sort()).toEqual(
+      ["claim-0", "claim-1", "claim-2", "claim-3", "claim-4"],
+    );
+    expect(auto.directions.flatMap((direction) => direction.regressionIds).sort()).toEqual(
+      scenarios.map((scenario) => scenario.id).sort(),
+    );
+    expect(auto.directionStrategy).toContain("maxParallel 8");
+    const capped = buildVerificationPlan({ ...base, maxParallel: 2 });
+    expect(capped.directions.length).toBe(2);
+    expect(capped.directions.flatMap((direction) => direction.claimIds).length).toBe(5);
+    expect(capped.directions.flatMap((direction) => direction.regressionIds).length).toBe(3);
+    const explicit = buildVerificationPlan({
+      ...base,
+      maxParallel: 2,
+      requestedDirections: 6,
+    });
+    expect(explicit.directions.length).toBe(6);
+    expect(explicit.directions.flatMap((direction) => direction.claimIds).length).toBe(5);
+    expect(explicit.directionStrategy).toContain("explicit 6 direction(s)");
+    const empty = buildVerificationPlan({
+      ...base,
+      profile: null,
+      regressionScenarios: [],
+      maxParallel: 5,
+    });
+    expect(empty.directions.length).toBe(5);
+    expect(empty.directions.every((direction) => direction.claimIds.length === 0)).toBe(true);
+    const allEight = buildVerificationPlan({
+      ...base,
+      profile: null,
+      regressionScenarios: [],
+      maxParallel: 8,
+    });
+    expect(allEight.directions.length).toBe(8);
+    expect(new Set(allEight.directions.map((direction) => direction.label)).size).toBe(8);
+    expect(JSON.parse(serializePlan(auto)).directions.length).toBe(8);
+    expect(() => buildVerificationPlan({ ...base, maxParallel: 0 })).toThrow();
+    expect(() =>
+      buildVerificationPlan({ ...base, requestedDirections: 9 })
+    ).toThrow();
+  });
 });
 
 describe("INV-PR-1 regression pack selection and CLI exit codes", () => {

@@ -229,7 +229,8 @@ Default listen address: `127.0.0.1:4174`.
 | `REPLAY_WEB_SETTINGS_FILE` | `<data-root>/web-settings.json` | Provider key and model settings file. |
 | `REPLAY_WEB_MODEL_CACHE_FILE` | `<data-root>/web-models-cache.json` | Provider model cache file. |
 | `REPLAY_WEB_MAX_ACTIVE` | `5` | Maximum active sessions. Range `1` to `12`. |
-| `REPLAY_FRESH_TARGETS_MAX` | `4` | Maximum concurrent fresh target instances across all sessions. Range `1` to `8`. |
+| `REPLAY_FRESH_TARGETS_MAX` | `4` | Maximum concurrent fresh target instances across all sessions. Range `1` to `8`. Also bounds planner parallelism for fresh verification. |
+| `REPLAY_PLANNER_MAX_DIRECTIONS` | `8` | Maximum direction count the planner may choose. Range `1` to `8`; effective parallelism is also bounded by `REPLAY_WEB_MAX_ACTIVE` and, for fresh targets, `REPLAY_FRESH_TARGETS_MAX`. |
 | `REPLAY_TARGET_RUNNER_URL` | unset | Optional remote target lifecycle runner base URL. When set, fresh verification provisions and releases instances through `POST /instances` and `DELETE /instances/:instance` with the same pool caps and revision/mode validation. |
 | `REPLAY_TARGET_RUNNER_TOKEN` | unset | Optional bearer token sent to the remote target lifecycle runner and never logged or stored in artifacts. |
 | `REPLAY_WEB_RUN_TIMEOUT_MS` | `900000` | Per-session agent timeout. Range `10000` to `3600000`. |
@@ -303,7 +304,7 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `targetUrl` | HTTP or HTTPS URL when `targetId` is absent. Up to 2,000 characters. |
 | `model` | Optional `provider/model#variant` from the current catalog. |
 | `maxSteps` | Integer `1` to `60`. Default `40`. |
-| `directions` | Integer `1` to `4`. Default `1`. |
+| `directions` | `"auto"` or integer `1` to `8`. Default `"auto"`: the verification planner partitions selected claims/regressions across planner-chosen directions using host capacity and writes them to `plan.json`. Explicit numbers override the count up to capacity limits. |
 | `recording` | `full` or `fast`. Default `full`. |
 | `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |
 | `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. Not allowed with fresh targets. |
@@ -311,7 +312,7 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 
 Fresh verification requires `targetRoot` or a saved target with `repoRoot`. It builds the target once per target root, target id and revision, allocates one dedicated target instance per direction, and verifies revision, image id, mode and loopback entry URL before launching the browser. The revision must match the checked-out HEAD of the target root; a different revision is rejected before launch. Each fresh lease is released on completion, failure or stop.
 
-When `directions` is greater than one, the server creates one session per run with these lenses: Primary flows, Edge cases, Navigation and stubs, State and reliability. All sessions share a `groupId`. Starting a group needs capacity for every session before any session starts.
+The verification planner owns direction allocation. It computes effective parallelism from active-session capacity, fresh-target capacity and `REPLAY_PLANNER_MAX_DIRECTIONS`, then partitions selected claims and regression scenarios across planned directions listed in `plan.json` (`directions[]` with id, label, brief, claimIds, regressionIds and roleIds). When no profile work exists, it selects up to eight bounded exploration lenses (Primary flows, Edge cases, Navigation and stubs, State and reliability, Auth and roles, Data and persistence, Errors and recovery, Integration contracts). Each planned direction becomes one session and each session's referee evaluates only its assigned claims/regressions, avoiding duplicated work across directions. All sessions in a group share a `groupId`; capacity is checked before any session starts. The Web UI and CLI both use this same request planner, source-context pipeline and backend agent loop; the UI exposes verification kind including `pr`, directions, revision, base, mode, browser engine, shell driver and fault plan.
 
 If a session is active and the server has capacity, the response is immediate. Session events continue on the SSE stream. A server restart recovers unfinished sessions from their records and checkpoints, up to the active limit and at most 20 sessions. Recovered fresh sessions must re-provision their bound target and fail as blocked if the revision no longer matches.
 
@@ -475,7 +476,7 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `health` | | Print `/api/health`. |
 | `list` | `--json` | List sessions. |
 | `show <id>` | `--json` | Show one session and its step events. |
-| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--fault-plan NAME`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions auto\|1..8`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--fault-plan NAME`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
 | `stop <id>` | | Stop a running session. |
 | `pause <id>` | | Pause before the next agent browser or shell action. |
 | `resume <id>` | | Resume a paused session. |

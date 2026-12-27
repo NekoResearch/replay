@@ -18,6 +18,17 @@ export interface PlanInput {
   readonly changedFiles: readonly string[];
   readonly manifestGaps?: readonly string[];
   readonly regressionScenarios?: readonly RegressionScenario[];
+  readonly maxParallel?: number;
+  readonly requestedDirections?: number | null;
+}
+
+export interface PlannedDirection {
+  readonly id: string;
+  readonly label: string;
+  readonly brief: string;
+  readonly claimIds: readonly string[];
+  readonly regressionIds: readonly string[];
+  readonly roleIds: readonly string[];
 }
 
 export interface VerificationPlan {
@@ -40,7 +51,54 @@ export interface VerificationPlan {
   readonly shellServices: readonly string[];
   readonly roles: readonly VerificationProfile["roles"][number][];
   readonly selectionReason: string;
+  readonly maxParallel: number;
+  readonly directions: readonly PlannedDirection[];
+  readonly directionStrategy: string;
 }
+
+export const MAX_PLANNED_DIRECTIONS = 8;
+const EXPLORATION_LENSES = [
+  {
+    label: "Primary flows",
+    brief:
+      "Start from the entry state and follow the main end-to-end journey and primary controls.",
+  },
+  {
+    label: "Edge cases",
+    brief:
+      "Probe empty inputs, invalid values, boundary conditions, error messages and recovery.",
+  },
+  {
+    label: "Navigation and stubs",
+    brief:
+      "Explore menus, secondary pages, modals, deep links, back navigation and visible stubs.",
+  },
+  {
+    label: "State and reliability",
+    brief:
+      "Cover reloads, repeated actions, persistence, back/forward navigation and responsiveness.",
+  },
+  {
+    label: "Auth and roles",
+    brief:
+      "Exercise login/logout, role boundaries, permissions, session expiry and protected routes.",
+  },
+  {
+    label: "Data and persistence",
+    brief:
+      "Verify create/update/delete flows, list/detail consistency, reload persistence and sorting.",
+  },
+  {
+    label: "Errors and recovery",
+    brief:
+      "Trigger validation, upstream failures, empty states, retries and user-visible recovery.",
+  },
+  {
+    label: "Integration contracts",
+    brief:
+      "Check API/UI shell parity, mode differences, cross-service flows and observable contracts.",
+  },
+] as const;
 
 const COMMON_TOKENS = new Set([
   "src",
@@ -244,6 +302,97 @@ function selectClaims(
   };
 }
 
+function resolveDirectionCapacity(input: PlanInput): {
+  readonly maxParallel: number;
+  readonly requestedDirections: number | null;
+} {
+  const maxParallel = input.maxParallel ?? MAX_PLANNED_DIRECTIONS;
+  assert(
+    Number.isInteger(maxParallel) && maxParallel >= 1 &&
+      maxParallel <= MAX_PLANNED_DIRECTIONS,
+    `maxParallel must be in [1, ${MAX_PLANNED_DIRECTIONS}]`,
+  );
+  const requested = input.requestedDirections ?? null;
+  if (requested !== null) {
+    assert(
+      Number.isInteger(requested) && requested >= 1 && requested <= MAX_PLANNED_DIRECTIONS,
+      `requestedDirections must be in [1, ${MAX_PLANNED_DIRECTIONS}]`,
+    );
+  }
+  return { maxParallel, requestedDirections: requested };
+}
+
+function partitionIds(ids: readonly string[], count: number): string[][] {
+  assert(count >= 1 && count <= MAX_PLANNED_DIRECTIONS, "direction partition count bounded");
+  const buckets: string[][] = Array.from({ length: count }, () => []);
+  for (let index = 0; index < ids.length; index += 1) {
+    const bucket = buckets[index % count];
+    assert(bucket !== undefined, "partition bucket must exist");
+    bucket.push(ids[index] as string);
+  }
+  assert(buckets.length === count, "partition must produce requested bucket count");
+  return buckets;
+}
+
+function roleIdsForClaims(
+  profile: VerificationProfile | null,
+  claimIds: readonly string[],
+): string[] {
+  const roles: string[] = [];
+  for (const claimId of claimIds) {
+    const claim = profile?.claims.find((item) => item.id === claimId);
+    if (claim !== undefined && claim.role !== null && !roles.includes(claim.role)) {
+      roles.push(claim.role);
+    }
+  }
+  assert(roles.length <= claimIds.length, "direction roles cannot exceed assigned claims");
+  return roles;
+}
+
+function buildDirections(
+  profile: VerificationProfile | null,
+  selectedClaimIds: readonly string[],
+  selectedRegressionIds: readonly string[],
+  input: PlanInput,
+): {
+  readonly directions: PlannedDirection[];
+  readonly maxParallel: number;
+  readonly strategy: string;
+} {
+  const capacity = resolveDirectionCapacity(input);
+  const workCount = selectedClaimIds.length + selectedRegressionIds.length;
+  const count = capacity.requestedDirections !== null
+    ? capacity.requestedDirections
+    : workCount > 0
+      ? Math.min(capacity.maxParallel, workCount)
+      : Math.max(1, Math.min(capacity.maxParallel, EXPLORATION_LENSES.length));
+  const claimBuckets = partitionIds(selectedClaimIds, count);
+  const regressionBuckets = partitionIds(selectedRegressionIds, count);
+  const directions: PlannedDirection[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const lens = EXPLORATION_LENSES[index % EXPLORATION_LENSES.length];
+    assert(lens !== undefined, "planner lens must exist");
+    const claimIds = claimBuckets[index] ?? [];
+    const direction: PlannedDirection = {
+      id: `dir-${String(index + 1).padStart(2, "0")}`,
+      label: lens.label,
+      brief: lens.brief,
+      claimIds: [...claimIds],
+      regressionIds: [...(regressionBuckets[index] ?? [])],
+      roleIds: roleIdsForClaims(profile, claimIds),
+    };
+    directions.push(direction);
+  }
+  const strategy = capacity.requestedDirections !== null
+    ? `explicit ${count} direction(s), maxParallel ${capacity.maxParallel}`
+    : `planner partitioned ${selectedClaimIds.length} claim(s) and ` +
+      `${selectedRegressionIds.length} regression(s) into ${count} direction(s), ` +
+      `maxParallel ${capacity.maxParallel}`;
+  assert(directions.length === count, "direction count must match planner decision");
+  assert(strategy.length <= 500, "direction strategy must stay bounded");
+  return { directions, maxParallel: capacity.maxParallel, strategy };
+}
+
 export function buildVerificationPlan(input: PlanInput): VerificationPlan {
   assert(input.changedFiles.length <= 30, "plan changed files must stay bounded");
   const claims = input.profile?.claims ?? [];
@@ -268,6 +417,12 @@ export function buildVerificationPlan(input: PlanInput): VerificationPlan {
   const regressionNote = selectedRegressionIds.length > 0
     ? `; ${selectedRegressionIds.length} regression scenario(s) selected`
     : "";
+  const directionPlan = buildDirections(
+    input.profile,
+    selected.ids,
+    selectedRegressionIds,
+    input,
+  );
   const plan: VerificationPlan = {
     version: 1,
     kind: input.kind,
@@ -288,11 +443,23 @@ export function buildVerificationPlan(input: PlanInput): VerificationPlan {
     shellServices: [...(input.profile?.shell.allowedServices ?? [])],
     roles: [...(input.profile?.roles ?? [])],
     selectionReason: `${selected.reason}${regressionNote}`,
+    maxParallel: directionPlan.maxParallel,
+    directions: directionPlan.directions,
+    directionStrategy: directionPlan.strategy,
   };
   assert(plan.version === 1, "plan version must be 1");
   assert(plan.selectedClaimIds.length <= 200, "selected claims must stay bounded");
   assert(plan.selectedRegressionIds.length <= REGRESSION_SELECTED_MAX, "selected regressions");
   assert(plan.selectionReason.length > 0, "plan must explain claim selection");
+  assert(plan.directions.length >= 1, "plan must have at least one direction");
+  assert(
+    plan.directions.length <= MAX_PLANNED_DIRECTIONS,
+    "plan directions must stay bounded",
+  );
+  assert(
+    plan.directions.every((direction) => direction.claimIds.length <= 200),
+    "direction claims must stay bounded",
+  );
   return plan;
 }
 

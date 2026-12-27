@@ -19,6 +19,7 @@ import { runReferee } from "../verifier/referee.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
 import {
   FreshTargetOrchestrator,
+  maxFreshTargets,
   resolveFreshVerificationContext,
   type FreshTargetLease,
   type FreshTargetProvisioner,
@@ -31,8 +32,11 @@ import {
   type ParsedVerificationRequest,
 } from "../verifier/verification-request.ts";
 import {
+  MAX_PLANNED_DIRECTIONS,
   buildVerificationPlan,
   writeVerificationPlan,
+  type PlannedDirection,
+  type VerificationPlan,
 } from "../verifier/planner.ts";
 import {
   createRegressionScenario,
@@ -82,7 +86,7 @@ import type {
 
 const MAX_ACTIVE_DEFAULT = 5;
 const MAX_ACTIVE_LIMIT = 12;
-const MAX_DIRECTIONS = 4;
+const MAX_DIRECTIONS = MAX_PLANNED_DIRECTIONS;
 const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_URL_CHARS = 2_000;
 const MAX_TARGET_ROOT_CHARS = 500;
@@ -94,32 +98,6 @@ const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
 const MAX_TAKEOVER_ACTIONS = 100;
 const TAKEOVER_STEP_BASE = 9_000;
-const DIRECTION_LENSES = [
-  {
-    label: "Primary flows",
-    brief:
-      "Start from the entry state and follow the main end-to-end journey and primary controls. " +
-      "Branch into the most important next states as you discover them.",
-  },
-  {
-    label: "Edge cases",
-    brief:
-      "Branch from the entry state into empty inputs, invalid values, boundary conditions, " +
-      "error messages and recovery paths.",
-  },
-  {
-    label: "Navigation and stubs",
-    brief:
-      "Branch into menus, secondary pages, modals, deep links, back navigation and visible stubs.",
-  },
-  {
-    label: "State and reliability",
-    brief:
-      "Explore reloads, repeated actions, state persistence, back and forward navigation, " +
-      "destructive flows and responsiveness.",
-  },
-] as const;
-
 function maxActiveSessions(): number {
   const raw = process.env["REPLAY_WEB_MAX_ACTIVE"];
   if (raw === undefined || raw.length === 0) {
@@ -230,7 +208,7 @@ interface NormalizedStart {
   readonly maxSteps: number;
   readonly targetRoot: string | null;
   readonly targetInstance: string | null;
-  readonly directions: number;
+  readonly requestedDirections: number | null;
   readonly recording: "full" | "fast";
   readonly targetId: string | null;
   readonly targetName: string | null;
@@ -374,20 +352,22 @@ function normalizeBindingTarget(
 }
 
 function normalizeExecution(raw: Partial<StartSessionRequest>): {
-  readonly directions: number;
+  readonly requestedDirections: number | null;
   readonly recording: "full" | "fast";
 } {
   const rawDirections = raw.directions;
-  let directions = 1;
-  if (rawDirections !== undefined) {
+  let requestedDirections: number | null = null;
+  if (rawDirections !== undefined && rawDirections !== "auto") {
     if (
       !Number.isInteger(rawDirections) ||
       rawDirections < 1 ||
       rawDirections > MAX_DIRECTIONS
     ) {
-      throw new SessionInputError(`directions must be an integer in [1, ${MAX_DIRECTIONS}]`);
+      throw new SessionInputError(
+        `directions must be "auto" or an integer in [1, ${MAX_DIRECTIONS}]`,
+      );
     }
-    directions = rawDirections;
+    requestedDirections = rawDirections;
   }
   const rawRecording = raw.recording;
   let recording: "full" | "fast" = "full";
@@ -397,8 +377,12 @@ function normalizeExecution(raw: Partial<StartSessionRequest>): {
     }
     recording = rawRecording;
   }
-  assert(directions >= 1 && directions <= MAX_DIRECTIONS, "directions must stay bounded");
-  return { directions, recording };
+  assert(
+    requestedDirections === null ||
+      (requestedDirections >= 1 && requestedDirections <= MAX_DIRECTIONS),
+    "requested directions must stay bounded",
+  );
+  return { requestedDirections, recording };
 }
 
 function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
@@ -419,7 +403,7 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
   const targetUrl = normalizeInputUrl(raw, target, verification);
   const maxSteps = normalizeMaxSteps(raw);
   const { targetRoot, targetInstance } = normalizeBindingTarget(raw, target, verification);
-  const { directions, recording } = normalizeExecution(raw);
+  const { requestedDirections, recording } = normalizeExecution(raw);
   assert(instruction.length > 0, "instruction must survive normalization");
   assert(targetUrl.length === 0 || targetUrl.length <= MAX_URL_CHARS, "target URL bounded");
   return {
@@ -428,7 +412,7 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
     maxSteps,
     targetRoot,
     targetInstance,
-    directions,
+    requestedDirections,
     recording,
     targetId: target?.id ?? null,
     targetName: target?.name ?? null,
@@ -472,14 +456,114 @@ function normalizeVerificationRecord(
   return record;
 }
 
-function branchInstruction(base: string, index: number, directions: number): string {
-  assert(index >= 0 && index < directions, "direction index out of range");
-  if (directions === 1) {
+interface PreparedPlan {
+  readonly plan: VerificationPlan;
+  readonly direction: PlannedDirection;
+}
+
+function readProfileForStart(root: string | null): VerificationProfile | null {
+  if (root === null) {
+    return null;
+  }
+  assert(root.length > 0, "target root must not be empty");
+  try {
+    return readVerificationProfile(root);
+  } catch (error) {
+    throw new SessionInputError(`verification profile: ${messageOf(error)}`);
+  }
+}
+
+function plannerMaxParallel(freshTargets: boolean, activeCount: number): number {
+  const raw = process.env["REPLAY_PLANNER_MAX_DIRECTIONS"];
+  let configured = MAX_PLANNED_DIRECTIONS;
+  if (raw !== undefined && raw.length > 0) {
+    const value = Number(raw);
+    if (Number.isInteger(value) && value >= 1 && value <= MAX_PLANNED_DIRECTIONS) {
+      configured = value;
+    }
+  }
+  const activeSlots = Math.max(1, maxActiveSessions() - activeCount);
+  const infra = freshTargets ? Math.min(activeSlots, maxFreshTargets()) : activeSlots;
+  const parallel = Math.max(1, Math.min(infra, configured, MAX_PLANNED_DIRECTIONS));
+  assert(parallel >= 1 && parallel <= MAX_PLANNED_DIRECTIONS, "planner parallel bounded");
+  return parallel;
+}
+
+interface StartPlanArgs {
+  readonly input: NormalizedStart;
+  readonly storedVerification: NormalizedVerification | null;
+  readonly freshContext: FreshVerificationContext | null;
+  readonly source: SourceContext | null;
+  readonly profile: VerificationProfile | null;
+  readonly regressions: readonly RegressionScenario[];
+  readonly activeCount: number;
+}
+
+function buildStartPlan(args: StartPlanArgs): VerificationPlan {
+  const { input, storedVerification, freshContext, source, profile, regressions } = args;
+  const plan = buildVerificationPlan({
+    profile,
+    kind: input.verification.kind,
+    revision: storedVerification?.revision ?? null,
+    base: storedVerification?.base ?? null,
+    targetMode: freshContext?.modeId ?? storedVerification?.mode ?? null,
+    freshTargets: input.verification.freshTargets,
+    changedFiles: source?.changedFiles ?? [],
+    manifestGaps: freshContext?.manifest.gaps ?? [],
+    regressionScenarios: regressions,
+    maxParallel: plannerMaxParallel(input.verification.freshTargets, args.activeCount),
+    requestedDirections: input.requestedDirections,
+  });
+  assert(plan.directions.length >= 1, "start plan must contain a direction");
+  return plan;
+}
+
+function buildPlanForRun(
+  record: SessionRecord,
+  profile: VerificationProfile | null,
+  freshCtx: FreshVerificationContext | undefined,
+): VerificationPlan {
+  const regressions = record.targetRoot === null ? [] : loadRegressions(record.targetRoot);
+  const plan = buildVerificationPlan({
+    profile,
+    kind: record.verification?.kind ?? "explore",
+    revision: record.verification?.revision ?? null,
+    base: record.verification?.base ?? null,
+    targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
+    freshTargets: record.verification?.freshTargets ?? false,
+    changedFiles: record.source?.changedFiles ?? [],
+    manifestGaps: freshCtx?.manifest.gaps ?? [],
+    regressionScenarios: regressions,
+    maxParallel: Math.min(MAX_PLANNED_DIRECTIONS, maxFreshTargets()),
+    requestedDirections: null,
+  });
+  assert(plan.directions.length >= 1, "rebuilt plan must have a direction");
+  return plan;
+}
+
+function selectDirection(plan: VerificationPlan, record: SessionRecord): PlannedDirection {
+  const byId = record.directionId === undefined || record.directionId === null
+    ? undefined
+    : plan.directions.find((direction) => direction.id === record.directionId);
+  const byLabel = record.direction === undefined || record.direction === null
+    ? undefined
+    : plan.directions.find((direction) => direction.label === record.direction);
+  const direction = byId ?? byLabel ?? plan.directions[0];
+  assert(direction !== undefined, "plan must contain a direction");
+  return direction;
+}
+
+function branchInstruction(
+  base: string,
+  direction: PlannedDirection,
+  directionCount: number,
+): string {
+  assert(direction.label.length > 0, "planned direction needs a label");
+  assert(direction.brief.length > 0, "planned direction needs a brief");
+  if (directionCount === 1) {
     return base;
   }
-  const lens = DIRECTION_LENSES[index];
-  assert(lens !== undefined, "direction lens must exist");
-  return `${base}\n\nExploration direction: ${lens.label}. ${lens.brief}`;
+  return `${base}\n\nExploration direction: ${direction.label}. ${direction.brief}`;
 }
 
 function readBestEffortSnapshot(catalog: ModelCatalog): Promise<{
@@ -619,21 +703,22 @@ async function resolveStartFreshContext(
 
 function createQueuedRecords(
   input: NormalizedStart,
+  plan: VerificationPlan,
   storedVerification: NormalizedVerification | null,
   source: SourceContext | null,
   model: string,
   groupId: string | null,
   startedAt: number,
 ): SessionRecord[] {
-  assert(input.directions >= 1 && input.directions <= MAX_DIRECTIONS, "directions bounded");
+  assert(plan.directions.length >= 1, "plan needs at least one direction");
+  assert(plan.directions.length <= MAX_DIRECTIONS, "plan directions bounded");
   assert(startedAt > 0, "session start timestamp must be positive");
   const sessions: SessionRecord[] = [];
-  for (let index = 0; index < input.directions; index += 1) {
+  for (const direction of plan.directions) {
     const id = newSessionId();
-    const lens = input.directions > 1 ? DIRECTION_LENSES[index] : undefined;
     const record: SessionRecord = {
       id,
-      instruction: branchInstruction(input.instruction, index, input.directions),
+      instruction: branchInstruction(input.instruction, direction, plan.directions.length),
       targetUrl: input.targetUrl,
       maxSteps: input.maxSteps,
       targetRoot: input.targetRoot,
@@ -643,7 +728,8 @@ function createQueuedRecords(
       targetDescription: input.targetDescription,
       source,
       groupId,
-      direction: lens?.label ?? null,
+      direction: direction.label,
+      directionId: direction.id,
       recording: input.recording,
       verification: storedVerification,
       targetBinding: null,
@@ -673,6 +759,7 @@ function createQueuedRecords(
     };
     sessions.push(record);
   }
+  assert(sessions.length === plan.directions.length, "queued sessions must match plan");
   assert(sessions.length <= MAX_DIRECTIONS, "queued sessions must stay bounded");
   return sessions;
 }
@@ -727,6 +814,7 @@ export class SessionManager {
   private readonly active = new Map<string, ActiveSession>();
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readonly freshContexts = new Map<string, FreshVerificationContext>();
+  private readonly preparedPlans = new Map<string, PreparedPlan>();
 
   constructor(store: SessionStore, options: SessionManagerOptions = {}) {
     this.store = store;
@@ -826,11 +914,6 @@ export class SessionManager {
     const input = normalizeInput(raw, this.targets);
     const resolved = await resolveRunModel(this.catalog, input.requestedModel);
     const limit = maxActiveSessions();
-    if (this.active.size + input.directions > limit) {
-      throw new SessionInputError(
-        `too many active sessions (limit ${limit}); wait for one to finish`,
-      );
-    }
     const chromium = chromiumStatus();
     if (input.verification.browserEngine === "chromium" && !chromium.installed) {
       throw new SessionInputError(
@@ -844,10 +927,31 @@ export class SessionManager {
       freshContext,
     );
     const source = await loadSourceContext(input.repoRoot);
-    const groupId = input.directions > 1 ? newSessionId().replace(/^s-/, "g-") : null;
+    const profile = readProfileForStart(input.targetRoot);
+    const regressions = input.targetRoot === null
+      ? []
+      : loadRegressions(input.targetRoot);
+    const plan = buildStartPlan({
+      input,
+      storedVerification,
+      freshContext,
+      source,
+      profile,
+      regressions,
+      activeCount: this.active.size,
+    });
+    if (this.active.size + plan.directions.length > limit) {
+      throw new SessionInputError(
+        `too many active sessions (limit ${limit}); wait for one to finish`,
+      );
+    }
+    const groupId = plan.directions.length > 1
+      ? newSessionId().replace(/^s-/, "g-")
+      : null;
     const startedAt = Date.now();
     const sessions = createQueuedRecords(
       input,
+      plan,
       storedVerification,
       source,
       resolved.model,
@@ -855,10 +959,12 @@ export class SessionManager {
       startedAt,
     );
     for (const record of sessions) {
+      const direction = selectDirection(plan, record);
       this.store.create(record);
       if (freshContext !== null) {
         this.freshContexts.set(record.id, freshContext);
       }
+      this.preparedPlans.set(record.id, { plan, direction });
       const controller = new AbortController();
       this.active.set(record.id, {
         controller,
@@ -868,6 +974,7 @@ export class SessionManager {
       });
       void this.run(record.id, record, controller);
     }
+    assert(sessions.length === plan.directions.length, "started session count matches plan");
     assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
     return { sessions, groupId };
   }
@@ -1186,6 +1293,7 @@ export class SessionManager {
     }
     await this.releaseFreshTarget(lease, state);
     this.freshContexts.delete(id);
+    this.preparedPlans.delete(id);
     const finishedAt = Date.now();
     const durationMs = Math.max(0, finishedAt - queued.startedAt);
     assert(durationMs >= 0, "session duration must be non-negative");
@@ -1419,19 +1527,13 @@ export class SessionManager {
       const regressions = record.targetRoot === null
         ? []
         : loadRegressions(record.targetRoot);
-      const plan = buildVerificationPlan({
-        profile,
-        kind: record.verification?.kind ?? "explore",
-        revision: record.verification?.revision ?? null,
-        base: record.verification?.base ?? null,
-        targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
-        freshTargets: record.verification?.freshTargets ?? false,
-        changedFiles: record.source?.changedFiles ?? [],
-        manifestGaps: freshCtx?.manifest.gaps ?? [],
-        regressionScenarios: regressions,
-      });
+      const prepared = this.preparedPlans.get(id);
+      this.preparedPlans.delete(id);
+      const plan = prepared?.plan ?? buildPlanForRun(record, profile, freshCtx);
+      const direction = prepared?.direction ?? selectDirection(plan, record);
       const selectedRegressions = regressions.filter((scenario) =>
-        plan.selectedRegressionIds.includes(scenario.id)
+        plan.selectedRegressionIds.includes(scenario.id) &&
+        direction.regressionIds.includes(scenario.id)
       );
       const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
       state.artifacts = { ...state.artifacts, plan: planArtifact };
@@ -1520,7 +1622,7 @@ export class SessionManager {
           legacyFindings: result.findings,
           detectors,
           budgetExhausted: result.budgetExhausted,
-          claimIds: plan.selectedClaimIds,
+          claimIds: direction.claimIds,
           regressionScenarios: selectedRegressions,
           probeMode: modeProbe === null
             ? undefined
@@ -1600,7 +1702,7 @@ export class SessionManager {
           frontier: result.stateGraph.frontier.length,
           overflow: result.stateGraph.overflow,
         },
-        selectedClaims: plan.selectedClaimIds,
+        selectedClaims: direction.claimIds,
         selectedRegressionIds: plan.selectedRegressionIds,
         claims: referee.report.claims,
         detectorIssues: referee.report.detectorIssues,

@@ -136,6 +136,7 @@ export interface SessionRecord {
   readonly source?: SourceContext | null;
   readonly groupId?: string | null;
   readonly direction?: string | null;
+  readonly directionId?: string | null;
   readonly recording?: "full" | "fast";
   readonly verification?: NormalizedVerification | null;
   readonly targetBinding?: TargetBinding | null;
@@ -170,7 +171,7 @@ export interface StartSessionRequest {
   readonly targetInstance: string | null;
   readonly targetId?: string | null;
   readonly model?: string | null;
-  readonly directions?: number;
+  readonly directions?: number | "auto";
   readonly recording?: "full" | "fast";
   readonly verification?: VerificationRequest;
 }

@@ -335,6 +335,40 @@ export function runExitCode(sessions: readonly SessionRow[]): number {
   return 4;
 }
 
+function buildCliDriverConfig(
+  engine: string | null,
+  shellRaw: boolean | undefined,
+  shellDriver: string | null,
+  faultPlan: string | null,
+): Record<string, unknown> | undefined {
+  if (
+    engine === null &&
+    shellRaw === undefined &&
+    shellDriver === null &&
+    faultPlan === null
+  ) {
+    return undefined;
+  }
+  const driverConfig: Record<string, unknown> = {};
+  if (engine !== null) {
+    driverConfig["browser"] = { driver: "playwright", engine };
+  }
+  const shellConfig: Record<string, unknown> = {};
+  if (shellDriver !== null) {
+    shellConfig["driver"] = shellDriver;
+  }
+  if (shellRaw !== undefined) {
+    shellConfig["enabled"] = shellRaw;
+  }
+  if (Object.keys(shellConfig).length > 0) {
+    driverConfig["shell"] = shellConfig;
+  }
+  if (faultPlan !== null) {
+    driverConfig["faults"] = { plan: faultPlan };
+  }
+  return driverConfig;
+}
+
 function parseVerificationFlags(args: readonly string[]): Record<string, unknown> | null {
   const kind = flagValue(args, "--kind");
   const revision = flagValue(args, "--revision");
@@ -386,29 +420,8 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
   if (freshRaw !== undefined) {
     verification["freshTargets"] = freshRaw;
   }
-  if (
-    engine !== null ||
-    shellRaw !== undefined ||
-    shellDriver !== null ||
-    faultPlan !== null
-  ) {
-    const driverConfig: Record<string, unknown> = {};
-    if (engine !== null) {
-      driverConfig["browser"] = { driver: "playwright", engine };
-    }
-    const shellConfig: Record<string, unknown> = {};
-    if (shellDriver !== null) {
-      shellConfig["driver"] = shellDriver;
-    }
-    if (shellRaw !== undefined) {
-      shellConfig["enabled"] = shellRaw;
-    }
-    if (Object.keys(shellConfig).length > 0) {
-      driverConfig["shell"] = shellConfig;
-    }
-    if (faultPlan !== null) {
-      driverConfig["faults"] = { plan: faultPlan };
-    }
+  const driverConfig = buildCliDriverConfig(engine, shellRaw, shellDriver, faultPlan);
+  if (driverConfig !== undefined) {
     verification["driverConfig"] = driverConfig;
   }
   return verification;
@@ -426,7 +439,10 @@ async function commandRun(args: readonly string[]): Promise<number> {
   if (instruction === null || (url === null && !freshRun)) {
     throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
   }
-  const directions = parsePositiveInt(flagValue(args, "--directions"), "--directions", 1, 4) ?? 1;
+  const directionsRaw = flagValue(args, "--directions");
+  const directions = directionsRaw === null || directionsRaw === "auto"
+    ? directionsRaw
+    : parsePositiveInt(directionsRaw, "--directions", 1, 8);
   const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
   const timeoutSec =
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
@@ -434,7 +450,7 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const body: Record<string, unknown> = {
     targetUrl: url ?? undefined,
     instruction,
-    directions,
+    directions: directions ?? undefined,
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     maxSteps: maxSteps ?? undefined,
     targetRoot,
@@ -568,7 +584,7 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions 1..4] [--max-steps 1..60] [--fast]
+      [--directions auto|1..8] [--max-steps 1..60] [--fast]
       [--target-root DIR] [--target-instance NAME]
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
       [--revision REF] [--base REF] [--mode ID]
