@@ -9,6 +9,7 @@ import type {
   EvalCase,
   EvalCategory,
   EvalDifficulty,
+  EvalRunMode,
   EvalVariant,
   EvalVariantResult,
 } from "./types.ts";
@@ -18,6 +19,7 @@ const USAGE = `bun run evals -- [options]
 
 Options:
   --tier smoke|full          Case tier (default smoke)
+  --mode discover|verify     Discovery (no claims) or verify mode (default discover)
   --variant both|clean|bug   Variant selection (default both)
   --category LIST            Comma-separated categories
   --difficulty LIST          Comma-separated easy|medium|hard|super-hard
@@ -30,6 +32,7 @@ Options:
 
 interface EvalOptions {
   readonly tier: "smoke" | "full";
+  readonly mode: EvalRunMode;
   readonly variant: "both" | EvalVariant;
   readonly categories: readonly EvalCategory[];
   readonly difficulties: readonly EvalDifficulty[];
@@ -65,6 +68,10 @@ function parseOptions(argv: readonly string[]): EvalOptions | null {
   if (tierRaw !== "smoke" && tierRaw !== "full") {
     throw new Error("--tier must be smoke or full");
   }
+  const modeRaw = flagValue(argv, "--mode") ?? "discover";
+  if (modeRaw !== "discover" && modeRaw !== "verify") {
+    throw new Error("--mode must be discover or verify");
+  }
   const variantRaw = flagValue(argv, "--variant") ?? "both";
   if (variantRaw !== "both" && variantRaw !== "clean" && variantRaw !== "bug") {
     throw new Error("--variant must be both, clean or bug");
@@ -87,6 +94,7 @@ function parseOptions(argv: readonly string[]): EvalOptions | null {
   }
   return {
     tier: tierRaw,
+    mode: modeRaw,
     variant: variantRaw,
     categories,
     difficulties,
@@ -133,7 +141,11 @@ function reportPath(options: EvalOptions): string {
     return resolve(options.report);
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return resolve(import.meta.dir, "reports", `${options.tier}-${stamp}.json`);
+  return resolve(
+    import.meta.dir,
+    "reports",
+    `${options.tier}-${options.mode}-${stamp}.json`,
+  );
 }
 
 function progress(result: EvalVariantResult): void {
@@ -163,7 +175,13 @@ async function main(argv: readonly string[]): Promise<number> {
   try {
     for (const item of cases) {
       for (const variant of variants) {
-        const result = await runVariant(server, item, variant, options.keepWork);
+        const result = await runVariant(
+          server,
+          item,
+          variant,
+          options.mode,
+          options.keepWork,
+        );
         results.push(result);
         progress(result);
       }
@@ -185,6 +203,7 @@ async function main(argv: readonly string[]): Promise<number> {
     commit: commitSha(),
     model: server.model,
     tier,
+    mode: options.mode,
   });
   const output = reportPath(options);
   mkdirSync(dirname(output), { recursive: true });

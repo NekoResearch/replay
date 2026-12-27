@@ -1,6 +1,7 @@
 import { assert } from "../src/manifest.ts";
 import type {
   EvalReport,
+  EvalRunMode,
   EvalSummary,
   EvalVariantResult,
 } from "./types.ts";
@@ -49,6 +50,7 @@ export function buildReport(
     readonly commit: string;
     readonly model: string | null;
     readonly tier: EvalReport["tier"];
+    readonly mode: EvalRunMode;
   },
 ): EvalReport {
   assert(results.length >= 0, "eval results must be bounded");
@@ -58,6 +60,7 @@ export function buildReport(
     commit: meta.commit,
     model: meta.model,
     tier: meta.tier,
+    mode: meta.mode,
     results,
     summary: summarize(results),
     byCategory: byGroup(results, (result) => result.category),
@@ -82,7 +85,8 @@ function table(rows: readonly string[]): string {
 export function formatReport(report: EvalReport): string {
   const lines: string[] = [];
   lines.push(
-    `Replay evals (${report.tier}) commit=${report.commit} model=${report.model ?? "unknown"}`,
+    `Replay evals (${report.mode}/${report.tier}) commit=${report.commit} ` +
+      `model=${report.model ?? "unknown"}`,
   );
   lines.push(
     `total=${report.summary.passed}/${report.summary.total} ` +

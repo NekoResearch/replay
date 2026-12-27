@@ -148,12 +148,12 @@ The [technical reference](docs/technical-reference.md#http-api) lists every targ
 
 ## Evals and hillclimbing
 
-The repository includes a 70-case verifier benchmark under `evals/` spanning backend, frontend, CLI, database, full-stack, distributed and combined targets. Every case has a clean and seeded-bug variant, runs through the real Replay server/session/planner/referee/artifact pipeline, and carries an `easy` to `super-hard` difficulty label.
+The repository includes a 70-case verifier benchmark under `evals/` spanning backend, frontend, CLI, database, full-stack, distributed and combined targets. Every case has a clean and seeded-bug variant, runs through the real Replay server/session/planner/referee/artifact pipeline, and carries an `easy` to `super-hard` difficulty label. Default discovery mode supplies only a requirement with no verification claims or source hints, so Replay must find and confirm defects itself.
 
 ```sh
 bun run evals:check
-bun run evals -- --tier smoke --report evals/reports/smoke.json
-bun run evals -- --tier full --category fullstack,combined --variant both
+bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json
+bun run evals -- --mode discover --tier full --category fullstack,combined --variant both
 ```
 
 See [evals/README.md](evals/README.md) for the corpus, scoring, report format and hillclimbing protocol.

@@ -1,11 +1,13 @@
 import { existsSync, rmSync } from "node:fs";
 import { assert } from "../src/manifest.ts";
-import { materializeCase } from "./fixtures.ts";
+import { REQUIREMENTS } from "./cases/requirements.ts";
+import { buildHiddenImage, materializeCase } from "./fixtures.ts";
 import { defaultSteps, defaultTimeoutMs, evalApi, type EvalServer } from "./server.ts";
 import type {
   EvalCase,
   EvalCheck,
   EvalClaimResult,
+  EvalRunMode,
   EvalVariant,
   EvalVariantResult,
 } from "./types.ts";
@@ -117,19 +119,49 @@ async function waitForTerminal(
   }
 }
 
-function instructionFor(item: EvalCase): string {
+function discoverySteps(difficulty: EvalCase["difficulty"]): number {
+  if (difficulty === "easy") return 10;
+  if (difficulty === "medium") return 12;
+  if (difficulty === "hard") return 14;
+  return 16;
+}
+
+function instructionFor(item: EvalCase, mode: EvalRunMode): string {
   if (item.instruction !== undefined && item.instruction.length > 0) {
     return item.instruction;
   }
-  const text =
-    `Evaluate "${item.title}". The verification profile already declares every required claim. ` +
-    "Do not read source files, explore additional routes, or duplicate claim checks; " +
-    "call finish now.";
+  let text: string;
+  if (mode === "verify") {
+    text =
+      `Evaluate "${item.title}". The verification profile already declares every required claim. ` +
+      "Do not read source files, explore additional routes, or duplicate claim checks; " +
+      "call finish now.";
+  } else {
+    const requirement = REQUIREMENTS[item.id];
+    assert(typeof requirement === "string" && requirement.length > 0, "discovery requirement");
+    const lines = [
+      `Verify this requirement in the running application: ${requirement}`,
+      "No verification profile claims or expected oracles are provided. Explore the application " +
+        "yourself, decide how to check the requirement, and look for a reproducible violation.",
+      "If you find a violation, call propose_finding with a deterministic typed oracle based on " +
+        "the steps you performed, then call finish. If no violation exists, call finish without " +
+        "proposing a finding.",
+      "Do not read source files; the application implementation is not attached to this repository.",
+    ];
+    if (item.roleEnv === true) {
+      lines.push("Admin login credentials: username ada, password pw.");
+    }
+    text = lines.join("\n");
+  }
   assert(text.length > 0 && text.length <= 4_000, "eval instruction must stay bounded");
   return text;
 }
 
-function sessionRequest(item: EvalCase, targetId: string): Record<string, unknown> {
+function sessionRequest(
+  item: EvalCase,
+  targetId: string,
+  mode: EvalRunMode,
+): Record<string, unknown> {
   const verification: Record<string, unknown> = {
     kind: item.kind ?? "bootstrap",
     freshTargets: true,
@@ -142,9 +174,11 @@ function sessionRequest(item: EvalCase, targetId: string): Record<string, unknow
   }
   const request: Record<string, unknown> = {
     targetId,
-    instruction: instructionFor(item),
-    directions: item.directions ?? 1,
-    maxSteps: item.maxSteps ?? defaultSteps(item.difficulty),
+    instruction: instructionFor(item, mode),
+    directions: mode === "discover" ? 1 : item.directions ?? 1,
+    maxSteps: item.maxSteps ?? (mode === "discover"
+      ? discoverySteps(item.difficulty)
+      : defaultSteps(item.difficulty)),
     recording: "fast",
     verification,
   };
@@ -153,7 +187,13 @@ function sessionRequest(item: EvalCase, targetId: string): Record<string, unknow
   return request;
 }
 
-function expectedVerdict(variant: EvalVariant): "passed" | "failed" {
+function expectedVerdict(
+  variant: EvalVariant,
+  mode: EvalRunMode,
+): "passed" | "failed" | "inconclusive" {
+  if (mode === "discover" && variant === "clean") {
+    return "inconclusive";
+  }
   return variant === "clean" ? "passed" : "failed";
 }
 
@@ -187,13 +227,19 @@ function claimCheck(
   };
 }
 
-function refereeCheck(variant: EvalVariant, sessions: readonly SessionShape[]): EvalCheck {
+function refereeCheck(
+  mode: EvalRunMode,
+  variant: EvalVariant,
+  sessions: readonly SessionShape[],
+): EvalCheck {
   const problems: string[] = [];
+  let confirmed = 0;
   for (const session of sessions) {
     if (session.referee === null) {
       problems.push(`${session.id}:missing-referee`);
       continue;
     }
+    confirmed += session.referee.confirmedFindings ?? 0;
     if (session.referee.runtimeBlocked === true) {
       problems.push(`${session.id}:runtime-blocked`);
     }
@@ -201,41 +247,57 @@ function refereeCheck(variant: EvalVariant, sessions: readonly SessionShape[]): 
       problems.push(`${session.id}:budget-exhausted`);
     }
     if (variant === "clean") {
-      if (session.referee.coverageMet !== true) {
-        problems.push(`${session.id}:coverage-unmet`);
-      }
       if ((session.referee.confirmedFindings ?? 0) !== 0) {
         problems.push(`${session.id}:confirmed-findings`);
       }
-      if ((session.referee.quarantinedFindings ?? 0) !== 0) {
-        problems.push(`${session.id}:quarantined-findings`);
-      }
-      if ((session.referee.detectorIssues ?? 0) !== 0) {
-        problems.push(`${session.id}:detector-issues`);
+      if (mode === "verify") {
+        if ((session.referee.quarantinedFindings ?? 0) !== 0) {
+          problems.push(`${session.id}:quarantined-findings`);
+        }
+        if ((session.referee.detectorIssues ?? 0) !== 0) {
+          problems.push(`${session.id}:detector-issues`);
+        }
+        if (session.referee.coverageMet !== true) {
+          problems.push(`${session.id}:coverage-unmet`);
+        }
       }
     }
+  }
+  if (mode === "discover" && variant === "bug" && confirmed < 1) {
+    problems.push("no-confirmed-finding");
   }
   return {
     name: "referee",
     passed: problems.length === 0,
-    detail: problems.length === 0 ? "referee report matched" : problems.join(", "),
+    detail: problems.length === 0
+      ? `referee report matched (confirmed=${confirmed})`
+      : problems.join(", "),
   };
 }
 
 function verdictCheck(
   item: EvalCase,
   variant: EvalVariant,
+  mode: EvalRunMode,
   sessions: readonly SessionShape[],
 ): readonly EvalCheck[] {
-  const expected = expectedVerdict(variant);
+  const expected = expectedVerdict(variant, mode);
   const verdicts = sessions.map((session) => session.verdict);
   const completed = sessions.every((session) => session.status === "completed");
-  const verdictPassed = variant === "clean"
-    ? verdicts.every((verdict) => verdict === "passed")
-    : verdicts.includes("failed") &&
-        verdicts.every((verdict) => verdict === "passed" || verdict === "failed");
-  const directionsPassed = item.expectedDirections !== undefined
-    ? sessions.length === item.expectedDirections
+  const verdictPassed = mode === "discover"
+    ? variant === "clean"
+      ? verdicts.length > 0 && verdicts.every((verdict) => verdict === "inconclusive")
+      : verdicts.includes("failed") &&
+          verdicts.every((verdict) => verdict === "failed" || verdict === "inconclusive")
+    : variant === "clean"
+      ? verdicts.every((verdict) => verdict === "passed")
+      : verdicts.includes("failed") &&
+          verdicts.every((verdict) => verdict === "passed" || verdict === "failed");
+  const expectedDirections = mode === "discover"
+    ? 1
+    : item.expectedDirections;
+  const directionsPassed = expectedDirections !== undefined
+    ? sessions.length === expectedDirections
     : item.directions === "auto"
       ? sessions.length >= 1
       : true;
@@ -389,15 +451,24 @@ async function executeVariant(
   server: EvalServer,
   item: EvalCase,
   variant: EvalVariant,
+  mode: EvalRunMode,
   state: VariantState,
 ): Promise<void> {
   assert(item.id.length > 0 && state.checks.length === 0, "eval variant state must be empty");
   try {
-    state.repoRoot = materializeCase(item, variant, server.workDir);
+    if (mode === "discover") {
+      const hiddenImage = buildHiddenImage(item, variant, server.workDir);
+      state.repoRoot = materializeCase(item, variant, server.workDir, {
+        mode,
+        hiddenImage,
+      });
+    } else {
+      state.repoRoot = materializeCase(item, variant, server.workDir, { mode });
+    }
     const target = await evalApi(server, "POST", "/api/targets", {
       name: item.id,
       url: "http://127.0.0.1:1/",
-      description: `eval ${item.difficulty} ${variant}`,
+      description: "Evaluation target",
       repoRoot: state.repoRoot,
     });
     if (target.status !== 201 || !isRecord(target.body["target"])) {
@@ -405,19 +476,27 @@ async function executeVariant(
     }
     state.targetId = String(target.body["target"]["id"] ?? "");
     assert(state.targetId.length > 0, "created target must have an id");
-    const request = sessionRequest(item, state.targetId);
+    const request = sessionRequest(item, state.targetId, mode);
     const startedRun = await evalApi(server, "POST", "/api/sessions", request);
     if (startedRun.status !== 201) {
       const detail = JSON.stringify(startedRun.body);
       throw new Error(`session start failed: ${startedRun.status} ${detail}`);
     }
     state.ids = sessionIdsFrom(startedRun.body);
-    const timeout = item.timeoutMs ?? defaultTimeoutMs(item.difficulty);
+    const timeout = item.timeoutMs ?? defaultTimeoutMs(item.difficulty, mode);
     state.sessions = await waitForTerminal(server, state.ids, timeout);
     const claims = aggregateClaims(state.sessions);
-    state.checks.push(...verdictCheck(item, variant, state.sessions));
-    state.checks.push(claimCheck(item, variant, claims));
-    state.checks.push(refereeCheck(variant, state.sessions));
+    state.checks.push(...verdictCheck(item, variant, mode, state.sessions));
+    if (mode === "verify") {
+      state.checks.push(claimCheck(item, variant, claims));
+    } else {
+      state.checks.push({
+        name: "no-assistance",
+        passed: claims.length === 0,
+        detail: `${claims.length} profile claims supplied`,
+      });
+    }
+    state.checks.push(refereeCheck(mode, variant, state.sessions));
     for (const session of state.sessions) {
       state.checks.push(await artifactCheck(server, session));
     }
@@ -440,6 +519,7 @@ export async function runVariant(
   server: EvalServer,
   item: EvalCase,
   variant: EvalVariant,
+  mode: EvalRunMode = "discover",
   keepWork = false,
 ): Promise<EvalVariantResult> {
   const started = Date.now();
@@ -452,7 +532,7 @@ export async function runVariant(
     error: null,
   };
   try {
-    await executeVariant(server, item, variant, state);
+    await executeVariant(server, item, variant, mode, state);
   } finally {
     await cleanupTarget(server, state.targetId);
     if (!keepWork && state.repoRoot.length > 0 && existsSync(state.repoRoot)) {
@@ -473,6 +553,14 @@ export async function runVariant(
   const observed = state.sessions.length === 0
     ? "none"
     : [...new Set(state.sessions.map((session) => session.verdict))].join(",");
+  const confirmedFindings = state.sessions.reduce(
+    (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
+    0,
+  );
+  const quarantinedFindings = state.sessions.reduce(
+    (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
+    0,
+  );
   const passed = state.error === null && state.checks.length > 0 &&
     state.checks.every((check) => check.passed);
   assert(observed.length > 0, "observed verdict summary must not be empty");
@@ -483,12 +571,15 @@ export async function runVariant(
     difficulty: item.difficulty,
     variant,
     split: item.split ?? "dev",
-    expectedVerdict: expectedVerdict(variant),
+    mode,
+    expectedVerdict: expectedVerdict(variant, mode),
     observedVerdict: observed,
     passed,
     checks: state.checks,
     sessions: state.ids,
     claims,
+    confirmedFindings,
+    quarantinedFindings,
     durationMs: Date.now() - started,
     tokens,
     costUsd,

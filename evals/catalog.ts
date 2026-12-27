@@ -7,6 +7,7 @@ import { DATABASE_CASES } from "./cases/database.ts";
 import { FULLSTACK_CASES } from "./cases/fullstack.ts";
 import { DISTRIBUTED_CASES } from "./cases/distributed.ts";
 import { COMBINED_CASES } from "./cases/combined.ts";
+import { REQUIREMENTS } from "./cases/requirements.ts";
 
 export const EVAL_VERSION = 1;
 export const EVAL_CATEGORIES: readonly EvalCategory[] = [

@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assert } from "../src/manifest.ts";
-import type { EvalCase, EvalClaim, EvalFaultRule, EvalVariant } from "./types.ts";
+import type {
+  EvalCase,
+  EvalClaim,
+  EvalFaultRule,
+  EvalRunMode,
+  EvalVariant,
+} from "./types.ts";
 
 const FIXTURE_DIR = join(import.meta.dir, "fixtures");
 const FIXTURE_FILES = [
@@ -51,12 +58,19 @@ function rawClaim(claim: EvalClaim): Record<string, unknown> {
   return raw;
 }
 
-export function buildProfile(item: EvalCase, variant: EvalVariant): Record<string, unknown> {
-  assert(item.claims.length >= 1, "eval case needs claims");
+export function buildProfile(
+  item: EvalCase,
+  variant: EvalVariant,
+  mode: EvalRunMode = "verify",
+): Record<string, unknown> {
+  assert(mode === "verify" || mode === "discover", "profile needs a valid eval mode");
+  if (mode === "verify") {
+    assert(item.claims.length >= 1, "verify mode eval case needs claims");
+  }
   const profile: Record<string, unknown> = {
     version: 1,
     reset: { strategy: "fresh" },
-    claims: item.claims.map(rawClaim),
+    claims: mode === "discover" ? [] : item.claims.map(rawClaim),
   };
   if (item.shell === true) {
     profile["shell"] = {
@@ -133,7 +147,7 @@ export function manifestRaw(item: EvalCase): Record<string, unknown> {
   return raw;
 }
 
-function dockerfileText(): string {
+function visibleDockerfileText(): string {
   const lines = ["FROM python:3.13-bookworm", "WORKDIR /app"];
   for (const file of FIXTURE_FILES) {
     lines.push(`COPY .replay/target/${file} /app/${file}`);
@@ -144,33 +158,64 @@ function dockerfileText(): string {
   return `${lines.join("\n")}\n`;
 }
 
-function composeText(): string {
+function hiddenDockerfileText(): string {
+  const lines = ["FROM python:3.13-bookworm", "WORKDIR /app"];
+  for (const file of FIXTURE_FILES) {
+    lines.push(`COPY ${file} /app/${file}`);
+  }
+  lines.push("COPY scenario.json /app/scenario.json");
+  lines.push("COPY version.txt /app/version.txt");
+  lines.push('CMD ["python3", "/app/app.py"]');
+  return `${lines.join("\n")}\n`;
+}
+
+function discoveryDockerfileText(image: string): string {
+  assert(image.length > 0 && !image.includes("\n"), "hidden image tag must be valid");
   return [
+    `FROM ${image}`,
+    "WORKDIR /app",
+    "COPY .replay/target/version.txt /app/version.txt",
+    "",
+  ].join("\n");
+}
+
+function composeText(hiddenImage: string | null): string {
+  const serviceImage = (command: string, extra: readonly string[]): string[] => {
+    if (hiddenImage !== null) {
+      return [`    image: ${hiddenImage}`, ...extra];
+    }
+    return [
+      "    build:",
+      '      context: "../.."',
+      '      dockerfile: ".replay/target/Dockerfile"',
+      ...extra,
+    ];
+  };
+  const lines = [
     "services:",
     "  api:",
-    "    build:",
-    '      context: "../.."',
-    '      dockerfile: ".replay/target/Dockerfile"',
-    '    command: ["python3", "/app/app.py"]',
-    "    environment:",
-    "      REDIS_HOST: redis",
-    "    depends_on:",
-    "      - redis",
-    "    ports:",
-    '      - "127.0.0.1:${TARGET_ENTRY_PORT}:8080"',
+    ...serviceImage("api", [
+      '    command: ["python3", "/app/app.py"]',
+      "    environment:",
+      "      REDIS_HOST: redis",
+      "    depends_on:",
+      "      - redis",
+      "    ports:",
+      '      - "127.0.0.1:${TARGET_ENTRY_PORT}:8080"',
+    ]),
     "  worker:",
-    "    build:",
-    '      context: "../.."',
-    '      dockerfile: ".replay/target/Dockerfile"',
-    '    command: ["python3", "/app/worker.py"]',
-    "    environment:",
-    "      REDIS_HOST: redis",
-    "    depends_on:",
-    "      - redis",
+    ...serviceImage("worker", [
+      '    command: ["python3", "/app/worker.py"]',
+      "    environment:",
+      "      REDIS_HOST: redis",
+      "    depends_on:",
+      "      - redis",
+    ]),
     "  redis:",
     "    image: redis:7-alpine",
     "",
-  ].join("\n");
+  ];
+  return lines.join("\n");
 }
 
 function runGit(root: string, args: readonly string[]): void {
@@ -190,32 +235,94 @@ function initRepo(root: string, version: string, differential: boolean): void {
   runGit(root, ["commit", "-qm", differential ? "eval base" : "eval fixture"]);
 }
 
-export function materializeCase(
+function fixtureDigest(item: EvalCase, variant: EvalVariant): string {
+  const hash = createHash("sha256");
+  hash.update(item.id);
+  hash.update(item.scenario);
+  hash.update(variant);
+  for (const file of FIXTURE_FILES) {
+    hash.update(readFileSync(join(FIXTURE_DIR, file), "utf8"));
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+export function buildHiddenImage(
   item: EvalCase,
   variant: EvalVariant,
   workDir: string,
 ): string {
+  assert(item.id.length > 0 && workDir.length > 0, "hidden image needs case and work dir");
+  const digest = fixtureDigest(item, variant);
+  const tag = `replay-eval-hidden:${digest}`;
+  const inspect = Bun.spawnSync(["docker", "image", "inspect", tag], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  if (inspect.exitCode === 0) {
+    return tag;
+  }
+  const contextDir = join(workDir, "hidden", digest);
+  mkdirSync(contextDir, { recursive: true });
+  for (const file of FIXTURE_FILES) {
+    writeFile(contextDir, file, readFileSync(join(FIXTURE_DIR, file), "utf8"));
+  }
+  writeFile(
+    contextDir,
+    "scenario.json",
+    `${JSON.stringify({ scenario: item.scenario, bug: variant === "bug", caseId: item.id })}\n`,
+  );
+  writeFile(contextDir, "version.txt", "v1\n");
+  writeFile(contextDir, "Dockerfile", hiddenDockerfileText());
+  const built = Bun.spawnSync(["docker", "build", "--quiet", "-t", tag, contextDir], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  assert(
+    built.exitCode === 0,
+    `hidden fixture image build failed: ${built.stderr.toString().slice(0, 500)}`,
+  );
+  return tag;
+}
+
+export interface MaterializeOptions {
+  readonly mode?: EvalRunMode;
+  readonly hiddenImage?: string | null;
+}
+
+export function materializeCase(
+  item: EvalCase,
+  variant: EvalVariant,
+  workDir: string,
+  options: MaterializeOptions = {},
+): string {
   assert(item.id.length > 0 && workDir.length > 0, "eval materialize needs case and work dir");
+  const mode = options.mode ?? "verify";
   const root = join(workDir, `${item.id}-${variant}`);
   if (existsSync(root)) {
     rmSync(root, { recursive: true, force: true });
   }
   mkdirSync(join(root, ".replay", "target"), { recursive: true });
-  for (const file of FIXTURE_FILES) {
-    const source = readFileSync(join(FIXTURE_DIR, file), "utf8");
-    writeFile(root, `.replay/target/${file}`, source);
+  if (mode === "verify") {
+    for (const file of FIXTURE_FILES) {
+      const source = readFileSync(join(FIXTURE_DIR, file), "utf8");
+      writeFile(root, `.replay/target/${file}`, source);
+    }
+    const scenario = { scenario: item.scenario, bug: variant === "bug", caseId: item.id };
+    writeFile(root, ".replay/target/scenario.json", `${JSON.stringify(scenario, null, 2)}\n`);
+    writeFile(root, ".replay/target/Dockerfile", visibleDockerfileText());
+  } else {
+    const image = options.hiddenImage;
+    assert(typeof image === "string" && image.length > 0, "discovery needs a hidden image");
+    writeFile(root, ".replay/target/Dockerfile", discoveryDockerfileText(image));
   }
-  const scenario = {
-    scenario: item.scenario,
-    bug: variant === "bug",
-    caseId: item.id,
-  };
-  writeFile(root, ".replay/target/scenario.json", `${JSON.stringify(scenario, null, 2)}\n`);
-  const profileText = `${JSON.stringify(buildProfile(item, variant), null, 2)}\n`;
+  const profileText = `${JSON.stringify(buildProfile(item, variant, mode), null, 2)}\n`;
   writeFile(root, ".replay/target/verify.json", profileText);
-  writeFile(root, ".replay/target/Dockerfile", dockerfileText());
   if (item.compose === true) {
-    writeFile(root, ".replay/target/compose.yaml", composeText());
+    writeFile(
+      root,
+      ".replay/target/compose.yaml",
+      composeText(mode === "discover" ? options.hiddenImage ?? null : null),
+    );
   }
   writeFile(root, ".replay/target.json", `${JSON.stringify(manifestRaw(item), null, 2)}\n`);
   const baseVersion = "v1";

@@ -10,6 +10,7 @@ export type EvalCategory =
 export type EvalDifficulty = "easy" | "medium" | "hard" | "super-hard";
 export type EvalVariant = "clean" | "bug";
 export type EvalSplit = "dev" | "holdout";
+export type EvalRunMode = "verify" | "discover";
 export type EvalVerificationKind = "bootstrap" | "commit" | "pr" | "explore";
 
 export interface EvalStep {
@@ -98,12 +99,15 @@ export interface EvalVariantResult {
   readonly difficulty: EvalDifficulty;
   readonly variant: EvalVariant;
   readonly split: EvalSplit;
-  readonly expectedVerdict: "passed" | "failed";
+  readonly mode: EvalRunMode;
+  readonly expectedVerdict: "passed" | "failed" | "inconclusive";
   readonly observedVerdict: string;
   readonly passed: boolean;
   readonly checks: readonly EvalCheck[];
   readonly sessions: readonly string[];
   readonly claims: readonly EvalClaimResult[];
+  readonly confirmedFindings: number;
+  readonly quarantinedFindings: number;
   readonly durationMs: number;
   readonly tokens: number;
   readonly costUsd: number | null;
@@ -129,6 +133,7 @@ export interface EvalReport {
   readonly commit: string;
   readonly model: string | null;
   readonly tier: "smoke" | "full" | "filtered";
+  readonly mode: EvalRunMode;
   readonly results: readonly EvalVariantResult[];
   readonly summary: EvalSummary;
   readonly byCategory: Readonly<Record<string, EvalSummary>>;

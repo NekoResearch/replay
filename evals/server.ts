@@ -222,7 +222,10 @@ export function defaultSteps(difficulty: EvalDifficulty): number {
   return 8;
 }
 
-export function defaultTimeoutMs(difficulty: EvalDifficulty): number {
+export function defaultTimeoutMs(difficulty: EvalDifficulty, mode = "verify"): number {
+  if (mode === "discover") {
+    return difficulty === "easy" || difficulty === "medium" ? 150_000 : 210_000;
+  }
   if (difficulty === "easy" || difficulty === "medium") return 180_000;
   return 240_000;
 }

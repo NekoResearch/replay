@@ -9,7 +9,8 @@ let checked = 0;
 for (const item of EVAL_CASES) {
   parseManifest(manifestRaw(item));
   for (const variant of ["clean", "bug"] as const) {
-    parseVerificationProfile(buildProfile(item, variant));
+    parseVerificationProfile(buildProfile(item, variant, "verify"));
+    parseVerificationProfile(buildProfile(item, variant, "discover"));
     checked += 1;
   }
 }

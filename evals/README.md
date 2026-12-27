@@ -13,7 +13,7 @@ category. Every case runs two variants:
 - `bug`: one or more seeded defects, expected verdict `failed`, and every claim
   in `expectedBugFailing` fails while the remaining claims pass
 
-That gives **140 standalone end-to-end runs**. Each category has at least two
+That gives **140 standalone end-to-end runs** per mode. Each category has at least two
 cases at every difficulty level: `easy`, `medium`, `hard` and `super-hard`.
 Fourteen cases (two per category) are marked `holdout`; smoke cases are always
 in the `dev` split.
@@ -30,10 +30,20 @@ in the `dev` split.
 | `distributed` | Docker Compose API + worker + Redis: async job, cache, heartbeat, dedupe, eventual consistency, retry/backoff, FIFO order, recovery |
 | `combined` | Snapshot, endpoint reset, proxy faults, named fault plans, auth roles, mode parity, base-vs-head differential, auto directions |
 
-Each case materializes a fresh repository with a target manifest, verification
-profile, deterministic application, and scenario/bug configuration. The bug
-variant changes application or infrastructure behavior, not the claims, so the
-same oracle must distinguish pass from fail.
+Each case materializes a fresh repository with a target manifest and a stub
+Docker/Compose definition. In default **discover** mode the deterministic
+application is built into a hidden local Docker image and is not present in the
+source repository; the verification profile contains no claims or expected
+oracles. The agent receives only a natural-language requirement and must
+explore the running application, choose its own steps and typed oracle, call
+`propose_finding`, and let the referee replay from fresh state. The bug variant
+changes runtime application behavior; clean and bug runs receive identical
+requirements and empty profiles.
+
+In optional `--mode verify` mode, the profile contains pre-authored claims and
+the application source is materialized normally. That mode measures referee
+and claim verification, while default discover mode measures Replay finding
+defects on its own without answer assistance.
 
 ## What runs
 
@@ -41,13 +51,17 @@ same oracle must distinguish pass from fail.
 and runs every selected variant through the product surface:
 
 1. `POST /api/targets` registers the materialized target repository.
-2. `POST /api/sessions` starts a fresh-target verification session with the
-   case's instruction, direction policy, max steps and verification options.
-3. Replay runs its real planner, fresh target build/boot, browser agent loop,
-   independent referee claim replay, evidence hashing and artifact writers.
-4. The runner verifies verdict, per-claim outcomes, referee report, plan/
-   scenario/report/coverage/states artifacts, artifact manifest and cleanup
-   (`instances=0`, `activeSessions=0`).
+2. In discover mode it builds the hidden runtime image from fixture files outside
+   the repo, emits a Dockerfile that only extends that image, and removes all
+   claims/oracles from `verify.json`.
+3. `POST /api/sessions` starts fresh-target verification with requirement-based
+   instruction, one discovery direction, action/timeout budgets and options.
+4. Replay runs its real planner, fresh target build/boot, browser/shell agent
+   loop, `propose_finding` submission, independent referee replay, evidence
+   hashing and artifact writers.
+5. The runner verifies verdict, claim/no-assistance state, referee finding
+   confirmation or clean non-confirmation, plan/scenario/report/coverage/states
+   artifacts, artifact manifest and cleanup (`instances=0`, `activeSessions=0`).
 5. The runner removes the target, any remaining instances and the fixture.
 
 For local development, fixtures can be kept with `--keep-work`.
@@ -58,10 +72,10 @@ For local development, fixtures can be kept with `--keep-work`.
 bun run evals:check
 
 # Smoke tier: 14 dev cases x clean+bug = 28 e2e runs
-bun run evals -- --tier smoke --report evals/reports/smoke.json
+bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json
 
 # Full corpus: 70 cases x clean+bug = 140 e2e runs
-bun run evals -- --tier full --report evals/reports/full.json
+bun run evals -- --mode discover --tier full --report evals/reports/full.json
 
 # Focused runs
 bun run evals -- --tier full --category backend,combined --difficulty super-hard
@@ -72,6 +86,7 @@ bun run evals -- --split dev --category fullstack --keep-work
 Options:
 
 - `--tier smoke|full`
+- `--mode discover|verify` (default `discover`; `discover` supplies no claims)
 - `--variant both|clean|bug`
 - `--category backend,frontend,cli,database,fullstack,distributed,combined`
 - `--difficulty easy,medium,hard,super-hard`

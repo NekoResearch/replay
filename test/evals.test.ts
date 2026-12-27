@@ -66,6 +66,30 @@ describe("eval fixtures", () => {
     });
     expect(log.stdout.toString().trim().split("\n").length).toBe(2);
   });
+
+  test("discovery fixtures omit claims and hidden app source", () => {
+    const item = EVAL_CASES.find((entry) => entry.id === "backend-ping");
+    expect(item).toBeDefined();
+    const root = materializeCase(item!, "bug", tempRoot, {
+      mode: "discover",
+      hiddenImage: "replay-eval-hidden:test",
+    });
+    const profileText = readFileSync(
+      join(root, ".replay", "target", "verify.json"),
+      "utf8",
+    );
+    const profile = JSON.parse(profileText) as { claims: unknown[] };
+    expect(profile.claims).toEqual([]);
+    expect(profileText.includes("http_status")).toBe(false);
+    expect(existsSync(join(root, ".replay", "target", "app.py"))).toBe(false);
+    expect(existsSync(join(root, ".replay", "target", "scenario.json"))).toBe(false);
+    const dockerfile = readFileSync(
+      join(root, ".replay", "target", "Dockerfile"),
+      "utf8",
+    );
+    expect(dockerfile.startsWith("FROM replay-eval-hidden:test")).toBe(true);
+    expect(dockerfile.includes("COPY .replay/target/version.txt")).toBe(true);
+  });
 });
 
 describe("eval report", () => {
@@ -77,12 +101,15 @@ describe("eval report", () => {
         difficulty: "easy",
         variant: "clean",
         split: "dev",
+        mode: "discover",
         expectedVerdict: "passed",
         observedVerdict: "passed",
         passed: true,
         checks: [{ name: "verdict", passed: true, detail: "ok" }],
         sessions: ["s-1"],
         claims: [],
+        confirmedFindings: 0,
+        quarantinedFindings: 0,
         durationMs: 1000,
         tokens: 100,
         costUsd: 0.01,
@@ -94,12 +121,15 @@ describe("eval report", () => {
         difficulty: "hard",
         variant: "bug",
         split: "holdout",
+        mode: "discover",
         expectedVerdict: "failed",
         observedVerdict: "passed",
         passed: false,
         checks: [{ name: "verdict", passed: false, detail: "expected failed" }],
         sessions: ["s-2"],
         claims: [],
+        confirmedFindings: 0,
+        quarantinedFindings: 0,
         durationMs: 3000,
         tokens: 200,
         costUsd: 0.02,
@@ -110,7 +140,9 @@ describe("eval report", () => {
       commit: "abc1234",
       model: "test/model",
       tier: "filtered",
+      mode: "discover",
     });
+    expect(report.mode).toBe("discover");
     expect(report.summary.passed).toBe(1);
     expect(report.summary.failed).toBe(1);
     expect(report.summary.passRate).toBe(0.5);
