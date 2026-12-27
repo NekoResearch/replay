@@ -230,10 +230,14 @@ Default listen address: `127.0.0.1:4174`.
 | `REPLAY_WEB_MODEL_CACHE_FILE` | `<data-root>/web-models-cache.json` | Provider model cache file. |
 | `REPLAY_WEB_MAX_ACTIVE` | `5` | Maximum active sessions. Range `1` to `12`. |
 | `REPLAY_FRESH_TARGETS_MAX` | `4` | Maximum concurrent fresh target instances across all sessions. Range `1` to `8`. |
+| `REPLAY_TARGET_RUNNER_URL` | unset | Optional remote target lifecycle runner base URL. When set, fresh verification provisions and releases instances through `POST /instances` and `DELETE /instances/:instance` with the same pool caps and revision/mode validation. |
+| `REPLAY_TARGET_RUNNER_TOKEN` | unset | Optional bearer token sent to the remote target lifecycle runner and never logged or stored in artifacts. |
 | `REPLAY_WEB_RUN_TIMEOUT_MS` | `900000` | Per-session agent timeout. Range `10000` to `3600000`. |
 | `REPLAY_WEB_URL` | `http://127.0.0.1:4174` | Server URL used by `replay` session commands. |
 
 `<data-root>` is `<repo>/data` in a source checkout and `~/.replay/data` in an installed package. In a source checkout, `startServer` creates a `Self host` target pointing at the running web app when the targets file does not exist. An existing targets file is never modified.
+
+The optional remote target lifecycle runner receives `POST /instances` with `{ sessionId, root, targetId, revision, modeId }` and must return a strict JSON binding `{ instance, entryUrl, mode, revision, imageId?, imageFingerprint? }` within the request timeout. Release sends `DELETE /instances/:instance`. Provision and release preserve the local pool cap, reject revision or mode mismatches, abort without leaking slots, clean partially created instances on failure and stay idempotent on release.
 
 ## Providers and model settings
 
@@ -316,7 +320,7 @@ If a session is active and the server has capacity, the response is immediate. S
 An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell`, `roles`, `reset`, `flows`, `gaps`, `faults`, `fault_plans` and `claims`. No secret values are allowed; roles reference server environment variable names only.
 
 - `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list. Shell commands always pass the profile allowlist, length, timeout and output bounds regardless of the shell driver.
-- `remote-http` shell driver sends `{ action: "exec", service, command, timeoutMs, outputCharsMax }` to `REPLAY_REMOTE_RUNNER_URL` and strictly parses a bounded JSON response `{ exitCode, stdout, stderr, timedOut, truncated }`. If set, `REPLAY_REMOTE_RUNNER_TOKEN` is sent as a bearer token and never logged or stored in artifacts. The default `target-exec` driver runs inside the selected target container or Compose service.
+- `remote-http` shell driver sends `{ action: "exec", service, command, timeoutMs, outputCharsMax }` to `REPLAY_REMOTE_RUNNER_URL` and strictly parses a bounded JSON response `{ exitCode, stdout, stderr, timedOut, truncated }`. If set, `REPLAY_REMOTE_RUNNER_TOKEN` is sent as a bearer token and never logged or stored in artifacts. The default `target-exec` driver runs inside the selected target container or Compose service. `REPLAY_FRESH_TARGETS_MAX` caps the remote lifecycle runner pool in the same way as local fresh targets.
 - `roles` is up to 16 objects with `id`, optional description, `username_env` and `password_env` pairs, and an optional `login` flow with an absolute `path`, bounded CSS `username_selector`, `password_selector`, `submit_selector` and optional `success_path`.
 - `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `role` referencing a declared role, optional `steps` and a typed `oracle`. Claims with a role authenticate from fresh state before steps; missing environment credentials or a failed login make the claim `blocked`, and credentials never enter artifacts or events.
 - `faults` is an optional ordered list of up to 16 deterministic browser fault rules. Each rule has `id`, a same-origin path `match` ending in `*` or exact, `action` (`abort`, `status` or `delay`), `count` 1 to 50, optional `status` 100 to 599 (default 503) and optional `delayMs` 10 to 5000 (default 500). Rules matching the same path fall through in order as their remaining counts expire. Injected requests emit a `fault` log event and do not affect other origins.

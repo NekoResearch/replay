@@ -30,6 +30,16 @@ export interface FreshTargetLease {
   release(): Promise<void>;
 }
 
+export interface FreshTargetProvisioner {
+  readonly activeTargets: number;
+  readonly maxTargets: number;
+  provision(
+    sessionId: string,
+    context: FreshVerificationContext,
+    signal?: AbortSignal,
+  ): Promise<FreshTargetLease>;
+}
+
 const GIT_TIMEOUT_MS = 5_000;
 const MAX_REVISION_CHARS = 100;
 const REVISION_PATTERN = /^[A-Za-z0-9._/@{}^~-]{1,100}$/;
@@ -297,7 +307,7 @@ function assertBinding(
   return binding;
 }
 
-export class FreshTargetOrchestrator {
+export class FreshTargetOrchestrator implements FreshTargetProvisioner {
   private readonly pool: FreshTargetPool;
   private readonly builds = new Map<string, Promise<BuildResult>>();
 

@@ -21,8 +21,10 @@ import {
   FreshTargetOrchestrator,
   resolveFreshVerificationContext,
   type FreshTargetLease,
+  type FreshTargetProvisioner,
   type FreshVerificationContext,
 } from "../verifier/orchestrator.ts";
+import { RemoteFreshTargetOrchestrator } from "../verifier/remote-runner.ts";
 import {
   parseVerificationRequest,
   VerificationRequestError,
@@ -218,7 +220,7 @@ function parseUsageEvent(data: Record<string, unknown>): SessionUsage {
 export interface SessionManagerOptions {
   readonly targets?: TargetStore;
   readonly catalog?: ModelCatalog;
-  readonly freshOrchestrator?: FreshTargetOrchestrator;
+  readonly freshOrchestrator?: FreshTargetProvisioner;
 }
 
 interface NormalizedStart {
@@ -720,7 +722,7 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly targets: TargetStore;
   private readonly catalog: ModelCatalog;
-  private readonly orchestrator: FreshTargetOrchestrator;
+  private readonly orchestrator: FreshTargetProvisioner;
   private readonly active = new Map<string, ActiveSession>();
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readonly freshContexts = new Map<string, FreshVerificationContext>();
@@ -729,7 +731,11 @@ export class SessionManager {
     this.store = store;
     this.targets = options.targets ?? new TargetStore();
     this.catalog = options.catalog ?? new ModelCatalog();
-    this.orchestrator = options.freshOrchestrator ?? new FreshTargetOrchestrator();
+    const runnerUrl = process.env["REPLAY_TARGET_RUNNER_URL"];
+    const remote = typeof runnerUrl === "string" && runnerUrl.length > 0
+      ? new RemoteFreshTargetOrchestrator({ endpoint: runnerUrl })
+      : null;
+    this.orchestrator = options.freshOrchestrator ?? remote ?? new FreshTargetOrchestrator();
   }
 
   subscribe(id: string, afterSeq: number, listener: EventListener): () => void {
