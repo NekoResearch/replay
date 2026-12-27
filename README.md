@@ -146,12 +146,25 @@ curl -sS -X POST http://127.0.0.1:4174/api/plans \
 
 The [technical reference](docs/technical-reference.md#http-api) lists every target, profile, plan, session, artifact and runtime endpoint.
 
+## Evals and hillclimbing
+
+The repository includes a 70-case verifier benchmark under `evals/` spanning backend, frontend, CLI, database, full-stack, distributed and combined targets. Every case has a clean and seeded-bug variant, runs through the real Replay server/session/planner/referee/artifact pipeline, and carries an `easy` to `super-hard` difficulty label.
+
+```sh
+bun run evals:check
+bun run evals -- --tier smoke --report evals/reports/smoke.json
+bun run evals -- --tier full --category fullstack,combined --variant both
+```
+
+See [evals/README.md](evals/README.md) for the corpus, scoring, report format and hillclimbing protocol.
+
 ## Documentation
 
 | Document | What it covers |
 | --- | --- |
 | [Architecture](docs/architecture.md) | How the target runtime, drivers, referee and web app fit together, and the trade-offs behind their design. |
 | [Technical reference](docs/technical-reference.md) | Manifest schema, verification profile, CLI commands, HTTP API, providers, storage and limits. |
+| [Evals](evals/README.md) | Verifier benchmark corpus, difficulty and splits, full-product e2e runner and hillclimbing protocol. |
 | [Verifier v2 design](docs/design/verifier-v2.md) | Diagnosis, proposed verifier architecture, limits, fault model and phased plan. |
 | [Target skill](skills/replay-target/SKILL.md) | How an agent analyzes a repository and authors a target. |
 | [Development](DEVELOPMENT.md) | Local setup, skill installation and checks. |

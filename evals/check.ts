@@ -1,0 +1,17 @@
+import { assert, parseManifest } from "../src/manifest.ts";
+import { parseVerificationProfile } from "../src/verifier/profile.ts";
+import { EVAL_CASES, validateCatalog } from "./catalog.ts";
+import { buildProfile, manifestRaw } from "./fixtures.ts";
+
+validateCatalog(EVAL_CASES);
+assert(EVAL_CASES.length === 70, "eval catalog must contain seventy cases");
+let checked = 0;
+for (const item of EVAL_CASES) {
+  parseManifest(manifestRaw(item));
+  for (const variant of ["clean", "bug"] as const) {
+    parseVerificationProfile(buildProfile(item, variant));
+    checked += 1;
+  }
+}
+assert(checked === 140, "every eval case needs clean and bug profiles");
+process.stdout.write(`eval catalog valid: ${EVAL_CASES.length} cases, ${checked} profiles\n`);

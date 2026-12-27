@@ -11,3 +11,5 @@ data/
 workingdocs/
 launch/footage/
 launch/exports/
+evals/reports/
+__pycache__/
