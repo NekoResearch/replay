@@ -1,5 +1,12 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { assert } from "../manifest.ts";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
 import type { RoleLoginSpec } from "./contracts.ts";
@@ -682,6 +689,109 @@ export function faultRulesFor(
   }
   assert(rules.length <= FAULT_PLAN_RULES_MAX, "selected fault plan must stay bounded");
   return rules;
+}
+
+function rawFaultRule(rule: FaultRule): Record<string, unknown> {
+  const raw: Record<string, unknown> = {
+    id: rule.id,
+    match: rule.match,
+    action: rule.action,
+    count: rule.count,
+    status: rule.status,
+    delayMs: rule.delayMs,
+  };
+  if (rule.method !== undefined && rule.method !== null) {
+    raw["method"] = rule.method;
+  }
+  return raw;
+}
+
+function rawProfile(profile: VerificationProfile): Record<string, unknown> {
+  assert(profile.version === 1, "profile serialization needs version 1");
+  const shell: Record<string, unknown> = { enabled: profile.shell.enabled };
+  if (profile.shell.defaultService !== null) {
+    shell["defaultService"] = profile.shell.defaultService;
+  }
+  if (profile.shell.allowedServices.length > 0) {
+    shell["allowedServices"] = [...profile.shell.allowedServices];
+  }
+  const roles = profile.roles.map((role) => {
+    const raw: Record<string, unknown> = { id: role.id };
+    if (role.description !== null) raw["description"] = role.description;
+    if (role.usernameEnv !== null) raw["username_env"] = role.usernameEnv;
+    if (role.passwordEnv !== null) raw["password_env"] = role.passwordEnv;
+    if (role.login !== null) {
+      raw["login"] = {
+        path: role.login.path,
+        username_selector: role.login.usernameSelector,
+        password_selector: role.login.passwordSelector,
+        submit_selector: role.login.submitSelector,
+        ...(role.login.successPath === null ? {} : { success_path: role.login.successPath }),
+      };
+    }
+    return raw;
+  });
+  const claims = profile.claims.map((claim) => {
+    const raw: Record<string, unknown> = {
+      id: claim.id,
+      title: claim.title,
+      required: claim.required,
+      steps: claim.steps.map((step) => ({
+        ...step,
+        args: { ...step.args },
+        evidence: [...step.evidence],
+      })),
+      oracle: claim.oracle,
+    };
+    if (claim.role !== null) raw["role"] = claim.role;
+    return raw;
+  });
+  const reset = profile.reset.strategy === "endpoint"
+    ? { strategy: "endpoint", path: profile.reset.path, method: profile.reset.method }
+    : { strategy: profile.reset.strategy };
+  const faultPlans: Record<string, unknown> = {};
+  for (const [name, rules] of Object.entries(profile.faultPlans)) {
+    faultPlans[name] = rules.map(rawFaultRule);
+  }
+  return {
+    version: 1,
+    shell,
+    roles,
+    reset,
+    flows: [...profile.flows],
+    gaps: [...profile.gaps],
+    faults: profile.faults.map(rawFaultRule),
+    proxy_faults: profile.proxyFaults.map(rawFaultRule),
+    fault_plans: faultPlans,
+    claims,
+  };
+}
+
+export function serializeVerificationProfile(profile: VerificationProfile): string {
+  const raw = rawProfile(profile);
+  const reparsed = parseVerificationProfile(raw);
+  assert(reparsed.version === 1, "serialized profile must round-trip version");
+  const text = `${JSON.stringify(raw, null, 2)}\n`;
+  assert(Buffer.byteLength(text, "utf8") <= MAX_PROFILE_BYTES, "profile output must stay bounded");
+  assert(text.endsWith("\n"), "profile output must end with newline");
+  return text;
+}
+
+export function writeVerificationProfile(
+  root: string,
+  raw: unknown,
+): VerificationProfile {
+  assert(root.length > 0, "profile write root must not be empty");
+  const profile = parseVerificationProfile(raw);
+  const text = serializeVerificationProfile(profile);
+  const file = verificationProfilePath(root);
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, text, "utf8");
+  renameSync(tmp, file);
+  assert(existsSync(file), "verification profile must exist after write");
+  assert(statSync(file).size <= MAX_PROFILE_BYTES, "written profile must stay bounded");
+  return profile;
 }
 
 export function shellServiceAllowed(profile: VerificationProfile, service: string): boolean {

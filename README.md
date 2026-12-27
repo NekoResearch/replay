@@ -113,6 +113,8 @@ Browser runs need Chromium. When it is missing, `replay run` checks server healt
 
 ## Drive Replay from a coding agent
 
+The HTTP API is the complete orchestration surface. Any coding agent or client can connect to `REPLAY_WEB_URL`, manage targets, read or write profiles and regressions, preview plans, start and control sessions, stream events, download artifacts and drive target runtime lifecycle operations. The Web UI and `replay` session commands are clients over that API. Set `REPLAY_API_TOKEN` on the server to require `Authorization: Bearer <token>` on every `/api/*` route.
+
 The session commands call the same HTTP API on `REPLAY_WEB_URL`:
 
 ```sh
@@ -132,6 +134,17 @@ replay health
 ```
 
 Use `--fast` to skip video and trace encoding. Use `--target-root DIR --target-instance NAME` to attach target telemetry to a shared-URL session. Fresh verification flags include `--kind bootstrap|commit|pr|explore`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium|firefox|webkit` and `--shell|--no-shell`. `REPLAY_WEB_URL` overrides the server URL (default `http://127.0.0.1:4174`).
+
+Preview the planner and write a profile directly over HTTP when building a custom client:
+
+```sh
+curl -sS http://127.0.0.1:4174/api/targets/$TARGET_ID/profile
+curl -sS -X POST http://127.0.0.1:4174/api/plans \
+  -H 'content-type: application/json' \
+  -d '{"targetId":"'$TARGET_ID'","verification":{"kind":"commit","freshTargets":true},"directions":"auto"}'
+```
+
+The [technical reference](docs/technical-reference.md#http-api) lists every target, profile, plan, session, artifact and runtime endpoint.
 
 ## Documentation
 

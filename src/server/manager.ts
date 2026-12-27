@@ -891,6 +891,42 @@ export class SessionManager {
     };
   }
 
+  async plan(raw: Partial<StartSessionRequest>): Promise<{
+    readonly plan: VerificationPlan;
+    readonly source: SourceContext | null;
+    readonly verification: NormalizedVerification | null;
+    readonly targetRoot: string | null;
+    readonly targetInstance: string | null;
+  }> {
+    assert(raw !== null && typeof raw === "object", "plan request must be an object");
+    const planRaw = raw.instruction === undefined || raw.instruction === null
+      ? { ...raw, instruction: "Plan preview" }
+      : raw;
+    const input = normalizeInput(planRaw, this.targets);
+    const freshContext = await resolveStartFreshContext(input);
+    const storedVerification = normalizeVerificationRecord(input.verification, freshContext);
+    const source = await loadSourceContext(input.repoRoot);
+    const profile = readProfileForStart(input.targetRoot);
+    const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
+    const plan = buildStartPlan({
+      input,
+      storedVerification,
+      freshContext,
+      source,
+      profile,
+      regressions,
+      activeCount: this.active.size,
+    });
+    assert(plan.directions.length >= 1, "plan preview needs at least one direction");
+    return {
+      plan,
+      source,
+      verification: storedVerification,
+      targetRoot: input.targetRoot,
+      targetInstance: input.targetInstance,
+    };
+  }
+
   list(): SessionRecord[] {
     const sessions = this.store.list();
     assert(sessions.length <= 100, "listed sessions must stay bounded");

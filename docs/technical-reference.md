@@ -235,6 +235,7 @@ Default listen address: `127.0.0.1:4174`.
 | `REPLAY_TARGET_RUNNER_TOKEN` | unset | Optional bearer token sent to the remote target lifecycle runner and never logged or stored in artifacts. |
 | `REPLAY_WEB_RUN_TIMEOUT_MS` | `900000` | Per-session agent timeout. Range `10000` to `3600000`. |
 | `REPLAY_WEB_URL` | `http://127.0.0.1:4174` | Server URL used by `replay` session commands. |
+| `REPLAY_API_TOKEN` | unset | Optional shared bearer token. When set, every `/api/*` route requires `Authorization: Bearer <token>` and returns `401` otherwise. Session CLI commands read the same variable. |
 
 `<data-root>` is `<repo>/data` in a source checkout and `~/.replay/data` in an installed package. In a source checkout, `startServer` creates a `Self host` target pointing at the running web app when the targets file does not exist. An existing targets file is never modified.
 
@@ -266,7 +267,7 @@ Browser runs require Chromium. The server resolves the expected executable with 
 
 ## HTTP API
 
-All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "error": string }` with a 4xx or 5xx status.
+All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "error": string }` with a 4xx or 5xx status. The API is the complete orchestration surface: clients can manage targets, read or write verification profiles and regressions, preview plans, start and control sessions, read events and artifacts, and drive target runtime lifecycle operations without the Web UI or CLI. When `REPLAY_API_TOKEN` is set, every `/api/*` route requires `Authorization: Bearer <token>`.
 
 | Method and path | Request | Response |
 | --- | --- | --- |
@@ -276,6 +277,19 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `GET /api/targets/:id` | | `{ target }`. |
 | `PATCH`, `PUT /api/targets/:id` | Partial `{ name, url, description, repoRoot }` | `{ target }`. |
 | `DELETE /api/targets/:id` | | `{ deleted: true }`. |
+| `GET /api/targets/:id/profile` | Optional `root` query | `{ profile }` from `.replay/target/verify.json`. |
+| `PUT`, `POST /api/targets/:id/profile` | Verification profile object; optional `root` query | `{ profile }` after validation and atomic write. |
+| `GET /api/targets/:id/regressions` | Optional `root` query | `{ regressions }` from the target's regression pack. |
+| `GET /api/targets/:id/runtime/instances` | Optional `root`, `name` query | `{ reports }` for target instances. |
+| `POST /api/targets/:id/runtime/build` | Optional `root` | `{ targetId, image, imageId, rev, buildMs }`. |
+| `POST /api/targets/:id/runtime/up` | Optional `root`; `{ name?, port?, mode?, skipBuild? }` | Instance state with `created`. |
+| `POST /api/targets/:id/runtime/down` | Optional `root`; `{ name?, all? }` | `{ destroyed }`. |
+| `POST /api/targets/:id/runtime/reset` | Optional `root`; `{ name? }` | Instance state with `resetMs`. |
+| `POST /api/targets/:id/runtime/verify` | Optional `root`; `{ mode? }` | Full build, boot, probe, reset and destroy report. |
+| `POST /api/targets/:id/runtime/exec` | Optional `root`; `{ name?, service?, command, timeoutMs?, outputCharsMax? }` | Bounded `{ code, stdout, stderr, timedOut, truncated, durationMs }`. |
+| `GET /api/targets/:id/runtime/logs` | Optional `root`, `name`, `service`, `tail` query | `{ text }`. |
+| `GET /api/targets/:id/runtime/telemetry` | Optional `root`, `name`, `service`, `kind`, `since`, `limit` query | Telemetry read result. |
+| `POST /api/plans` | Session request; `instruction` optional for preview | `{ plan, source, verification, targetRoot, targetInstance }`. Same validation and planner as session start, without creating sessions. |
 | `GET /api/models` | | `{ models, providers, defaultModel, error }`. |
 | `GET /api/settings` | | `{ settings }`. Public settings omit raw keys. |
 | `POST`, `PUT /api/settings` | `{ model }` | `{ settings }`. The model must be in the current catalog. |
@@ -289,6 +303,7 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `POST /api/sessions/:id/resume` | | `{ paused: boolean }`. Releases paused actions. |
 | `POST /api/sessions/:id/takeover` | `{ action, args? }` | Runs one audited browser action while paused; `409` when not paused or inactive. |
 | `GET /api/sessions/:id/events` | Header `Last-Event-ID` or query `after` | Server-Sent Events stream. |
+| `GET /api/sessions/:id/artifacts` | | `{ artifacts: [{ path, bytes, modifiedAt }] }`, bounded manifest. |
 | `GET /api/sessions/:id/artifacts/:path` | Relative path under the session artifacts directory | File response with a fixed content type. |
 
 Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL of at most 2,000 characters, `description` is at most 1,000 characters and is stored as `null` when empty. `repoRoot` is optional, must be an absolute path of at most 500 characters, and is stored as `null` when empty. Up to 500 targets are stored.

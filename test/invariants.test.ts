@@ -9,6 +9,9 @@ import {
 } from "../src/server/agent.ts";
 import type { BrowserSnapshot } from "../src/server/types.ts";
 import { BrowserDriver } from "../src/server/browser.ts";
+import { createHandler } from "../src/server/server.ts";
+import { SessionStore } from "../src/server/store.ts";
+import { TargetStore } from "../src/server/targets.ts";
 import { readManifest, targetPaths } from "../src/state.ts";
 import type { CaptureExecOptions, CaptureExecResult } from "../src/target.ts";
 import { makeCandidateInput, parseCandidateFinding } from "../src/verifier/findings.ts";
@@ -1832,5 +1835,211 @@ describe("INV-TAKEOVER-1 audited human takeover", () => {
     await browser.close();
     expect(currentState()).toBe("closed");
     expect(browser.lifecycleState()).toBe("closed");
+  });
+});
+
+interface ApiFixture {
+  readonly handler: (request: Request) => Promise<Response>;
+  readonly root: string;
+  readonly store: SessionStore;
+  readonly targets: TargetStore;
+}
+
+function makeApiFixture(): ApiFixture {
+  const root = mkdtempSync(join(tempRoot, "api-"));
+  mkdirSync(join(root, ".replay", "target"), { recursive: true });
+  writeFileSync(
+    join(root, ".replay", "target.json"),
+    JSON.stringify({
+      version: 1,
+      id: "api-invariant-fixture",
+      name: "API invariant fixture",
+      build: { kind: "dockerfile", dockerfile: ".replay/target/Dockerfile", context: "." },
+      entryPort: 8080,
+      health: { path: "/", expectStatus: 200 },
+    }),
+  );
+  writeFileSync(join(root, ".replay", "target", "Dockerfile"), "FROM scratch\n");
+  writeFileSync(
+    join(root, ".replay", "target", "verify.json"),
+    JSON.stringify({
+      version: 1,
+      claims: [
+        {
+          id: "claim-one",
+          title: "Claim one",
+          steps: [],
+          oracle: { kind: "text_present", text: "one" },
+        },
+        {
+          id: "claim-two",
+          title: "Claim two",
+          steps: [],
+          oracle: { kind: "text_present", text: "two" },
+        },
+      ],
+    }),
+  );
+  for (const args of [
+    ["init", "-q", "-b", "main"],
+    ["config", "user.email", "api@example.com"],
+    ["config", "user.name", "API Invariant"],
+    ["add", ".replay"],
+    ["commit", "-qm", "api fixture"],
+  ]) {
+    const result = Bun.spawnSync(["git", "-C", root, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    assert(result.exitCode === 0, `api fixture git step failed: ${args.join(" ")}`);
+  }
+  const targets = new TargetStore(join(root, "targets.json"));
+  const store = new SessionStore(join(root, "sessions"));
+  const handler = createHandler({ targets, store });
+  assert(root.length > 0 && handler !== undefined, "api fixture must be initialized");
+  return { handler, root, store, targets };
+}
+
+async function apiCall(
+  handler: (request: Request) => Promise<Response>,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  assert(method.length > 0 && path.startsWith("/api/"), "api call needs method and API path");
+  const init: RequestInit = { method };
+  if (body !== undefined) {
+    init.headers = { ...headers, "content-type": "application/json" };
+    init.body = JSON.stringify(body);
+  } else if (Object.keys(headers).length > 0) {
+    init.headers = headers;
+  }
+  const response = await handler(new Request(`http://127.0.0.1:4174${path}`, init));
+  const parsed = (await response.json()) as Record<string, unknown>;
+  assert(typeof parsed === "object" && parsed !== null, "api response must be an object");
+  return { status: response.status, body: parsed };
+}
+
+describe("INV-API-1 HTTP orchestration surface", () => {
+  test("routes profile, regressions, plan preview and runtime operations", async () => {
+    const { handler, root } = makeApiFixture();
+    const created = await apiCall(handler, "POST", "/api/targets", {
+      name: "API invariant target",
+      url: "http://127.0.0.1:50700/",
+      repoRoot: root,
+    });
+    expect(created.status).toBe(201);
+    const targetId = (created.body["target"] as { id: string }).id;
+    const profile = await apiCall(handler, "GET", `/api/targets/${targetId}/profile`);
+    expect(profile.status).toBe(200);
+    expect((profile.body["profile"] as { claims: unknown[] }).claims.length).toBe(2);
+    const rewritten = await apiCall(handler, "PUT", `/api/targets/${targetId}/profile`, {
+      version: 1,
+      claims: [
+        {
+          id: "claim-one",
+          title: "Claim one",
+          steps: [],
+          oracle: { kind: "text_present", text: "one" },
+        },
+        {
+          id: "claim-two",
+          title: "Claim two",
+          steps: [],
+          oracle: { kind: "text_present", text: "two" },
+        },
+      ],
+    });
+    expect(rewritten.status).toBe(200);
+    const regressions = await apiCall(handler, "GET", `/api/targets/${targetId}/regressions`);
+    expect(regressions.status).toBe(200);
+    expect(regressions.body["regressions"]).toEqual([]);
+    const planned = await apiCall(handler, "POST", "/api/plans", {
+      targetId,
+      directions: "auto",
+      verification: { kind: "bootstrap", freshTargets: true },
+    });
+    expect(planned.status).toBe(200);
+    const plan = planned.body["plan"] as { directions: Array<{ claimIds: string[] }> };
+    expect(plan.directions.flatMap((direction) => direction.claimIds).sort()).toEqual([
+      "claim-one",
+      "claim-two",
+    ]);
+    const badExec = await apiCall(handler, "POST", `/api/targets/${targetId}/runtime/exec`, {
+      command: [],
+    });
+    expect(badExec.status).toBe(400);
+    const badTelemetry = await apiCall(
+      handler,
+      "GET",
+      `/api/targets/${targetId}/runtime/telemetry?limit=0`,
+    );
+    expect(badTelemetry.status).toBe(400);
+    const telemetry = await apiCall(
+      handler,
+      "GET",
+      `/api/targets/${targetId}/runtime/telemetry`,
+    );
+    expect(telemetry.status).toBe(200);
+  });
+
+  test("routes artifact manifests and enforces optional bearer auth uniformly", async () => {
+    const { handler, store } = makeApiFixture();
+    const id = "s-api-12345678";
+    store.create({
+      id,
+      instruction: "Artifact manifest test.",
+      targetUrl: "http://127.0.0.1:50700/",
+      maxSteps: 2,
+      targetRoot: null,
+      targetInstance: null,
+      model: "zai/glm-4.7",
+      status: "completed",
+      verdict: "inconclusive",
+      summary: null,
+      findings: [],
+      error: null,
+      startedAt: 1,
+      finishedAt: 2,
+      durationMs: 1,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+    });
+    mkdirSync(store.artifactsDir(id), { recursive: true });
+    writeFileSync(join(store.artifactsDir(id), "report.json"), "{}");
+    const manifest = await apiCall(handler, "GET", `/api/sessions/${id}/artifacts`);
+    expect(manifest.status).toBe(200);
+    const artifacts = manifest.body["artifacts"] as Array<{ path: string; bytes: number }>;
+    expect(artifacts.length).toBe(1);
+    expect(artifacts[0]?.path).toBe("report.json");
+    expect(artifacts[0]?.bytes).toBe(2);
+    process.env["REPLAY_API_TOKEN"] = "invariant-api-token";
+    try {
+      const routes: readonly [string, string][] = [
+        ["GET", "/api/health"],
+        ["GET", "/api/targets"],
+        ["POST", "/api/plans"],
+        ["GET", "/api/settings"],
+        ["GET", "/api/sessions"],
+        ["GET", `/api/sessions/${id}/artifacts`],
+        ["GET", "/api/targets/c-missing-12345678/runtime/instances"],
+      ];
+      for (const [method, path] of routes) {
+        const body = method === "POST" ? {} : undefined;
+        const denied = await apiCall(handler, method, path, body);
+        expect(denied.status).toBe(401);
+        const wrong = await apiCall(handler, method, path, body, {
+          authorization: "Bearer wrong-token",
+        });
+        expect(wrong.status).toBe(401);
+      }
+      const allowed = await apiCall(handler, "GET", "/api/targets", undefined, {
+        authorization: "Bearer invariant-api-token",
+      });
+      expect(allowed.status).toBe(200);
+    } finally {
+      delete process.env["REPLAY_API_TOKEN"];
+    }
   });
 });

@@ -40,9 +40,16 @@ async function request(method: string, path: string, body?: unknown): Promise<Js
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
+    const token = process.env["REPLAY_API_TOKEN"];
+    const headers: Record<string, string> = body === undefined
+      ? {}
+      : { "content-type": "application/json" };
+    if (typeof token === "string" && token.length > 0) {
+      headers["authorization"] = `Bearer ${token}`;
+    }
     const response = await fetch(`${baseUrl()}${path}`, {
       method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
