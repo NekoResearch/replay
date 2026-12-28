@@ -40,9 +40,16 @@ async function request(method: string, path: string, body?: unknown): Promise<Js
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
+    const token = process.env["REPLAY_API_TOKEN"];
+    const headers: Record<string, string> = body === undefined
+      ? {}
+      : { "content-type": "application/json" };
+    if (typeof token === "string" && token.length > 0) {
+      headers["authorization"] = `Bearer ${token}`;
+    }
     const response = await fetch(`${baseUrl()}${path}`, {
       method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
@@ -315,25 +322,147 @@ async function commandShow(args: readonly string[]): Promise<number> {
   return 0;
 }
 
+export function runExitCode(sessions: readonly SessionRow[]): number {
+  assert(Array.isArray(sessions), "run exit code needs sessions");
+  if (sessions.length === 0) {
+    return 5;
+  }
+  if (sessions.every((session) => session.status === "completed" && session.verdict === "passed")) {
+    return 0;
+  }
+  if (sessions.some((session) => session.verdict === "failed")) {
+    return 1;
+  }
+  if (sessions.some((session) => session.verdict === "blocked")) {
+    return 3;
+  }
+  if (sessions.some((session) => session.status !== "completed")) {
+    return 5;
+  }
+  return 4;
+}
+
+function buildCliDriverConfig(
+  engine: string | null,
+  shellRaw: boolean | undefined,
+  shellDriver: string | null,
+  faultPlan: string | null,
+): Record<string, unknown> | undefined {
+  if (
+    engine === null &&
+    shellRaw === undefined &&
+    shellDriver === null &&
+    faultPlan === null
+  ) {
+    return undefined;
+  }
+  const driverConfig: Record<string, unknown> = {};
+  if (engine !== null) {
+    driverConfig["browser"] = { driver: "playwright", engine };
+  }
+  const shellConfig: Record<string, unknown> = {};
+  if (shellDriver !== null) {
+    shellConfig["driver"] = shellDriver;
+  }
+  if (shellRaw !== undefined) {
+    shellConfig["enabled"] = shellRaw;
+  }
+  if (Object.keys(shellConfig).length > 0) {
+    driverConfig["shell"] = shellConfig;
+  }
+  if (faultPlan !== null) {
+    driverConfig["faults"] = { plan: faultPlan };
+  }
+  return driverConfig;
+}
+
+function parseVerificationFlags(args: readonly string[]): Record<string, unknown> | null {
+  const kind = flagValue(args, "--kind");
+  const revision = flagValue(args, "--revision");
+  const base = flagValue(args, "--base");
+  const mode = flagValue(args, "--mode");
+  const engine = flagValue(args, "--browser-engine");
+  const freshRaw = hasFlag(args, "--fresh-targets")
+    ? true
+    : hasFlag(args, "--no-fresh-targets")
+      ? false
+      : undefined;
+  const shellRaw = hasFlag(args, "--shell")
+    ? true
+    : hasFlag(args, "--no-shell")
+      ? false
+      : undefined;
+  const shellDriver = flagValue(args, "--shell-driver");
+  if (shellDriver !== null && shellDriver !== "target-exec" && shellDriver !== "remote-http") {
+    throw new CliError("--shell-driver must be target-exec or remote-http", 2);
+  }
+  const faultPlan = flagValue(args, "--fault-plan");
+  const provided =
+    kind !== null ||
+    revision !== null ||
+    base !== null ||
+    mode !== null ||
+    engine !== null ||
+    freshRaw !== undefined ||
+    shellRaw !== undefined ||
+    shellDriver !== null ||
+    faultPlan !== null;
+  if (!provided) {
+    return null;
+  }
+  assert(provided, "verification flags must be present");
+  const verification: Record<string, unknown> = {};
+  if (kind !== null) {
+    verification["kind"] = kind;
+  }
+  if (revision !== null) {
+    verification["revision"] = revision;
+  }
+  if (base !== null) {
+    verification["base"] = base;
+  }
+  if (mode !== null) {
+    verification["mode"] = mode;
+  }
+  if (freshRaw !== undefined) {
+    verification["freshTargets"] = freshRaw;
+  }
+  const driverConfig = buildCliDriverConfig(engine, shellRaw, shellDriver, faultPlan);
+  if (driverConfig !== undefined) {
+    verification["driverConfig"] = driverConfig;
+  }
+  return verification;
+}
+
 async function commandRun(args: readonly string[]): Promise<number> {
   const url = flagValue(args, "--url");
+  const targetRoot = flagValue(args, "--target-root");
   const instruction = flagValue(args, "--instruction");
-  if (url === null || instruction === null) {
-    throw new CliError("run needs --url and --instruction", 2);
+  const verification = parseVerificationFlags(args);
+  const freshRun = verification !== null &&
+    verification["kind"] !== undefined &&
+    verification["kind"] !== "explore" &&
+    targetRoot !== null;
+  if (instruction === null || (url === null && !freshRun)) {
+    throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
   }
-  const directions = parsePositiveInt(flagValue(args, "--directions"), "--directions", 1, 4) ?? 1;
+  const directionsRaw = flagValue(args, "--directions");
+  const directions = directionsRaw === null || directionsRaw === "auto"
+    ? directionsRaw
+    : parsePositiveInt(directionsRaw, "--directions", 1, 8);
   const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
   const timeoutSec =
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
     WAIT_TIMEOUT_DEFAULT_SEC;
   const body: Record<string, unknown> = {
-    targetUrl: url,
+    targetUrl: url ?? undefined,
     instruction,
-    directions,
+    directions: directions ?? undefined,
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     maxSteps: maxSteps ?? undefined,
-    targetRoot: flagValue(args, "--target-root"),
+    targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
+    verification: verification ?? undefined,
   };
   await ensureChromiumForRun();
   const started = await request("POST", "/api/sessions", body);
@@ -355,9 +484,7 @@ async function commandRun(args: readonly string[]): Promise<number> {
   } else {
     printSessionsHuman(final);
   }
-  return final.every((session) => session.status === "completed" && session.verdict === "passed")
-    ? 0
-    : 1;
+  return runExitCode(final);
 }
 
 async function commandStop(args: readonly string[]): Promise<number> {
@@ -366,6 +493,82 @@ async function commandStop(args: readonly string[]): Promise<number> {
     throw new CliError("stop needs a session id", 2);
   }
   const result = await request("POST", `/api/sessions/${encodeURIComponent(id)}/stop`, {});
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
+async function commandPauseResume(args: readonly string[], resume: boolean): Promise<number> {
+  const id = flagValue(args, "--id") ?? args.find((arg) => !arg.startsWith("--")) ?? null;
+  if (id === null) {
+    throw new CliError(`${resume ? "resume" : "pause"} needs a session id`, 2);
+  }
+  const action = resume ? "resume" : "pause";
+  const result = await request("POST", `/api/sessions/${encodeURIComponent(id)}/${action}`, {});
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
+function takeoverArgs(action: string, args: readonly string[]): Record<string, unknown> {
+  const rawJson = flagValue(args, "--args");
+  if (rawJson !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw new CliError("--args must be a JSON object", 2);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new CliError("--args must be a JSON object", 2);
+    }
+    return parsed as Record<string, unknown>;
+  }
+  const result: Record<string, unknown> = {};
+  const ref = flagValue(args, "--ref");
+  const text = flagValue(args, "--text");
+  const key = flagValue(args, "--key");
+  const url = flagValue(args, "--url");
+  const direction = flagValue(args, "--direction");
+  const amount = flagValue(args, "--amount");
+  if (ref !== null) {
+    result["ref"] = ref;
+  }
+  if (text !== null) {
+    result["text"] = text;
+  }
+  if (key !== null) {
+    result["key"] = key;
+  }
+  if (url !== null) {
+    result["url"] = url;
+  }
+  if (direction !== null) {
+    result["direction"] = direction;
+  }
+  if (amount !== null) {
+    const parsed = Number(amount);
+    if (!Number.isInteger(parsed)) {
+      throw new CliError("--amount must be an integer", 2);
+    }
+    result["amount"] = parsed;
+  }
+  assert(action.length > 0, "takeover action must not be empty");
+  return result;
+}
+
+async function commandTakeover(args: readonly string[]): Promise<number> {
+  const id = args.find((arg) => !arg.startsWith("--"));
+  const idIndex = id === undefined ? -1 : args.indexOf(id);
+  const action = idIndex >= 0 ? args[idIndex + 1] : undefined;
+  if (id === undefined || action === undefined || action.startsWith("--")) {
+    throw new CliError("takeover needs a session id and action", 2);
+  }
+  const actionArgs = args.slice(idIndex + 2);
+  const payload = { action, args: takeoverArgs(action, actionArgs) };
+  const result = await request(
+    "POST",
+    `/api/sessions/${encodeURIComponent(id)}/takeover`,
+    payload,
+  );
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return 0;
 }
@@ -388,10 +591,19 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions 1..4] [--max-steps 1..60] [--fast]
+      [--directions auto|1..8] [--max-steps 1..60] [--fast]
       [--target-root DIR] [--target-instance NAME]
+      [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
+      [--revision REF] [--base REF] [--mode ID]
+      [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
+      [--shell-driver target-exec|remote-http] [--fault-plan NAME]
       [--wait] [--timeout seconds] [--json]
   stop <id>                                Stop a running session
+  pause <id>                               Pause before the next agent action
+  resume <id>                              Resume a paused session
+  takeover <id> <action> [--args JSON]     Run one audited human action while paused
+      actions: snapshot|click|type|press|navigate|scroll|back|reload
+      flags: --ref e1 --text TEXT --key KEY --url URL --direction down --amount 600
   settings [--json]                        Show model provider settings
 
 Environment:
@@ -404,6 +616,9 @@ const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise
   show: commandShow,
   run: commandRun,
   stop: commandStop,
+  pause: (args) => commandPauseResume(args, false),
+  resume: (args) => commandPauseResume(args, true),
+  takeover: commandTakeover,
   settings: commandSettings,
 };
 

@@ -229,10 +229,17 @@ Default listen address: `127.0.0.1:4174`.
 | `REPLAY_WEB_SETTINGS_FILE` | `<data-root>/web-settings.json` | Provider key and model settings file. |
 | `REPLAY_WEB_MODEL_CACHE_FILE` | `<data-root>/web-models-cache.json` | Provider model cache file. |
 | `REPLAY_WEB_MAX_ACTIVE` | `5` | Maximum active sessions. Range `1` to `12`. |
+| `REPLAY_FRESH_TARGETS_MAX` | `4` | Maximum concurrent fresh target instances across all sessions. Range `1` to `8`. Also bounds planner parallelism for fresh verification. |
+| `REPLAY_PLANNER_MAX_DIRECTIONS` | `8` | Maximum direction count the planner may choose. Range `1` to `8`; effective parallelism is also bounded by `REPLAY_WEB_MAX_ACTIVE` and, for fresh targets, `REPLAY_FRESH_TARGETS_MAX`. |
+| `REPLAY_TARGET_RUNNER_URL` | unset | Optional remote target lifecycle runner base URL. When set, fresh verification provisions and releases instances through `POST /instances` and `DELETE /instances/:instance` with the same pool caps and revision/mode validation. |
+| `REPLAY_TARGET_RUNNER_TOKEN` | unset | Optional bearer token sent to the remote target lifecycle runner and never logged or stored in artifacts. |
 | `REPLAY_WEB_RUN_TIMEOUT_MS` | `900000` | Per-session agent timeout. Range `10000` to `3600000`. |
 | `REPLAY_WEB_URL` | `http://127.0.0.1:4174` | Server URL used by `replay` session commands. |
+| `REPLAY_API_TOKEN` | unset | Optional shared bearer token. When set, every `/api/*` route requires `Authorization: Bearer <token>` and returns `401` otherwise. Session CLI commands read the same variable. |
 
 `<data-root>` is `<repo>/data` in a source checkout and `~/.replay/data` in an installed package. In a source checkout, `startServer` creates a `Self host` target pointing at the running web app when the targets file does not exist. An existing targets file is never modified.
+
+The optional remote target lifecycle runner receives `POST /instances` with `{ sessionId, root, targetId, revision, modeId }` and must return a strict JSON binding `{ instance, entryUrl, mode, revision, imageId?, imageFingerprint? }` within the request timeout. Release sends `DELETE /instances/:instance`. Provision and release preserve the local pool cap, reject revision or mode mismatches, abort without leaking slots, clean partially created instances on failure and stay idempotent on release.
 
 ## Providers and model settings
 
@@ -260,7 +267,7 @@ Browser runs require Chromium. The server resolves the expected executable with 
 
 ## HTTP API
 
-All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "error": string }` with a 4xx or 5xx status.
+All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "error": string }` with a 4xx or 5xx status. The API is the complete orchestration surface: clients can manage targets, read or write verification profiles and regressions, preview plans, start and control sessions, read events and artifacts, and drive target runtime lifecycle operations without the Web UI or CLI. When `REPLAY_API_TOKEN` is set, every `/api/*` route requires `Authorization: Bearer <token>`.
 
 | Method and path | Request | Response |
 | --- | --- | --- |
@@ -270,6 +277,19 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `GET /api/targets/:id` | | `{ target }`. |
 | `PATCH`, `PUT /api/targets/:id` | Partial `{ name, url, description, repoRoot }` | `{ target }`. |
 | `DELETE /api/targets/:id` | | `{ deleted: true }`. |
+| `GET /api/targets/:id/profile` | Optional `root` query | `{ profile }` from `.replay/target/verify.json`. |
+| `PUT`, `POST /api/targets/:id/profile` | Verification profile object; optional `root` query | `{ profile }` after validation and atomic write. |
+| `GET /api/targets/:id/regressions` | Optional `root` query | `{ regressions }` from the target's regression pack. |
+| `GET /api/targets/:id/runtime/instances` | Optional `root`, `name` query | `{ reports }` for target instances. |
+| `POST /api/targets/:id/runtime/build` | Optional `root` | `{ targetId, image, imageId, rev, buildMs }`. |
+| `POST /api/targets/:id/runtime/up` | Optional `root`; `{ name?, port?, mode?, skipBuild? }` | Instance state with `created`. |
+| `POST /api/targets/:id/runtime/down` | Optional `root`; `{ name?, all? }` | `{ destroyed }`. |
+| `POST /api/targets/:id/runtime/reset` | Optional `root`; `{ name? }` | Instance state with `resetMs`. |
+| `POST /api/targets/:id/runtime/verify` | Optional `root`; `{ mode? }` | Full build, boot, probe, reset and destroy report. |
+| `POST /api/targets/:id/runtime/exec` | Optional `root`; `{ name?, service?, command, timeoutMs?, outputCharsMax? }` | Bounded `{ code, stdout, stderr, timedOut, truncated, durationMs }`. |
+| `GET /api/targets/:id/runtime/logs` | Optional `root`, `name`, `service`, `tail` query | `{ text }`. |
+| `GET /api/targets/:id/runtime/telemetry` | Optional `root`, `name`, `service`, `kind`, `since`, `limit` query | Telemetry read result. |
+| `POST /api/plans` | Session request; `instruction` optional for preview | `{ plan, source, verification, targetRoot, targetInstance }`. Same validation and planner as session start, without creating sessions. |
 | `GET /api/models` | | `{ models, providers, defaultModel, error }`. |
 | `GET /api/settings` | | `{ settings }`. Public settings omit raw keys. |
 | `POST`, `PUT /api/settings` | `{ model }` | `{ settings }`. The model must be in the current catalog. |
@@ -279,7 +299,11 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `POST /api/sessions` | Session request | `201 { sessions, groupId }`. |
 | `GET /api/sessions/:id` | | `{ session, events }`. |
 | `POST /api/sessions/:id/stop` | | `{ stopped: boolean }`. |
+| `POST /api/sessions/:id/pause` | | `{ paused: boolean }`. Holds the next agent browser or shell action. |
+| `POST /api/sessions/:id/resume` | | `{ paused: boolean }`. Releases paused actions. |
+| `POST /api/sessions/:id/takeover` | `{ action, args? }` | Runs one audited browser action while paused; `409` when not paused or inactive. |
 | `GET /api/sessions/:id/events` | Header `Last-Event-ID` or query `after` | Server-Sent Events stream. |
+| `GET /api/sessions/:id/artifacts` | | `{ artifacts: [{ path, bytes, modifiedAt }] }`, bounded manifest. |
 | `GET /api/sessions/:id/artifacts/:path` | Relative path under the session artifacts directory | File response with a fixed content type. |
 
 Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL of at most 2,000 characters, `description` is at most 1,000 characters and is stored as `null` when empty. `repoRoot` is optional, must be an absolute path of at most 500 characters, and is stored as `null` when empty. Up to 500 targets are stored.
@@ -295,14 +319,34 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `targetUrl` | HTTP or HTTPS URL when `targetId` is absent. Up to 2,000 characters. |
 | `model` | Optional `provider/model#variant` from the current catalog. |
 | `maxSteps` | Integer `1` to `60`. Default `40`. |
-| `directions` | Integer `1` to `4`. Default `1`. |
+| `directions` | `"auto"` or integer `1` to `8`. Default `"auto"`: the verification planner partitions selected claims/regressions across planner-chosen directions using host capacity and writes them to `plan.json`. Explicit numbers override the count up to capacity limits. |
 | `recording` | `full` or `fast`. Default `full`. |
-| `targetRoot` | Optional local target root path, up to 500 characters, used to collect telemetry at session end. |
-| `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. |
+| `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |
+| `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. Not allowed with fresh targets. |
+| `verification` | Optional object: `kind` (`bootstrap`, `commit`, `pr`, `explore`), `revision`, `base`, `freshTargets`, `resetPolicy: "fresh"`, `mode` and `driverConfig`. `bootstrap`, `commit` and `pr` require fresh targets; `explore` defaults to shared URL. `driverConfig.browser` accepts `{ driver: "playwright", engine: "chromium" | "firefox" | "webkit" }`; `driverConfig.shell` accepts `{ driver: "target-exec" | "remote-http", enabled }`; `driverConfig.faults` accepts `{ plan: string | null }`. Profile `proxy_faults` is enabled by its non-empty rule list rather than a request flag. |
 
-When `directions` is greater than one, the server creates one session per run with these lenses: Primary flows, Edge cases, Navigation and stubs, State and reliability. All sessions share a `groupId`. Starting a group needs capacity for every session before any session starts.
+Fresh verification requires `targetRoot` or a saved target with `repoRoot`. It builds the target once per target root, target id and revision, allocates one dedicated target instance per direction, and verifies revision, image id, mode and loopback entry URL before launching the browser. The revision must match the checked-out HEAD of the target root; a different revision is rejected before launch. Each fresh lease is released on completion, failure or stop.
 
-If a session is active and the server has capacity, the response is immediate. Session events continue on the SSE stream. A server restart recovers unfinished sessions from their records and checkpoints, up to the active limit and at most 20 sessions.
+The verification planner owns direction allocation. It computes effective parallelism from active-session capacity, fresh-target capacity and `REPLAY_PLANNER_MAX_DIRECTIONS`, then partitions selected claims and regression scenarios across planned directions listed in `plan.json` (`directions[]` with id, label, brief, claimIds, regressionIds and roleIds). When no profile work exists, it selects up to eight bounded exploration lenses (Primary flows, Edge cases, Navigation and stubs, State and reliability, Auth and roles, Data and persistence, Errors and recovery, Integration contracts). Each planned direction becomes one session and each session's referee evaluates only its assigned claims/regressions, avoiding duplicated work across directions. All sessions in a group share a `groupId`; capacity is checked before any session starts. The Web UI and CLI both use this same request planner, source-context pipeline and backend agent loop; the UI exposes verification kind including `pr`, directions, revision, base, mode, browser engine, shell driver and fault plan.
+
+If a session is active and the server has capacity, the response is immediate. Session events continue on the SSE stream. A server restart recovers unfinished sessions from their records and checkpoints, up to the active limit and at most 20 sessions. Recovered fresh sessions must re-provision their bound target and fail as blocked if the revision no longer matches.
+
+### Verification profile
+
+An optional `.replay/target/verify.json` in the target root enables deterministic verification data. It accepts only `version: 1`, optional `shell`, `roles`, `reset`, `flows`, `gaps`, `faults`, `proxy_faults`, `fault_plans` and `claims`. No secret values are allowed; roles reference server environment variable names only.
+
+- `shell.enabled` enables the target shell tool. `shell.allowedServices` lists 1 to 16 Compose service names; `shell.defaultService` defaults to the first allowed service and must be in the list. Shell commands always pass the profile allowlist, length, timeout and output bounds regardless of the shell driver.
+- `remote-http` shell driver sends `{ action: "exec", service, command, timeoutMs, outputCharsMax }` to `REPLAY_REMOTE_RUNNER_URL` and strictly parses a bounded JSON response `{ exitCode, stdout, stderr, timedOut, truncated }`. If set, `REPLAY_REMOTE_RUNNER_TOKEN` is sent as a bearer token and never logged or stored in artifacts. The default `target-exec` driver runs inside the selected target container or Compose service. `REPLAY_FRESH_TARGETS_MAX` caps the remote lifecycle runner pool in the same way as local fresh targets.
+- `roles` is up to 16 objects with `id`, optional description, `username_env` and `password_env` pairs, and an optional `login` flow with an absolute `path`, bounded CSS `username_selector`, `password_selector`, `submit_selector` and optional `success_path`.
+- `claims` is up to 200 objects with `id`, `title`, `required` (default `true`), optional `role` referencing a declared role, optional `steps` and a typed `oracle`. Claims with a role authenticate from fresh state before steps; missing environment credentials or a failed login make the claim `blocked`, and credentials never enter artifacts or events.
+- `faults` is an optional ordered list of up to 16 deterministic browser fault rules. Each rule has `id`, a same-origin path `match` ending in `*` or exact, `action` (`abort`, `status` or `delay`), `count` 1 to 50, optional HTTP `method`, optional `status` 100 to 599 (default 503) and optional `delayMs` 10 to 5000 (default 500). Rules matching the same path fall through in order as their remaining counts expire. Injected requests emit a `fault` log event and do not affect other origins.
+- `proxy_faults` is an optional ordered list of up to 16 target-side HTTP proxy fault rules using the same rule schema. When non-empty, fresh/attached target sessions start a bounded loopback proxy in front of the target for the browser and HTTP oracles, apply method/path rules, log `proxy_fault` audit events with rule id and remaining count, reject request bodies over 1 MiB, cap upstream timeout at 30 seconds, forward after counts expire and stop the proxy when the session finalizes. Injected proxy abort rules return HTTP 502 with an `x-replay-fault` header.
+- `fault_plans` is an optional object of up to 8 named plans selected with `driverConfig.faults.plan` or `replay run --fault-plan NAME`. Each plan has up to 8 ordered rules with the same schema and bounds as `faults`. Unknown plan names fail closed.
+- `reset` defaults to `{ "strategy": "fresh" }`, which destroys and recreates the target instance. `{ "strategy": "endpoint", "path": "/__reset", "method": "POST" }` calls a bounded same-origin reset endpoint and probes target health; a failed reset blocks that reproduction. `{ "strategy": "snapshot" }` commits a bounded Dockerfile-container baseline before the agent runs and recreates from that image; it is rejected for Compose targets.
+- Claim and candidate steps are bounded to 80 typed `browser` or `shell` actions. A confirmed candidate with more than one step is delta-shrunk against fresh state for at most six reset attempts while preserving the same oracle result.
+- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value, `persists_after_reload` for post-reload state, `metamorphic_unchanged` for shell-observed invariants before and after scenario steps, `mode_parity` comparing a JSON field in the active mode and a bounded reference-mode probe instance, and `differential_json` comparing a JSON field between the current fresh target and a bounded base-revision probe built from a temporary `git archive` checkout when the verification provides `base`.
+
+The referee evaluates required claims from fresh state, adds detector candidates when browser detectors fire, and reproduces every candidate from fresh state up to two times. Mode parity probes start at most four bounded reference-mode target instances and remove them before the session finalizes. A candidate is confirmed only when its typed oracle matches after replay. Confirmed findings require at least one reproduction; unreproduced candidates stay quarantined. Reproduction is deterministic only when both bounded attempts reproduce the oracle; flaky findings remain confirmed for the session verdict but are not promoted to the regression gate. Confirmed candidates are promoted to a bounded regression pack at `<targetRoot>/.replay/.state/verify/regressions.json`; commit and PR runs select up to 12 impact-matched regressions and record a `passed`, `confirmed` or `quarantined` outcome for each. Sessions with a regression pack also write `artifacts/exports/regressions.playwright.ts` and `artifacts/exports/regressions.pytest.py`, embedding the exact scenario steps and oracle data.
 
 ### Session record
 
@@ -331,17 +375,67 @@ interface SessionRecord {
   groupId?: string | null;
   direction?: string | null;
   recording?: "full" | "fast";
+  verification?: {
+    kind: "bootstrap" | "commit" | "pr" | "explore";
+    requestedRevision: string | null;
+    revision: string;
+    base: string | null;
+    freshTargets: boolean;
+    resetPolicy: "fresh";
+    mode: string | null;
+    driverConfig: {
+      browser: { driver: "playwright"; engine: "chromium" | "firefox" | "webkit" };
+      shell: { driver: "target-exec" | "remote-http"; enabled: boolean | null };
+    };
+  } | null;
+  targetBinding?: {
+    fresh: boolean;
+    instance: string;
+    entryUrl: string;
+    mode: string;
+    revision: string;
+    imageId: string | null;
+    imageFingerprint: string | null;
+  } | null;
   model: string;
   status: "queued" | "running" | "completed" | "failed" | "stopped";
-  verdict: "passed" | "failed" | "blocked" | "unknown";
+  verdict: "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
   summary: string | null;
   findings: Finding[];
+  quarantinedFindings?: Finding[];
+  referee?: {
+    version: 1;
+    mode: "ad-hoc" | "verified";
+    verdict: "passed" | "failed" | "blocked" | "inconclusive";
+    summary: string;
+    claims: { claimId: string; required: boolean; outcome: string; reason: string }[];
+    candidates: {
+      candidateId: string;
+      title: string;
+      severity: "blocker" | "major" | "minor" | "note";
+      outcome: "confirmed" | "quarantined";
+      attempts: number;
+      reproduced: number;
+      reason: string;
+    }[];
+    confirmedFindings: number;
+    quarantinedFindings: number;
+    detectorIssues: number;
+    coverageMet: boolean;
+    budgetExhausted: boolean;
+    runtimeBlocked: boolean;
+  } | null;
   error: string | null;
   startedAt: number;
   finishedAt: number | null;
   durationMs: number | null;
   stepCount: number;
-  artifacts: { video: string | null; trace: string | null; telemetry: string | null };
+  artifacts: {
+    video: string | null;
+    trace: string | null;
+    telemetry: string | null;
+    scenario?: string | null;
+  };
   usage?: {
     inputTokens: number;
     outputTokens: number;
@@ -353,21 +447,23 @@ interface SessionRecord {
 }
 ```
 
-A `Finding` has `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected` and `actual`.
+A `Finding` has optional `id`, `title`, `severity` (`blocker`, `major`, `minor` or `note`), `steps`, `expected`, `actual`, optional `reproduction` (`attempts`, `reproduced`, `outcome`, `reason`) and optional hashed `evidence` links (`path`, `sha256`, `bytes`).
 
-Session event types include `initial_state`, `source`, `step`, `log`, `assistant`, `usage`, `finish`, `result`, `error`, `artifacts`, `session.status` and `session.done`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
+Session event types include `driver`, `initial_state`, `target.binding`, `source`, `step`, `shell`, `log`, `finding_candidate`, `scenario_overflow`, `assistant`, `usage`, `finish`, `referee`, `result`, `error`, `artifacts`, `human.pause`, `human.resume`, `human.action`, `session.status` and `session.done`. Log events have channels including `console`, `network`, `pageerror`, `blocked` and `fault`. Each event has a monotonic `seq`, a `ts` and a `data` object. The SSE stream sends the same event as `id: <seq>` and a JSON `data:` line. It sends a comment heartbeat every 15 seconds and closes after `session.done`.
 
-### Browser tools and recording
+### Browser and shell tools and recording
 
-Tool names: `snapshot`, `click`, `type`, `press`, `navigate`, `scroll`, `back`, `read_file` and `finish`.
+Tool names: `snapshot`, `click`, `type`, `press`, `navigate`, `scroll`, `back`, `reload`, `shell` (when enabled), `read_file`, `propose_finding` and `finish`.
 
-- Snapshots include the URL, title, up to 90 interactive elements and up to 5,000 characters of visible text. Element references match `^e\d{1,4}$`. Snapshots are truncated at 12,000 characters.
+- Browser snapshots include the URL, title, up to 90 interactive elements and up to 5,000 characters of visible text. Element references match `^e\d{1,4}$`. Snapshots are truncated at 12,000 characters.
 - Click and fill actions use a 5-second timeout. Navigation waits for `domcontentloaded` with a 15-second timeout. Scroll accepts `up`, `down`, `left`, `right`, `top` or `bottom` and clamps `amount` to `[50, 2000]`.
 - Requests to origins outside the target origin are aborted and logged. Navigate accepts same-origin URLs or relative paths only.
+- Shell runs only inside an allow-listed target service through the target runtime. Command strings are 1 to 2,000 characters, timeout is 1,000 to 60,000 ms with default 20,000 ms, returned output is capped at 16,000 characters and each artifact at 32,768 bytes. A session is capped at 30 shell calls and 120,000 ms total shell time; counters persist across checkpoints. Shell execution never runs on the host.
+- `propose_finding` records a candidate with a typed oracle and the number of recorded scenario steps. It does not confirm a finding.
 - Full recording captures video, a Playwright trace and per-step screenshots. Fast recording skips video and trace and keeps screenshots, snapshots and logs.
-- Console warnings and errors, page errors, failed fetch, XHR or document requests and HTTP error responses are emitted as log events.
+- Console warnings and errors, page errors, failed fetch, XHR or document requests and HTTP 5xx responses feed browser detectors and log events.
 
-Agent limits: each tool result is truncated to 16,000 characters. Source reads are bounded to 12 calls, 240 lines and 12,000 characters per call; initial user prompts are capped at 48,000 characters. Findings are capped at 30. A checkpoint keeps up to 200 messages, 1,200,000 characters and the source read count, and keeps up to 12 source reads across recovery. Each model step has at most 8 model iterations beyond `maxSteps`. The model retries up to two times. If the action budget is reached without `finish`, the session finishes with verdict `unknown` and a summary that states the limit was reached.
+Agent limits: each tool result is truncated to 16,000 characters. Source reads are bounded to 12 calls, 240 lines and 12,000 characters per call; initial user prompts are capped at 48,000 characters. Candidate proposals are capped at 30, scenario steps at 80 and evidence links at 32 per finding. A checkpoint keeps up to 200 messages, 1,200,000 characters, shell counters, scenario steps, candidates and budget flags. Each model step has at most 8 model iterations beyond `maxSteps`. The model retries up to two times. If the action budget is reached without `finish`, the referee treats the budget as exhausted and cannot return `passed`. Referee time is capped at five minutes and each candidate has at most two fresh reproduction attempts.
 
 ## Web routes
 
@@ -379,7 +475,7 @@ Agent limits: each tool result is truncated to 16,000 characters. Source reads a
 | `/targets/:id` | Edit or delete a target. |
 | `/sessions` | Session list with search and filters. |
 | `/sessions/:id` | Session result, timeline, screenshots, step details, logs, trace and video. |
-| `/compare/:groupId` | Compare sessions in one direction group. |
+| `/compare/:groupId` | Compare sessions in one direction group, including per-claim outcomes and confirmed findings. |
 | `/agents` | Instructions for connecting external coding agents to the CLI. |
 | `/settings/providers` | Provider keys and model catalog. |
 | `/settings/general` | General settings. |
@@ -395,8 +491,11 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `health` | | Print `/api/health`. |
 | `list` | `--json` | List sessions. |
 | `show <id>` | `--json` | Show one session and its step events. |
-| `run` | `--url URL`, `--instruction TEXT`, `--directions 1..4`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--directions auto\|1..8`, `--max-steps 1..60`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--fault-plan NAME`, `--wait`, `--timeout 1..900`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
 | `stop <id>` | | Stop a running session. |
+| `pause <id>` | | Pause before the next agent browser or shell action. |
+| `resume <id>` | | Resume a paused session. |
+| `takeover <id> <action> [--args JSON]` | | Run one audited browser action while paused. Flags include `--ref`, `--text`, `--key`, `--url`, `--direction` and `--amount`. |
 | `settings` | `--json` | Print public settings. |
 
 ## Local commands
@@ -426,8 +525,15 @@ data/web-sessions/<session-id>/
   events.jsonl
   agent-state.json
   artifacts/
+    scenario.json
+    coverage.json
+    exports/
+      regressions.playwright.ts
+      regressions.pytest.py
     steps/0000.png
     steps/<step>.png
+    shell/shell-0001.txt
+    repro/<candidate-or-claim>/steps/<step>.png
     video.webm
     trace.zip
     telemetry.json

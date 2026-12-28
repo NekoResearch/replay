@@ -1,0 +1,172 @@
+import type { EvalCase } from "../types.ts";
+import { claim, jsonField } from "./helpers.ts";
+
+export const DISTRIBUTED_CASES: readonly EvalCase[] = [
+  {
+    id: "distributed-job",
+    category: "distributed",
+    difficulty: "easy",
+    title: "API queues job and worker completes it",
+    scenario: "dist-job",
+    smoke: true,
+    compose: true,
+    claims: [
+      claim("job-done", "Job status is done", jsonField("/api/dist/job", "status", "done")),
+    ],
+    expectedBugFailing: ["job-done"],
+  },
+  {
+    id: "distributed-cache",
+    category: "distributed",
+    difficulty: "easy",
+    title: "Shared cache returns cached value",
+    scenario: "dist-cache",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim(
+        "cache-source",
+        "Response comes from cache",
+        jsonField("/api/dist/cache", "source", "cache"),
+      ),
+    ],
+    expectedBugFailing: ["cache-source"],
+  },
+  {
+    id: "distributed-downstream",
+    category: "distributed",
+    difficulty: "medium",
+    title: "Worker heartbeat reports downstream healthy",
+    scenario: "dist-downstream",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim(
+        "downstream-ok",
+        "Downstream state is ok",
+        jsonField("/api/dist/downstream", "downstream", "ok"),
+      ),
+    ],
+    expectedBugFailing: ["downstream-ok"],
+  },
+  {
+    id: "distributed-dedupe",
+    category: "distributed",
+    difficulty: "medium",
+    title: "Duplicate jobs are deduplicated",
+    scenario: "dist-dedupe",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim("dedupe-count", "Duplicate job runs once", jsonField("/api/dist/dedupe", "count", 1)),
+    ],
+    expectedBugFailing: ["dedupe-count"],
+  },
+  {
+    id: "distributed-eventual",
+    category: "distributed",
+    split: "holdout",
+    difficulty: "medium",
+    title: "Eventually consistent job reaches done",
+    scenario: "dist-eventual",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim(
+        "eventual-done",
+        "Eventually returns done",
+        jsonField("/api/dist/eventual", "status", "done"),
+      ),
+    ],
+    expectedBugFailing: ["eventual-done"],
+  },
+  {
+    id: "distributed-retry",
+    category: "distributed",
+    difficulty: "hard",
+    title: "Worker retries failed job once",
+    scenario: "dist-retry",
+    smoke: true,
+    compose: true,
+    claims: [
+      claim(
+        "retry-attempts",
+        "Retry reports two attempts",
+        jsonField("/api/dist/retry", "attempts", 2),
+      ),
+    ],
+    expectedBugFailing: ["retry-attempts"],
+  },
+  {
+    id: "distributed-backoff",
+    category: "distributed",
+    difficulty: "hard",
+    title: "Backoff retry completes second attempt",
+    scenario: "dist-backoff",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim(
+        "backoff-attempts",
+        "Backoff reports two attempts",
+        jsonField("/api/dist/backoff", "attempts", 2),
+      ),
+    ],
+    expectedBugFailing: ["backoff-attempts"],
+  },
+  {
+    id: "distributed-order",
+    category: "distributed",
+    difficulty: "hard",
+    title: "Queue preserves FIFO order",
+    scenario: "dist-order",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim("order-first", "First job is a", jsonField("/api/dist/order", "first", "a")),
+    ],
+    expectedBugFailing: ["order-first"],
+  },
+  {
+    id: "distributed-recover",
+    category: "distributed",
+    difficulty: "super-hard",
+    title: "Stale job work recovers to done",
+    scenario: "dist-recover",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim(
+        "recover-true",
+        "Stale work recovers",
+        jsonField("/api/dist/recover", "recovered", true),
+      ),
+    ],
+    expectedBugFailing: ["recover-true"],
+  },
+  {
+    id: "distributed-combined",
+    category: "distributed",
+    split: "holdout",
+    difficulty: "super-hard",
+    title: "Combined job, retry, order and heartbeat contracts",
+    scenario: "dist-combined",
+    smoke: false,
+    compose: true,
+    claims: [
+      claim("job-done", "Job status is done", jsonField("/api/dist/job", "status", "done")),
+      claim(
+        "retry-attempts",
+        "Retry reports two attempts",
+        jsonField("/api/dist/retry", "attempts", 2),
+      ),
+      claim("order-first", "First job is a", jsonField("/api/dist/order", "first", "a")),
+      claim(
+        "downstream-ok",
+        "Downstream state is ok",
+        jsonField("/api/dist/downstream", "downstream", "ok"),
+      ),
+    ],
+    expectedBugFailing: ["retry-attempts", "order-first", "downstream-ok"],
+  },
+];

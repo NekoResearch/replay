@@ -33,11 +33,14 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const init: RequestInit = { method };
   if (body !== undefined) {
-    init.headers = { "content-type": "application/json" };
+    init.headers = { ...headers, "content-type": "application/json" };
     init.body = JSON.stringify(body);
+  } else if (Object.keys(headers).length > 0) {
+    init.headers = headers;
   }
   const response = await handler(new Request(`http://127.0.0.1:4174${path}`, init));
   const parsed = (await response.json()) as Record<string, unknown>;
@@ -138,6 +141,44 @@ describe("targets API", () => {
       model: "not-a-model",
     });
     expect(badModel.status).toBe(400);
+  });
+
+  test("takeover requires an active paused session and validates missing ids", async () => {
+    const { handler, store } = makeHandler();
+    const missing = await call(handler, "POST", "/api/sessions/s-test-12345678/takeover", {
+      action: "snapshot",
+      args: {},
+    });
+    expect(missing.status).toBe(404);
+    const id = "s-test-12345679";
+    store.create({
+      id,
+      instruction: "Paused session takeover.",
+      targetUrl: "http://127.0.0.1:50700/",
+      maxSteps: 10,
+      targetRoot: null,
+      targetInstance: null,
+      model: "zai/glm-4.7",
+      status: "completed",
+      verdict: "unknown",
+      summary: "ok",
+      findings: [],
+      error: null,
+      startedAt: 1,
+      finishedAt: 2,
+      durationMs: 1,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+    });
+    const inactive = await call(handler, "POST", `/api/sessions/${id}/takeover`, {
+      action: "snapshot",
+      args: {},
+    });
+    expect(inactive.status).toBe(409);
+    expect(String(inactive.body["error"])).toContain("not running");
+    const noResume = await call(handler, "POST", `/api/sessions/${id}/resume`, {});
+    expect(noResume.status).toBe(200);
+    expect(noResume.body["paused"]).toBe(false);
   });
 });
 
@@ -279,5 +320,184 @@ describe("model settings", () => {
     clearProviderKey("zai");
     expect(() => updateProviderKey("unknown", "test-key-12345678")).toThrow();
     expect(() => updateProviderKey("zai", "short")).toThrow();
+  });
+});
+
+describe("API-first orchestration surface", () => {
+  test("exposes profile, regressions and plan preview for client orchestration", async () => {
+    const { handler, targets } = makeHandler();
+    const root = mkdtempSync(join(tmpdir(), "replay-api-plan-"));
+    mkdirSync(join(root, ".replay", "target"), { recursive: true });
+    writeFileSync(
+      join(root, ".replay", "target.json"),
+      JSON.stringify({
+        version: 1,
+        id: "api-plan-fixture",
+        name: "API plan fixture",
+        build: {
+          kind: "dockerfile",
+          dockerfile: ".replay/target/Dockerfile",
+          context: ".",
+        },
+        entryPort: 8080,
+        health: { path: "/", expectStatus: 200 },
+      }),
+    );
+    writeFileSync(join(root, ".replay", "target", "Dockerfile"), "FROM scratch\n");
+    writeFileSync(
+      join(root, ".replay", "target", "verify.json"),
+      JSON.stringify({
+        version: 1,
+        claims: [
+          {
+            id: "claim-one",
+            title: "Claim one",
+            steps: [],
+            oracle: { kind: "text_present", text: "one" },
+          },
+          {
+            id: "claim-two",
+            title: "Claim two",
+            steps: [],
+            oracle: { kind: "text_present", text: "two" },
+          },
+        ],
+      }),
+    );
+    const git = (args: readonly string[]) => {
+      const result = Bun.spawnSync(["git", "-C", root, ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+    };
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "api@example.com"]);
+    git(["config", "user.name", "API Test"]);
+    git(["add", ".replay"]);
+    git(["commit", "-qm", "fixture"]);
+    const created = await call(handler, "POST", "/api/targets", {
+      name: "API target",
+      url: "http://127.0.0.1:50700/",
+      repoRoot: root,
+    });
+    expect(created.status).toBe(201);
+    const target = created.body["target"] as { id: string };
+    const profile = await call(handler, "GET", `/api/targets/${target.id}/profile`);
+    expect(profile.status).toBe(200);
+    expect((profile.body["profile"] as { claims: unknown[] }).claims.length).toBe(2);
+    const updated = await call(handler, "PUT", `/api/targets/${target.id}/profile`, {
+      version: 1,
+      claims: [
+        {
+          id: "claim-one",
+          title: "Claim one",
+          steps: [],
+          oracle: { kind: "text_present", text: "one" },
+        },
+        {
+          id: "claim-two",
+          title: "Claim two",
+          steps: [],
+          oracle: { kind: "text_present", text: "two" },
+        },
+      ],
+    });
+    expect(updated.status).toBe(200);
+    const invalidProfile = await call(handler, "PUT", `/api/targets/${target.id}/profile`, {
+      version: 1,
+      roles: [{ id: "admin", password: "secret" }],
+    });
+    expect(invalidProfile.status).toBe(400);
+    const regressions = await call(handler, "GET", `/api/targets/${target.id}/regressions`);
+    expect(regressions.status).toBe(200);
+    expect(regressions.body["regressions"]).toEqual([]);
+    const planned = await call(handler, "POST", "/api/plans", {
+      targetId: target.id,
+      directions: "auto",
+      verification: { kind: "bootstrap", freshTargets: true },
+    });
+    expect(planned.status).toBe(200);
+    const plan = planned.body["plan"] as {
+      directions: Array<{ id: string; claimIds: string[] }>;
+      maxParallel: number;
+    };
+    expect(plan.directions.length).toBe(2);
+    expect(plan.directions.flatMap((direction) => direction.claimIds).sort()).toEqual([
+      "claim-one",
+      "claim-two",
+    ]);
+    expect(plan.maxParallel).toBeGreaterThanOrEqual(1);
+    expect((planned.body["source"] as { revision: string }).revision.length).toBeGreaterThan(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("runtime API validates missing roots and exposes artifact manifest", async () => {
+    const { handler, targets, store } = makeHandler();
+    const target = targets.create({
+      name: "No root",
+      url: "http://127.0.0.1:50700/",
+    });
+    const missingRoot = await call(
+      handler,
+      "GET",
+      `/api/targets/${target.id}/runtime/instances`,
+    );
+    expect(missingRoot.status).toBe(400);
+    expect(String(missingRoot.body["error"])).toContain("repoRoot");
+    const missingTarget = await call(
+      handler,
+      "GET",
+      "/api/targets/c-missing-12345678/runtime/instances",
+    );
+    expect(missingTarget.status).toBe(404);
+    const id = "s-api-12345678";
+    store.create({
+      id,
+      instruction: "Artifact manifest test.",
+      targetUrl: "http://127.0.0.1:50700/",
+      maxSteps: 2,
+      targetRoot: null,
+      targetInstance: null,
+      model: "zai/glm-4.7",
+      status: "completed",
+      verdict: "inconclusive",
+      summary: null,
+      findings: [],
+      error: null,
+      startedAt: 1,
+      finishedAt: 2,
+      durationMs: 1,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+    });
+    mkdirSync(join(store.artifactsDir(id), "steps"), { recursive: true });
+    writeFileSync(join(store.artifactsDir(id), "report.json"), "{}");
+    writeFileSync(join(store.artifactsDir(id), "steps", "0000.png"), "png");
+    const manifest = await call(handler, "GET", `/api/sessions/${id}/artifacts`);
+    expect(manifest.status).toBe(200);
+    const entries = manifest.body["artifacts"] as Array<{ path: string; bytes: number }>;
+    expect(entries.map((entry) => entry.path)).toEqual(["report.json", "steps/0000.png"]);
+    expect(entries.find((entry) => entry.path === "report.json")?.bytes).toBe(2);
+  });
+
+  test("optional REPLAY_API_TOKEN protects all API routes", async () => {
+    const { handler } = makeHandler();
+    process.env["REPLAY_API_TOKEN"] = "test-orchestration-token";
+    try {
+      const denied = await call(handler, "GET", "/api/health");
+      expect(denied.status).toBe(401);
+      const wrong = await call(handler, "GET", "/api/health", undefined, {
+        authorization: "Bearer wrong-token",
+      });
+      expect(wrong.status).toBe(401);
+      const allowed = await call(handler, "GET", "/api/health", undefined, {
+        authorization: "Bearer test-orchestration-token",
+      });
+      expect(allowed.status).toBe(200);
+      expect(allowed.body["ok"]).toBe(true);
+    } finally {
+      delete process.env["REPLAY_API_TOKEN"];
+    }
   });
 });

@@ -1,9 +1,11 @@
-import { existsSync, statSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { assert } from "../manifest.ts";
 import { isSourceCheckout } from "../layout.ts";
 import { seedSelfHostTarget, TargetInputError, TargetStore } from "./targets.ts";
 import { SessionInputError, SessionManager } from "./manager.ts";
+import { TakeoverInputError, TakeoverStateError } from "../verifier/takeover.ts";
 import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
 import {
   clearProviderKey,
@@ -13,6 +15,7 @@ import {
 } from "./settings.ts";
 import { repoRoot, SessionStore } from "./store.ts";
 import type { StartSessionRequest } from "./types.ts";
+import { handleTargetAuxApi } from "./runtime-api.ts";
 
 const MAX_BODY_BYTES = 64_000;
 const DEFAULT_PORT = 4174;
@@ -562,29 +565,140 @@ async function handleCatalogApi(
   return null;
 }
 
-async function handleApi(
+async function handleSessionControl(
   request: Request,
+  id: string,
+  rest: string,
+  method: string,
+  store: SessionStore,
+  manager: SessionManager,
+): Promise<Response | null> {
+  assert(id.length > 0, "session control needs an id");
+  if (method !== "POST") {
+    return null;
+  }
+  if (!store.exists(id)) {
+    const known = rest === "stop" || rest === "pause" || rest === "resume" ||
+      rest === "takeover";
+    return known ? errorResponse("session not found", 404) : null;
+  }
+  if (rest === "stop") {
+    return jsonResponse({ stopped: manager.stop(id) });
+  }
+  if (rest === "pause") {
+    return jsonResponse({ paused: manager.pause(id) });
+  }
+  if (rest === "resume") {
+    return jsonResponse({ paused: manager.resume(id) });
+  }
+  if (rest === "takeover") {
+    try {
+      const body = await readJsonObject(request);
+      return jsonResponse(await manager.takeover(id, body));
+    } catch (error) {
+      if (error instanceof SessionInputError || error instanceof TakeoverInputError) {
+        return errorResponse(error.message, 400);
+      }
+      if (error instanceof TakeoverStateError) {
+        return errorResponse(error.message, 409);
+      }
+      throw error;
+    }
+  }
+  return null;
+}
+
+function isApiAuthorized(request: Request): boolean {
+  const token = process.env["REPLAY_API_TOKEN"];
+  if (typeof token !== "string" || token.length === 0) {
+    return true;
+  }
+  if (token.length > 1_000) {
+    return false;
+  }
+  const header = request.headers.get("authorization");
+  if (header === null || !header.startsWith("Bearer ")) {
+    return false;
+  }
+  const presented = header.slice("Bearer ".length);
+  if (presented.length === 0 || presented.length > 1_000) {
+    return false;
+  }
+  const expected = createHash("sha256").update(token).digest();
+  const actual = createHash("sha256").update(presented).digest();
+  const equal = timingSafeEqual(expected, actual);
+  assert(typeof equal === "boolean", "token comparison must be boolean");
+  return equal;
+}
+
+interface ArtifactEntry {
+  readonly path: string;
+  readonly bytes: number;
+  readonly modifiedAt: number;
+}
+
+function collectArtifacts(
+  dir: string,
+  relative: string,
+  output: ArtifactEntry[],
+  depth: number,
+): void {
+  assert(depth >= 0 && depth <= 6, "artifact walk depth must stay bounded");
+  if (output.length >= 500) {
+    return;
+  }
+  let names: string[];
+  try {
+    names = readdirSync(dir).sort();
+  } catch {
+    return;
+  }
+  for (const name of names.slice(0, 200)) {
+    if (output.length >= 500) {
+      break;
+    }
+    const full = resolve(dir, name);
+    const rel = relative.length === 0 ? name : `${relative}/${name}`;
+    let stat;
+    try {
+      stat = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      if (depth < 6) {
+        collectArtifacts(full, rel, output, depth + 1);
+      }
+      continue;
+    }
+    if (stat.isFile()) {
+      output.push({ path: rel, bytes: stat.size, modifiedAt: stat.mtimeMs });
+    }
+  }
+}
+
+function artifactManifestResponse(store: SessionStore, id: string): Response | null {
+  if (!store.exists(id)) {
+    return errorResponse("session not found", 404);
+  }
+  const artifacts: ArtifactEntry[] = [];
+  collectArtifacts(store.artifactsDir(id), "", artifacts, 0);
+  const sorted = artifacts.sort((left, right) => left.path.localeCompare(right.path));
+  assert(sorted.length <= 500, "artifact manifest must stay bounded");
+  return jsonResponse({ artifacts: sorted });
+}
+
+async function handleSessionApi(
+  request: Request,
+  method: string,
   pathname: string,
   url: URL,
   store: SessionStore,
   manager: SessionManager,
-  targets: TargetStore,
-  catalog: ModelCatalog,
 ): Promise<Response> {
-  const method = request.method;
-  assert(pathname.startsWith("/api/"), "API handler needs an API path");
-  assert(method.length > 0, "API request method must be set");
-  if (pathname === "/api/health" && method === "GET") {
-    return jsonResponse(await manager.health());
-  }
-  const targetResponse = await handleTargetApi(request, method, pathname, targets);
-  if (targetResponse !== null) {
-    return targetResponse;
-  }
-  const catalogResponse = await handleCatalogApi(request, method, pathname, url, catalog);
-  if (catalogResponse !== null) {
-    return catalogResponse;
-  }
   if (pathname === "/api/sessions" && method === "GET") {
     return jsonResponse({ sessions: manager.list() });
   }
@@ -609,28 +723,63 @@ async function handleApi(
   const rest = sessionMatch[2] ?? "";
   if (rest === "" && method === "GET") {
     const detail = manager.detail(id);
-    if (detail === null) {
-      return errorResponse("session not found", 404);
-    }
-    return jsonResponse(detail);
+    return detail === null ? errorResponse("session not found", 404) : jsonResponse(detail);
   }
-  if (rest === "stop" && method === "POST") {
-    if (!store.exists(id)) {
-      return errorResponse("session not found", 404);
-    }
-    return jsonResponse({ stopped: manager.stop(id) });
+  const controlResponse = await handleSessionControl(request, id, rest, method, store, manager);
+  if (controlResponse !== null) {
+    return controlResponse;
   }
   if (rest === "events" && method === "GET") {
     return sessionEventsResponse(request, url, id, store, manager);
   }
-  if (
-    rest.startsWith("artifacts/") &&
-    (method === "GET" || method === "HEAD")
-  ) {
-    const relative = rest.slice("artifacts/".length);
-    return artifactResponse(request, store, id, relative);
+  if (rest === "artifacts" && method === "GET") {
+    return artifactManifestResponse(store, id) ?? errorResponse("session not found", 404);
+  }
+  if (rest.startsWith("artifacts/") && (method === "GET" || method === "HEAD")) {
+    return artifactResponse(request, store, id, rest.slice("artifacts/".length));
   }
   return errorResponse("not found", 404);
+}
+
+async function handleApi(
+  request: Request,
+  pathname: string,
+  url: URL,
+  store: SessionStore,
+  manager: SessionManager,
+  targets: TargetStore,
+  catalog: ModelCatalog,
+): Promise<Response> {
+  const method = request.method;
+  assert(pathname.startsWith("/api/"), "API handler needs an API path");
+  assert(method.length > 0, "API request method must be set");
+  if (pathname === "/api/health" && method === "GET") {
+    return jsonResponse(await manager.health());
+  }
+  const targetResponse = await handleTargetApi(request, method, pathname, targets);
+  if (targetResponse !== null) {
+    return targetResponse;
+  }
+  const auxTargetResponse = await handleTargetAuxApi(request, url, pathname, targets);
+  if (auxTargetResponse !== null) {
+    return auxTargetResponse;
+  }
+  const catalogResponse = await handleCatalogApi(request, method, pathname, url, catalog);
+  if (catalogResponse !== null) {
+    return catalogResponse;
+  }
+  if (pathname === "/api/plans" && method === "POST") {
+    try {
+      const body = await readJsonObject(request);
+      return jsonResponse(await manager.plan(body as Partial<StartSessionRequest>));
+    } catch (error) {
+      if (error instanceof SessionInputError) {
+        return errorResponse(error.message, 400);
+      }
+      throw error;
+    }
+  }
+  return handleSessionApi(request, method, pathname, url, store, manager);
 }
 
 export interface ServerOptions {
@@ -654,6 +803,9 @@ export function createHandler(
     const url = new URL(request.url);
     try {
       if (url.pathname.startsWith("/api/")) {
+        if (!isApiAuthorized(request)) {
+          return errorResponse("unauthorized", 401);
+        }
         return await handleApi(request, url.pathname, url, store, manager, targets, catalog);
       }
       if (request.method !== "GET" && request.method !== "HEAD") {

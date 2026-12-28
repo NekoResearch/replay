@@ -24,8 +24,10 @@
     "docs/README.md",
     "docs/architecture.md",
     "docs/technical-reference.md",
+    "docs/design/verifier-v2.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "evals"
   ],
   "publishConfig": {
     "access": "public"
@@ -39,7 +41,12 @@
     "web:dev": "vite --config web/vite.config.ts",
     "build:web": "vite build --config web/vite.config.ts",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json"
+    "verify:invariants": "bun test test/invariants.test.ts",
+    "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json",
+    "evals": "bun run evals/cli.ts",
+    "evals:check": "bun run evals/check.ts",
+    "evals:real": "bun run evals/real/cli.ts",
+    "evals:audit": "bun run evals/audit.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",

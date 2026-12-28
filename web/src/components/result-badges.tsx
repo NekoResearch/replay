@@ -26,6 +26,9 @@ export function verdictBadgeClass(verdict: SessionVerdict): string {
   if (verdict === "blocked") {
     return ORANGE;
   }
+  if (verdict === "inconclusive") {
+    return NEUTRAL;
+  }
   if (verdict === "failed") {
     return RED;
   }

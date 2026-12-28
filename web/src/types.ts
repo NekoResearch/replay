@@ -1,19 +1,70 @@
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
 export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
-export type SessionVerdict = "passed" | "failed" | "blocked" | "unknown";
+export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
+
+export interface FindingEvidence {
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
 
 export interface Finding {
+  readonly id?: string;
   readonly title: string;
   readonly severity: FindingSeverity;
   readonly steps: string;
   readonly expected: string;
   readonly actual: string;
+  readonly evidence?: readonly FindingEvidence[];
+  readonly reproduction?: {
+    readonly attempts: number;
+    readonly reproduced: number;
+    readonly deterministic?: boolean;
+    readonly outcome: "confirmed" | "quarantined";
+    readonly reason: string;
+  };
+}
+
+export interface RefereeReport {
+  readonly version: 1;
+  readonly mode: "ad-hoc" | "verified";
+  readonly verdict: SessionVerdict;
+  readonly summary: string;
+  readonly claims: readonly {
+    readonly claimId: string;
+    readonly required: boolean;
+    readonly outcome: string;
+    readonly reason: string;
+  }[];
+  readonly candidates: readonly {
+    readonly candidateId: string;
+    readonly title: string;
+    readonly severity: FindingSeverity;
+    readonly outcome: "confirmed" | "quarantined" | "passed";
+    readonly attempts: number;
+    readonly reproduced: number;
+    readonly deterministic?: boolean;
+    readonly reason: string;
+  }[];
+  readonly confirmedFindings: number;
+  readonly quarantinedFindings: number;
+  readonly detectorIssues: number;
+  readonly coverageMet: boolean;
+  readonly budgetExhausted: boolean;
+  readonly runtimeBlocked: boolean;
 }
 
 export interface SessionArtifacts {
   readonly video: string | null;
   readonly trace: string | null;
   readonly telemetry: string | null;
+  readonly scenario?: string | null;
+  readonly plan?: string | null;
+  readonly report?: string | null;
+  readonly states?: string | null;
+  readonly coverage?: string | null;
+  readonly playwrightExport?: string | null;
+  readonly pytestExport?: string | null;
 }
 
 export interface SessionUsage {
@@ -37,6 +88,34 @@ export interface SourceContext {
   readonly truncated: boolean;
 }
 
+export interface TargetBinding {
+  readonly fresh: boolean;
+  readonly instance: string;
+  readonly entryUrl: string;
+  readonly mode: string;
+  readonly revision: string;
+  readonly imageId: string | null;
+  readonly imageFingerprint: string | null;
+}
+
+export interface VerificationRecord {
+  readonly kind: "bootstrap" | "commit" | "pr" | "explore";
+  readonly requestedRevision: string | null;
+  readonly revision: string;
+  readonly base: string | null;
+  readonly freshTargets: boolean;
+  readonly resetPolicy: "fresh";
+  readonly mode: string | null;
+  readonly driverConfig: {
+    readonly browser: { readonly driver: "playwright"; readonly engine: string };
+    readonly shell: {
+      readonly driver: "target-exec" | "remote-http";
+      readonly enabled: boolean | null;
+    };
+    readonly faults?: { readonly plan: string | null };
+  };
+}
+
 export interface SessionRecord {
   readonly id: string;
   readonly instruction: string;
@@ -50,12 +129,17 @@ export interface SessionRecord {
   readonly source?: SourceContext | null;
   readonly groupId?: string | null;
   readonly direction?: string | null;
+  readonly directionId?: string | null;
   readonly recording?: "full" | "fast";
+  readonly verification?: VerificationRecord | null;
+  readonly targetBinding?: TargetBinding | null;
   readonly model: string;
   readonly status: SessionStatus;
   readonly verdict: SessionVerdict;
   readonly summary: string | null;
   readonly findings: readonly Finding[];
+  readonly quarantinedFindings?: readonly Finding[];
+  readonly referee?: RefereeReport | null;
   readonly error: string | null;
   readonly startedAt: number;
   readonly finishedAt: number | null;

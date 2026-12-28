@@ -1,10 +1,65 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
 import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
 import { chromiumStatus } from "./chromium.ts";
+import { readManifest, targetPaths } from "../state.ts";
+import { prepareTargetSnapshot } from "../target.ts";
+import { TargetShellDriver } from "../verifier/shell-driver.ts";
+import { RemoteShellDriver } from "../verifier/remote-shell.ts";
+import type { ShellCapability } from "../verifier/contracts.ts";
+import {
+  faultRulesFor,
+  readVerificationProfile,
+  type VerificationProfile,
+} from "../verifier/profile.ts";
+import { runReferee } from "../verifier/referee.ts";
+import type { RefereeReport } from "../verifier/verdict.ts";
+import {
+  FreshTargetOrchestrator,
+  maxFreshTargets,
+  resolveFreshVerificationContext,
+  type FreshTargetLease,
+  type FreshTargetProvisioner,
+  type FreshVerificationContext,
+} from "../verifier/orchestrator.ts";
+import { RemoteFreshTargetOrchestrator } from "../verifier/remote-runner.ts";
+import {
+  parseVerificationRequest,
+  VerificationRequestError,
+  type ParsedVerificationRequest,
+} from "../verifier/verification-request.ts";
+import {
+  MAX_PLANNED_DIRECTIONS,
+  buildVerificationPlan,
+  writeVerificationPlan,
+  type PlannedDirection,
+  type VerificationPlan,
+} from "../verifier/planner.ts";
+import {
+  createRegressionScenario,
+  loadRegressions,
+  upsertRegressions,
+  type RegressionScenario,
+} from "../verifier/regressions.ts";
+import {
+  renderPlaywrightExport,
+  renderPytestExport,
+} from "../verifier/export.ts";
+import { PauseGate } from "../verifier/human-control.ts";
+import { buildCoverageReport } from "../verifier/coverage.ts";
+import { TargetModeProbe } from "../verifier/mode-probe.ts";
+import { BaseTargetProbe } from "../verifier/base-probe.ts";
+import { FaultProxyServer } from "../verifier/fault-proxy.ts";
+import { SerializedBrowser, BrowserBusyError } from "../verifier/browser-lock.ts";
+import {
+  parseTakeoverRequest,
+  TakeoverInputError,
+  TakeoverStateError,
+} from "../verifier/takeover.ts";
+import type { BrowserObservation } from "../verifier/contracts.ts";
 import {
   runAgent,
   SessionStoppedError,
@@ -17,6 +72,7 @@ import { activeModelSelection, parseModelParts } from "./settings.ts";
 import type {
   BrowserSnapshot,
   Finding,
+  NormalizedVerification,
   SessionDetail,
   SessionEvent,
   SessionRecord,
@@ -30,7 +86,7 @@ import type {
 
 const MAX_ACTIVE_DEFAULT = 5;
 const MAX_ACTIVE_LIMIT = 12;
-const MAX_DIRECTIONS = 4;
+const MAX_DIRECTIONS = MAX_PLANNED_DIRECTIONS;
 const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_URL_CHARS = 2_000;
 const MAX_TARGET_ROOT_CHARS = 500;
@@ -39,32 +95,9 @@ const MAX_STEPS_DEFAULT = 40;
 const MAX_STEPS_LIMIT = 60;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
-const DIRECTION_LENSES = [
-  {
-    label: "Primary flows",
-    brief:
-      "Start from the entry state and follow the main end-to-end journey and primary controls. " +
-      "Branch into the most important next states as you discover them.",
-  },
-  {
-    label: "Edge cases",
-    brief:
-      "Branch from the entry state into empty inputs, invalid values, boundary conditions, " +
-      "error messages and recovery paths.",
-  },
-  {
-    label: "Navigation and stubs",
-    brief:
-      "Branch into menus, secondary pages, modals, deep links, back navigation and visible stubs.",
-  },
-  {
-    label: "State and reliability",
-    brief:
-      "Explore reloads, repeated actions, state persistence, back and forward navigation, " +
-      "destructive flows and responsiveness.",
-  },
-] as const;
-
+const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
+const MAX_TAKEOVER_ACTIONS = 100;
+const TAKEOVER_STEP_BASE = 9_000;
 function maxActiveSessions(): number {
   const raw = process.env["REPLAY_WEB_MAX_ACTIVE"];
   if (raw === undefined || raw.length === 0) {
@@ -86,7 +119,19 @@ export class SessionInputError extends Error {
 
 interface ActiveSession {
   readonly controller: AbortController;
-  browser: BrowserDriver | null;
+  readonly gate: PauseGate;
+  browser: SerializedBrowser | null;
+  takeoverSeq: number;
+}
+
+export interface TakeoverResult {
+  readonly ok: boolean;
+  readonly action: string;
+  readonly seq: number;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly screenshot: string | null;
+  readonly snapshot: BrowserObservation["snapshot"];
 }
 
 interface RunState {
@@ -94,6 +139,8 @@ interface RunState {
   verdict: SessionVerdict;
   summary: string | null;
   findings: readonly Finding[];
+  quarantinedFindings: readonly Finding[];
+  referee: RefereeReport | null;
   error: string | null;
   stepCount: number;
   artifacts: SessionRecord["artifacts"];
@@ -152,6 +199,7 @@ function parseUsageEvent(data: Record<string, unknown>): SessionUsage {
 export interface SessionManagerOptions {
   readonly targets?: TargetStore;
   readonly catalog?: ModelCatalog;
+  readonly freshOrchestrator?: FreshTargetProvisioner;
 }
 
 interface NormalizedStart {
@@ -160,13 +208,14 @@ interface NormalizedStart {
   readonly maxSteps: number;
   readonly targetRoot: string | null;
   readonly targetInstance: string | null;
-  readonly directions: number;
+  readonly requestedDirections: number | null;
   readonly recording: "full" | "fast";
   readonly targetId: string | null;
   readonly targetName: string | null;
   readonly targetDescription: string | null;
   readonly repoRoot: string | null;
   readonly requestedModel: string | null;
+  readonly verification: ParsedVerificationRequest;
 }
 
 function messageOf(error: unknown): string {
@@ -232,50 +281,93 @@ function normalizeModel(raw: Partial<StartSessionRequest>): string | null {
   return trimmed;
 }
 
-function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
-  const instruction = typeof raw.instruction === "string" ? raw.instruction.trim() : "";
-  if (instruction.length === 0 || instruction.length > MAX_INSTRUCTION_CHARS) {
-    throw new SessionInputError(`instruction must be 1 to ${MAX_INSTRUCTION_CHARS} characters`);
+function normalizeInputUrl(
+  raw: Partial<StartSessionRequest>,
+  target: TargetRecord | null,
+  verification: ParsedVerificationRequest,
+): string {
+  if (target !== null) {
+    return target.url;
   }
-  const target = normalizeTarget(raw, targets);
-  const targetUrl = target === null ? normalizeTargetUrl(raw.targetUrl) : target.url;
+  const rawUrl = raw.targetUrl;
+  if (
+    verification.freshTargets &&
+    (rawUrl === undefined || rawUrl === null || rawUrl === "")
+  ) {
+    return "";
+  }
+  const url = normalizeTargetUrl(rawUrl);
+  assert(url.length > 0, "normalized input URL must not be empty");
+  return url;
+}
+
+function normalizeMaxSteps(raw: Partial<StartSessionRequest>): number {
   const rawSteps = raw.maxSteps;
-  let maxSteps = MAX_STEPS_DEFAULT;
-  if (rawSteps !== undefined) {
-    if (!Number.isInteger(rawSteps) || rawSteps < 1 || rawSteps > MAX_STEPS_LIMIT) {
-      throw new SessionInputError(`maxSteps must be an integer in [1, ${MAX_STEPS_LIMIT}]`);
-    }
-    maxSteps = rawSteps;
+  if (rawSteps === undefined) {
+    return MAX_STEPS_DEFAULT;
   }
-  const targetRootRaw = raw.targetRoot;
+  if (!Number.isInteger(rawSteps) || rawSteps < 1 || rawSteps > MAX_STEPS_LIMIT) {
+    throw new SessionInputError(`maxSteps must be an integer in [1, ${MAX_STEPS_LIMIT}]`);
+  }
+  assert(rawSteps >= 1 && rawSteps <= MAX_STEPS_LIMIT, "maxSteps must stay bounded");
+  return rawSteps;
+}
+
+function normalizeBindingTarget(
+  raw: Partial<StartSessionRequest>,
+  target: TargetRecord | null,
+  verification: ParsedVerificationRequest,
+): { readonly targetRoot: string | null; readonly targetInstance: string | null } {
+  const rawRoot = raw.targetRoot;
   let targetRoot: string | null = null;
-  if (typeof targetRootRaw === "string" && targetRootRaw.trim().length > 0) {
-    const trimmed = targetRootRaw.trim();
+  if (typeof rawRoot === "string" && rawRoot.trim().length > 0) {
+    const trimmed = rawRoot.trim();
     if (trimmed.length > MAX_TARGET_ROOT_CHARS) {
-      throw new SessionInputError(`targetRoot must be at most ${MAX_TARGET_ROOT_CHARS} characters`);
+      throw new SessionInputError(`targetRoot must be at most ${MAX_TARGET_ROOT_CHARS} chars`);
     }
     targetRoot = trimmed;
   }
-  const targetInstanceRaw = raw.targetInstance;
+  const rawInstance = raw.targetInstance;
   let targetInstance: string | null = null;
-  if (typeof targetInstanceRaw === "string" && targetInstanceRaw.trim().length > 0) {
-    const trimmed = targetInstanceRaw.trim();
+  if (typeof rawInstance === "string" && rawInstance.trim().length > 0) {
+    const trimmed = rawInstance.trim();
     if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(trimmed)) {
       throw new SessionInputError("targetInstance must match ^[a-z0-9][a-z0-9-]{0,31}$");
     }
     targetInstance = trimmed;
   }
+  if (!verification.freshTargets) {
+    return { targetRoot, targetInstance };
+  }
+  targetRoot = targetRoot ?? target?.repoRoot ?? null;
+  if (targetRoot === null) {
+    throw new SessionInputError(
+      "fresh target verification requires targetRoot or a target with repoRoot",
+    );
+  }
+  if (targetInstance !== null) {
+    throw new SessionInputError("targetInstance cannot be combined with freshTargets");
+  }
+  return { targetRoot, targetInstance };
+}
+
+function normalizeExecution(raw: Partial<StartSessionRequest>): {
+  readonly requestedDirections: number | null;
+  readonly recording: "full" | "fast";
+} {
   const rawDirections = raw.directions;
-  let directions = 1;
-  if (rawDirections !== undefined) {
+  let requestedDirections: number | null = null;
+  if (rawDirections !== undefined && rawDirections !== "auto") {
     if (
       !Number.isInteger(rawDirections) ||
       rawDirections < 1 ||
       rawDirections > MAX_DIRECTIONS
     ) {
-      throw new SessionInputError(`directions must be an integer in [1, ${MAX_DIRECTIONS}]`);
+      throw new SessionInputError(
+        `directions must be "auto" or an integer in [1, ${MAX_DIRECTIONS}]`,
+      );
     }
-    directions = rawDirections;
+    requestedDirections = rawDirections;
   }
   const rawRecording = raw.recording;
   let recording: "full" | "fast" = "full";
@@ -285,32 +377,193 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
     }
     recording = rawRecording;
   }
+  assert(
+    requestedDirections === null ||
+      (requestedDirections >= 1 && requestedDirections <= MAX_DIRECTIONS),
+    "requested directions must stay bounded",
+  );
+  return { requestedDirections, recording };
+}
+
+function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
+  const instruction = typeof raw.instruction === "string" ? raw.instruction.trim() : "";
+  if (instruction.length === 0 || instruction.length > MAX_INSTRUCTION_CHARS) {
+    throw new SessionInputError(`instruction must be 1 to ${MAX_INSTRUCTION_CHARS} characters`);
+  }
+  const target = normalizeTarget(raw, targets);
+  let verification: ParsedVerificationRequest;
+  try {
+    verification = parseVerificationRequest(raw.verification);
+  } catch (error) {
+    if (error instanceof VerificationRequestError) {
+      throw new SessionInputError(error.message);
+    }
+    throw error;
+  }
+  const targetUrl = normalizeInputUrl(raw, target, verification);
+  const maxSteps = normalizeMaxSteps(raw);
+  const { targetRoot, targetInstance } = normalizeBindingTarget(raw, target, verification);
+  const { requestedDirections, recording } = normalizeExecution(raw);
   assert(instruction.length > 0, "instruction must survive normalization");
-  assert(directions >= 1 && directions <= MAX_DIRECTIONS, "directions must stay bounded");
+  assert(targetUrl.length === 0 || targetUrl.length <= MAX_URL_CHARS, "target URL bounded");
   return {
     instruction,
     targetUrl,
     maxSteps,
     targetRoot,
     targetInstance,
-    directions,
+    requestedDirections,
     recording,
     targetId: target?.id ?? null,
     targetName: target?.name ?? null,
     targetDescription: target?.description ?? null,
-    repoRoot: target?.repoRoot ?? null,
+    repoRoot: targetRoot ?? target?.repoRoot ?? null,
     requestedModel: normalizeModel(raw),
+    verification,
   };
 }
 
-function branchInstruction(base: string, index: number, directions: number): string {
-  assert(index >= 0 && index < directions, "direction index out of range");
-  if (directions === 1) {
+function normalizeVerificationRecord(
+  parsed: ParsedVerificationRequest,
+  freshContext: FreshVerificationContext | null,
+): NormalizedVerification | null {
+  if (!parsed.provided && !parsed.freshTargets) {
+    return null;
+  }
+  if (parsed.freshTargets) {
+    assert(freshContext !== null, "fresh verification needs resolved context");
+  }
+  const revision = freshContext !== null
+    ? freshContext.expectedRevision
+    : parsed.requestedRevision ?? "HEAD";
+  const mode = freshContext !== null ? freshContext.modeId : parsed.mode;
+  const record: NormalizedVerification = {
+    kind: parsed.kind,
+    requestedRevision: parsed.requestedRevision,
+    revision,
+    base: parsed.base,
+    freshTargets: parsed.freshTargets,
+    resetPolicy: parsed.resetPolicy,
+    mode,
+    driverConfig: {
+      browser: { driver: "playwright", engine: parsed.browserEngine },
+      shell: { driver: parsed.shellDriver, enabled: parsed.shellEnabled },
+      faults: { plan: parsed.faultPlan },
+    },
+  };
+  assert(record.revision.length > 0, "normalized verification needs a revision");
+  assert(record.driverConfig.browser.driver === "playwright", "browser driver name fixed");
+  return record;
+}
+
+interface PreparedPlan {
+  readonly plan: VerificationPlan;
+  readonly direction: PlannedDirection;
+}
+
+function readProfileForStart(root: string | null): VerificationProfile | null {
+  if (root === null) {
+    return null;
+  }
+  assert(root.length > 0, "target root must not be empty");
+  try {
+    return readVerificationProfile(root);
+  } catch (error) {
+    throw new SessionInputError(`verification profile: ${messageOf(error)}`);
+  }
+}
+
+function plannerMaxParallel(freshTargets: boolean, activeCount: number): number {
+  const raw = process.env["REPLAY_PLANNER_MAX_DIRECTIONS"];
+  let configured = MAX_PLANNED_DIRECTIONS;
+  if (raw !== undefined && raw.length > 0) {
+    const value = Number(raw);
+    if (Number.isInteger(value) && value >= 1 && value <= MAX_PLANNED_DIRECTIONS) {
+      configured = value;
+    }
+  }
+  const activeSlots = Math.max(1, maxActiveSessions() - activeCount);
+  const infra = freshTargets ? Math.min(activeSlots, maxFreshTargets()) : activeSlots;
+  const parallel = Math.max(1, Math.min(infra, configured, MAX_PLANNED_DIRECTIONS));
+  assert(parallel >= 1 && parallel <= MAX_PLANNED_DIRECTIONS, "planner parallel bounded");
+  return parallel;
+}
+
+interface StartPlanArgs {
+  readonly input: NormalizedStart;
+  readonly storedVerification: NormalizedVerification | null;
+  readonly freshContext: FreshVerificationContext | null;
+  readonly source: SourceContext | null;
+  readonly profile: VerificationProfile | null;
+  readonly regressions: readonly RegressionScenario[];
+  readonly activeCount: number;
+}
+
+function buildStartPlan(args: StartPlanArgs): VerificationPlan {
+  const { input, storedVerification, freshContext, source, profile, regressions } = args;
+  const plan = buildVerificationPlan({
+    profile,
+    kind: input.verification.kind,
+    revision: storedVerification?.revision ?? null,
+    base: storedVerification?.base ?? null,
+    targetMode: freshContext?.modeId ?? storedVerification?.mode ?? null,
+    freshTargets: input.verification.freshTargets,
+    changedFiles: source?.changedFiles ?? [],
+    manifestGaps: freshContext?.manifest.gaps ?? [],
+    regressionScenarios: regressions,
+    maxParallel: plannerMaxParallel(input.verification.freshTargets, args.activeCount),
+    requestedDirections: input.requestedDirections,
+  });
+  assert(plan.directions.length >= 1, "start plan must contain a direction");
+  return plan;
+}
+
+function buildPlanForRun(
+  record: SessionRecord,
+  profile: VerificationProfile | null,
+  freshCtx: FreshVerificationContext | undefined,
+): VerificationPlan {
+  const regressions = record.targetRoot === null ? [] : loadRegressions(record.targetRoot);
+  const plan = buildVerificationPlan({
+    profile,
+    kind: record.verification?.kind ?? "explore",
+    revision: record.verification?.revision ?? null,
+    base: record.verification?.base ?? null,
+    targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
+    freshTargets: record.verification?.freshTargets ?? false,
+    changedFiles: record.source?.changedFiles ?? [],
+    manifestGaps: freshCtx?.manifest.gaps ?? [],
+    regressionScenarios: regressions,
+    maxParallel: Math.min(MAX_PLANNED_DIRECTIONS, maxFreshTargets()),
+    requestedDirections: null,
+  });
+  assert(plan.directions.length >= 1, "rebuilt plan must have a direction");
+  return plan;
+}
+
+function selectDirection(plan: VerificationPlan, record: SessionRecord): PlannedDirection {
+  const byId = record.directionId === undefined || record.directionId === null
+    ? undefined
+    : plan.directions.find((direction) => direction.id === record.directionId);
+  const byLabel = record.direction === undefined || record.direction === null
+    ? undefined
+    : plan.directions.find((direction) => direction.label === record.direction);
+  const direction = byId ?? byLabel ?? plan.directions[0];
+  assert(direction !== undefined, "plan must contain a direction");
+  return direction;
+}
+
+function branchInstruction(
+  base: string,
+  direction: PlannedDirection,
+  directionCount: number,
+): string {
+  assert(direction.label.length > 0, "planned direction needs a label");
+  assert(direction.brief.length > 0, "planned direction needs a brief");
+  if (directionCount === 1) {
     return base;
   }
-  const lens = DIRECTION_LENSES[index];
-  assert(lens !== undefined, "direction lens must exist");
-  return `${base}\n\nExploration direction: ${lens.label}. ${lens.brief}`;
+  return `${base}\n\nExploration direction: ${direction.label}. ${direction.brief}`;
 }
 
 function readBestEffortSnapshot(catalog: ModelCatalog): Promise<{
@@ -428,17 +681,150 @@ async function loadSourceContext(repoRoot: string | null): Promise<SourceContext
   }
 }
 
+async function resolveStartFreshContext(
+  input: NormalizedStart,
+): Promise<FreshVerificationContext | null> {
+  if (!input.verification.freshTargets) {
+    return null;
+  }
+  assert(input.targetRoot !== null, "fresh verification requires a target root");
+  try {
+    const context = await resolveFreshVerificationContext(
+      input.targetRoot,
+      input.verification.requestedRevision,
+      input.verification.mode,
+    );
+    assert(context.expectedRevision.length > 0, "fresh context needs a revision");
+    return context;
+  } catch (error) {
+    throw new SessionInputError(`verification target: ${messageOf(error)}`);
+  }
+}
+
+function createQueuedRecords(
+  input: NormalizedStart,
+  plan: VerificationPlan,
+  storedVerification: NormalizedVerification | null,
+  source: SourceContext | null,
+  model: string,
+  groupId: string | null,
+  startedAt: number,
+): SessionRecord[] {
+  assert(plan.directions.length >= 1, "plan needs at least one direction");
+  assert(plan.directions.length <= MAX_DIRECTIONS, "plan directions bounded");
+  assert(startedAt > 0, "session start timestamp must be positive");
+  const sessions: SessionRecord[] = [];
+  for (const direction of plan.directions) {
+    const id = newSessionId();
+    const record: SessionRecord = {
+      id,
+      instruction: branchInstruction(input.instruction, direction, plan.directions.length),
+      targetUrl: input.targetUrl,
+      maxSteps: input.maxSteps,
+      targetRoot: input.targetRoot,
+      targetInstance: input.targetInstance,
+      targetId: input.targetId,
+      targetName: input.targetName,
+      targetDescription: input.targetDescription,
+      source,
+      groupId,
+      direction: direction.label,
+      directionId: direction.id,
+      recording: input.recording,
+      verification: storedVerification,
+      targetBinding: null,
+      model,
+      status: "queued",
+      verdict: "unknown",
+      summary: null,
+      findings: [],
+      error: null,
+      startedAt,
+      finishedAt: null,
+      durationMs: null,
+      stepCount: 0,
+      artifacts: {
+        video: null,
+        trace: null,
+        telemetry: null,
+        scenario: null,
+        plan: null,
+        report: null,
+        states: null,
+        coverage: null,
+        playwrightExport: null,
+        pytestExport: null,
+      },
+      usage: emptyUsage(),
+    };
+    sessions.push(record);
+  }
+  assert(sessions.length === plan.directions.length, "queued sessions must match plan");
+  assert(sessions.length <= MAX_DIRECTIONS, "queued sessions must stay bounded");
+  return sessions;
+}
+
+function persistConfirmedRegressions(
+  root: string,
+  sessionId: string,
+  candidates: AgentResult["candidates"],
+  scenario: AgentResult["scenario"],
+  findings: readonly Finding[],
+  verdict: SessionVerdict,
+  revision: string | null,
+): void {
+  assert(root.length > 0, "regression persistence needs a target root");
+  const incoming: RegressionScenario[] = [];
+  for (const finding of findings) {
+    if (finding.id === undefined || finding.reproduction?.deterministic !== true) {
+      continue;
+    }
+    const candidate = candidates.find((item) => item.id === finding.id);
+    if (candidate === undefined) {
+      continue;
+    }
+    try {
+      incoming.push(
+        createRegressionScenario({
+          title: candidate.title,
+          severity: candidate.severity,
+          expected: candidate.expected,
+          actual: candidate.actual,
+          steps: scenario.slice(0, candidate.stepCount),
+          oracle: candidate.oracle,
+          sourceSessionId: sessionId,
+          lastRevision: revision,
+          verdictAtCapture: verdict,
+        }),
+      );
+    } catch {
+      continue;
+    }
+  }
+  if (incoming.length > 0) {
+    upsertRegressions(root, incoming);
+  }
+}
+
 export class SessionManager {
   private readonly store: SessionStore;
   private readonly targets: TargetStore;
   private readonly catalog: ModelCatalog;
+  private readonly orchestrator: FreshTargetProvisioner;
   private readonly active = new Map<string, ActiveSession>();
   private readonly listeners = new Map<string, Set<EventListener>>();
+  private readonly freshContexts = new Map<string, FreshVerificationContext>();
+  private readonly preparedPlans = new Map<string, PreparedPlan>();
 
   constructor(store: SessionStore, options: SessionManagerOptions = {}) {
     this.store = store;
     this.targets = options.targets ?? new TargetStore();
     this.catalog = options.catalog ?? new ModelCatalog();
+    const runnerUrl = process.env["REPLAY_TARGET_RUNNER_URL"];
+    const remote = typeof runnerUrl === "string" && runnerUrl.length > 0
+      ? new RemoteFreshTargetOrchestrator({ endpoint: runnerUrl })
+      : null;
+    this.orchestrator = options.freshOrchestrator ?? remote ?? new FreshTargetOrchestrator();
   }
 
   subscribe(id: string, afterSeq: number, listener: EventListener): () => void {
@@ -505,6 +891,42 @@ export class SessionManager {
     };
   }
 
+  async plan(raw: Partial<StartSessionRequest>): Promise<{
+    readonly plan: VerificationPlan;
+    readonly source: SourceContext | null;
+    readonly verification: NormalizedVerification | null;
+    readonly targetRoot: string | null;
+    readonly targetInstance: string | null;
+  }> {
+    assert(raw !== null && typeof raw === "object", "plan request must be an object");
+    const planRaw = raw.instruction === undefined || raw.instruction === null
+      ? { ...raw, instruction: "Plan preview" }
+      : raw;
+    const input = normalizeInput(planRaw, this.targets);
+    const freshContext = await resolveStartFreshContext(input);
+    const storedVerification = normalizeVerificationRecord(input.verification, freshContext);
+    const source = await loadSourceContext(input.repoRoot);
+    const profile = readProfileForStart(input.targetRoot);
+    const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
+    const plan = buildStartPlan({
+      input,
+      storedVerification,
+      freshContext,
+      source,
+      profile,
+      regressions,
+      activeCount: this.active.size,
+    });
+    assert(plan.directions.length >= 1, "plan preview needs at least one direction");
+    return {
+      plan,
+      source,
+      verification: storedVerification,
+      targetRoot: input.targetRoot,
+      targetInstance: input.targetInstance,
+    };
+  }
+
   list(): SessionRecord[] {
     const sessions = this.store.list();
     assert(sessions.length <= 100, "listed sessions must stay bounded");
@@ -528,60 +950,67 @@ export class SessionManager {
     const input = normalizeInput(raw, this.targets);
     const resolved = await resolveRunModel(this.catalog, input.requestedModel);
     const limit = maxActiveSessions();
-    if (this.active.size + input.directions > limit) {
-      throw new SessionInputError(
-        `too many active sessions (limit ${limit}); wait for one to finish`,
-      );
-    }
     const chromium = chromiumStatus();
-    if (!chromium.installed) {
+    if (input.verification.browserEngine === "chromium" && !chromium.installed) {
       throw new SessionInputError(
         `Chromium is not installed at ${chromium.executablePath}. ` +
           `Run "${chromium.installCommand}" to install it.`,
       );
     }
+    const freshContext = await resolveStartFreshContext(input);
+    const storedVerification = normalizeVerificationRecord(
+      input.verification,
+      freshContext,
+    );
     const source = await loadSourceContext(input.repoRoot);
-    const groupId = input.directions > 1 ? newSessionId().replace(/^s-/, "g-") : null;
-    const sessions: SessionRecord[] = [];
-    const startedAt = Date.now();
-    for (let index = 0; index < input.directions; index += 1) {
-      const id = newSessionId();
-      const lens = input.directions > 1 ? DIRECTION_LENSES[index] : undefined;
-      const record: SessionRecord = {
-        id,
-        instruction: branchInstruction(input.instruction, index, input.directions),
-        targetUrl: input.targetUrl,
-        maxSteps: input.maxSteps,
-        targetRoot: input.targetRoot,
-        targetInstance: input.targetInstance,
-        targetId: input.targetId,
-        targetName: input.targetName,
-        targetDescription: input.targetDescription,
-        source,
-        groupId,
-        direction: lens?.label ?? null,
-        recording: input.recording,
-        model: resolved.model,
-        status: "queued",
-        verdict: "unknown",
-        summary: null,
-        findings: [],
-        error: null,
-        startedAt,
-        finishedAt: null,
-        durationMs: null,
-        stepCount: 0,
-        artifacts: { video: null, trace: null, telemetry: null },
-        usage: emptyUsage(),
-      };
-      this.store.create(record);
-      sessions.push(record);
+    const profile = readProfileForStart(input.targetRoot);
+    const regressions = input.targetRoot === null
+      ? []
+      : loadRegressions(input.targetRoot);
+    const plan = buildStartPlan({
+      input,
+      storedVerification,
+      freshContext,
+      source,
+      profile,
+      regressions,
+      activeCount: this.active.size,
+    });
+    if (this.active.size + plan.directions.length > limit) {
+      throw new SessionInputError(
+        `too many active sessions (limit ${limit}); wait for one to finish`,
+      );
     }
+    const groupId = plan.directions.length > 1
+      ? newSessionId().replace(/^s-/, "g-")
+      : null;
+    const startedAt = Date.now();
+    const sessions = createQueuedRecords(
+      input,
+      plan,
+      storedVerification,
+      source,
+      resolved.model,
+      groupId,
+      startedAt,
+    );
     for (const record of sessions) {
+      const direction = selectDirection(plan, record);
+      this.store.create(record);
+      if (freshContext !== null) {
+        this.freshContexts.set(record.id, freshContext);
+      }
+      this.preparedPlans.set(record.id, { plan, direction });
       const controller = new AbortController();
-      this.active.set(record.id, { controller, browser: null });
+      this.active.set(record.id, {
+        controller,
+        gate: new PauseGate(),
+        browser: null,
+        takeoverSeq: 0,
+      });
       void this.run(record.id, record, controller);
     }
+    assert(sessions.length === plan.directions.length, "started session count matches plan");
     assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
     return { sessions, groupId };
   }
@@ -594,6 +1023,96 @@ export class SessionManager {
     }
     active.controller.abort();
     return true;
+  }
+
+  private emitSystemEvent(id: string, type: string, data: Record<string, unknown>): void {
+    assert(id.length > 0, "system event needs a session id");
+    assert(type.length > 0, "system event needs a type");
+    try {
+      const events = this.store.readEvents(id);
+      const seq = (events[events.length - 1]?.seq ?? -1) + 1;
+      const event: SessionEvent = { seq, ts: Date.now(), type, data };
+      this.store.appendEvent(id, event);
+      this.notify(id, event);
+    } catch {
+      return;
+    }
+  }
+
+  pause(id: string): boolean {
+    assert(id.length > 0, "pause needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      return false;
+    }
+    if (active.gate.pause()) {
+      this.emitSystemEvent(id, "human.pause", { paused: true });
+    }
+    return active.gate.paused;
+  }
+
+  async takeover(id: string, raw: unknown): Promise<TakeoverResult> {
+    assert(id.length > 0, "takeover needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      throw new TakeoverStateError("session is not running");
+    }
+    if (!active.gate.paused) {
+      throw new TakeoverStateError("session must be paused before takeover");
+    }
+    if (active.browser === null) {
+      throw new TakeoverStateError("browser is not ready");
+    }
+    const request = parseTakeoverRequest(raw);
+    if (active.takeoverSeq >= MAX_TAKEOVER_ACTIONS) {
+      throw new TakeoverStateError("takeover action limit reached");
+    }
+    active.takeoverSeq += 1;
+    const seq = TAKEOVER_STEP_BASE + active.takeoverSeq;
+    let observation: BrowserObservation;
+    try {
+      observation = await active.browser.execute(request.action, request.args, seq);
+    } catch (error) {
+      if (error instanceof BrowserBusyError) {
+        throw new TakeoverStateError(error.message);
+      }
+      if (error instanceof TakeoverInputError || error instanceof TakeoverStateError) {
+        throw error;
+      }
+      throw new TakeoverStateError(messageOf(error));
+    }
+    const data = {
+      seq,
+      action: request.action,
+      args: request.args,
+      ok: observation.ok,
+      summary: observation.summary,
+      error: observation.error,
+      screenshot: observation.screenshot,
+    };
+    this.emitSystemEvent(id, "human.action", data);
+    assert(seq > TAKEOVER_STEP_BASE && seq <= TAKEOVER_STEP_BASE + MAX_TAKEOVER_ACTIONS, "seq");
+    return {
+      ok: observation.ok,
+      action: request.action,
+      seq,
+      summary: observation.summary,
+      error: observation.error,
+      screenshot: observation.screenshot,
+      snapshot: observation.snapshot,
+    };
+  }
+
+  resume(id: string): boolean {
+    assert(id.length > 0, "resume needs a session id");
+    const active = this.active.get(id);
+    if (active === undefined) {
+      return false;
+    }
+    if (active.gate.resume()) {
+      this.emitSystemEvent(id, "human.resume", { paused: false });
+    }
+    return active.gate.paused;
   }
 
   close(): void {
@@ -619,7 +1138,12 @@ export class SessionManager {
         continue;
       }
       const controller = new AbortController();
-      this.active.set(session.id, { controller, browser: null });
+      this.active.set(session.id, {
+        controller,
+        gate: new PauseGate(),
+        browser: null,
+        takeoverSeq: 0,
+      });
       void this.run(session.id, session, controller);
       started += 1;
     }
@@ -643,20 +1167,30 @@ export class SessionManager {
     id: string,
     record: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
-  ): Promise<{ readonly browser: BrowserDriver; readonly snapshot: BrowserSnapshot }> {
+    profile: VerificationProfile | null,
+    targetUrl: string,
+  ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
-    const browser = new BrowserDriver({
-      targetUrl: record.targetUrl,
+    assert(targetUrl.length > 0, "browser launch URL must be set");
+    const driver = new BrowserDriver({
+      targetUrl,
       sessionId: id,
       artifactsDir: this.store.artifactsDir(id),
       recording: record.recording ?? "full",
+      engine: record.verification?.driverConfig.browser.engine ?? "chromium",
+      faults: faultRulesFor(
+        profile,
+        record.verification?.driverConfig.faults.plan ?? null,
+      ),
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
+    const browser = new SerializedBrowser(driver);
     const active = this.active.get(id);
     if (active !== undefined) {
       active.browser = browser;
     }
+    emit("driver", { kind: "browser", descriptor: browser.descriptor });
     const snapshot = await browser.launch();
     assert(snapshot.url.length > 0, "initial snapshot must include URL");
     emit("initial_state", {
@@ -668,7 +1202,57 @@ export class SessionManager {
     return { browser, snapshot };
   }
 
-  private async closeBrowser(browser: BrowserDriver | null): Promise<{
+  private async launchShell(
+    id: string,
+    record: SessionRecord,
+    profile: VerificationProfile | null,
+    emit: (type: string, data: Record<string, unknown>) => void,
+  ): Promise<{ readonly driver: ShellCapability; readonly services: readonly string[] } | null> {
+    assert(id.length > 0, "shell session id must be set");
+    assert(record.targetRoot === null || record.targetRoot.length > 0, "target root must be valid");
+    if (record.targetRoot === null || record.targetInstance === null) {
+      return null;
+    }
+    const shellPreference = record.verification?.driverConfig.shell.enabled ?? null;
+    if (shellPreference === false) {
+      return null;
+    }
+    if (profile === null || !profile.shell.enabled) {
+      if (shellPreference === true) {
+        throw new Error("Shell was requested but the target profile does not enable shell");
+      }
+      return null;
+    }
+    const backend = record.verification?.driverConfig.shell.driver ?? "target-exec";
+    let driver: ShellCapability;
+    if (backend === "remote-http") {
+      const endpoint = process.env["REPLAY_REMOTE_RUNNER_URL"];
+      if (typeof endpoint !== "string" || endpoint.length === 0) {
+        throw new Error("remote shell driver requires REPLAY_REMOTE_RUNNER_URL");
+      }
+      driver = new RemoteShellDriver({
+        profile,
+        endpoint,
+        artifactsDir: this.store.artifactsDir(id),
+      });
+    } else {
+      const paths = targetPaths(record.targetRoot);
+      const manifest = readManifest(paths);
+      driver = new TargetShellDriver({
+        paths,
+        manifest,
+        instanceName: record.targetInstance,
+        profile,
+        artifactsDir: this.store.artifactsDir(id),
+      });
+    }
+    driver.start();
+    emit("driver", { kind: "shell", descriptor: driver.descriptor });
+    assert(driver.lifecycleState() === "active", "shell driver must be active after start");
+    return { driver, services: profile.shell.allowedServices };
+  }
+
+  private async closeBrowser(browser: SerializedBrowser | null): Promise<{
     readonly artifacts: SessionRecord["artifacts"];
     readonly error: string | null;
   }> {
@@ -690,18 +1274,51 @@ export class SessionManager {
     }
   }
 
+  private async releaseFreshTarget(
+    lease: FreshTargetLease | null,
+    state: RunState,
+  ): Promise<void> {
+    if (lease === null) {
+      return;
+    }
+    assert(state.stepCount >= 0, "lease release needs valid run state");
+    try {
+      await lease.release();
+    } catch (error) {
+      const message = `fresh target cleanup failed: ${messageOf(error)}`;
+      state.error = state.error ?? message;
+    }
+  }
+
   private async finalizeRun(
     id: string,
     queued: SessionRecord,
     emit: (type: string, data: Record<string, unknown>) => void,
     state: RunState,
-    browser: BrowserDriver | null,
+    browser: SerializedBrowser | null,
+    shell: ShellCapability | null,
+    lease: FreshTargetLease | null,
+    proxy: FaultProxyServer | null,
   ): Promise<void> {
     assert(id.length > 0, "finalize needs a session id");
     assert(state.stepCount >= 0, "final step count must be non-negative");
+    if (shell !== null) {
+      try {
+        await shell.close();
+      } catch {
+        state.error = state.error ?? "shell driver close failed";
+      }
+    }
     const closed = await this.closeBrowser(browser);
     state.error = state.error ?? closed.error;
     state.artifacts = { ...state.artifacts, ...closed.artifacts };
+    if (proxy !== null) {
+      try {
+        await proxy.close();
+      } catch {
+        state.error = state.error ?? "fault proxy close failed";
+      }
+    }
     try {
       const telemetry = await collectTelemetry(this.store, id, queued);
       if (telemetry !== null) {
@@ -710,6 +1327,9 @@ export class SessionManager {
     } catch {
       state.artifacts = { ...state.artifacts };
     }
+    await this.releaseFreshTarget(lease, state);
+    this.freshContexts.delete(id);
+    this.preparedPlans.delete(id);
     const finishedAt = Date.now();
     const durationMs = Math.max(0, finishedAt - queued.startedAt);
     assert(durationMs >= 0, "session duration must be non-negative");
@@ -719,6 +1339,8 @@ export class SessionManager {
       verdict: state.verdict,
       summary: state.summary,
       findings: state.findings,
+      quarantinedFindings: state.quarantinedFindings,
+      referee: state.referee,
       error: state.error,
       finishedAt,
       durationMs,
@@ -799,50 +1421,175 @@ export class SessionManager {
     }
   }
 
+  private async provisionFreshLease(
+    id: string,
+    record: SessionRecord,
+    emit: (type: string, data: Record<string, unknown>) => void,
+    signal: AbortSignal,
+  ): Promise<{ readonly record: SessionRecord; readonly lease: FreshTargetLease }> {
+    assert(record.verification?.freshTargets === true, "provision needs fresh verification");
+    assert(record.targetRoot !== null, "fresh verification needs a target root");
+    let context = this.freshContexts.get(id);
+    if (context === undefined) {
+      const revision = record.verification.revision;
+      context = await resolveFreshVerificationContext(
+        record.targetRoot,
+        revision,
+        record.verification.mode,
+      );
+      this.freshContexts.set(id, context);
+    }
+    const lease = await this.orchestrator.provision(id, context, signal);
+    try {
+      const updated: SessionRecord = {
+        ...record,
+        targetUrl: lease.binding.entryUrl,
+        targetInstance: lease.binding.instance,
+        targetBinding: lease.binding,
+      };
+      this.store.writeMeta({ ...updated, status: "running", startedAt: record.startedAt });
+      emit("target.binding", { ...lease.binding });
+      assert(updated.targetInstance === lease.binding.instance, "fresh instance id must bind");
+      return { record: updated, lease };
+    } catch (error) {
+      try {
+        await lease.release();
+      } catch (releaseError) {
+        void releaseError;
+      }
+      throw error;
+    }
+  }
+
   private async run(
     id: string,
     queued: SessionRecord,
     controller: AbortController,
   ): Promise<void> {
-    let browser: BrowserDriver | null = null;
+    let browser: SerializedBrowser | null = null;
+    let shell: ShellCapability | null = null;
+    let lease: FreshTargetLease | null = null;
+    let proxy: FaultProxyServer | null = null;
+    let record = queued;
     const state: RunState = {
       status: "completed",
       verdict: "unknown",
       summary: null,
       findings: [],
+      quarantinedFindings: [],
+      referee: null,
       error: null,
       stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null },
+      artifacts: {
+        video: null,
+        trace: null,
+        telemetry: null,
+        scenario: null,
+        plan: null,
+        report: null,
+        states: null,
+        coverage: null,
+        playwrightExport: null,
+        pytestExport: null,
+      },
       usage: emptyUsage(),
     };
     const existing = this.store.readEvents(id);
     const lastSeq = existing[existing.length - 1]?.seq ?? -1;
     const emit = this.createEmitter(id, state, lastSeq + 1);
     const agentEvent = (type: string, data: Record<string, unknown>): void => {
-      this.forwardAgentEvent(id, queued, state, emit, type, data);
+      this.forwardAgentEvent(id, record, state, emit, type, data);
     };
     try {
-      this.store.writeMeta({ ...queued, status: "running", startedAt: queued.startedAt });
+      this.store.writeMeta({ ...record, status: "running", startedAt: record.startedAt });
       emit("session.status", { status: "running" });
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
       }
-      const launched = await this.launchBrowser(id, queued, emit);
+      if (record.verification?.freshTargets === true) {
+        const provisioned = await this.provisionFreshLease(
+          id,
+          record,
+          emit,
+          controller.signal,
+        );
+        record = provisioned.record;
+        lease = provisioned.lease;
+        if (controller.signal.aborted) {
+          throw new SessionStoppedError();
+        }
+      }
+      const profile = record.targetRoot === null
+        ? null
+        : readVerificationProfile(record.targetRoot);
+      if (profile?.reset.strategy === "snapshot") {
+        if (record.targetRoot === null || record.targetInstance === null) {
+          throw new Error("snapshot reset requires an attached target instance");
+        }
+        const paths = targetPaths(record.targetRoot);
+        const manifest = readManifest(paths);
+        const snapshot = await prepareTargetSnapshot(paths, manifest, record.targetInstance);
+        emit("reset.prepared", {
+          strategy: "snapshot",
+          instance: record.targetInstance,
+          imageId: snapshot.imageId,
+        });
+      }
+      let browserTargetUrl = record.targetUrl;
+      if (profile !== null && profile.proxyFaults.length > 0) {
+        proxy = new FaultProxyServer({
+          targetUrl: record.targetUrl,
+          rules: profile.proxyFaults,
+          onLog: (entry) => emit("log", { channel: "proxy_fault", ...entry }),
+        });
+        browserTargetUrl = await proxy.start();
+        emit("proxy", {
+          entryUrl: browserTargetUrl,
+          rules: profile.proxyFaults.length,
+        });
+      }
+      const launched = await this.launchBrowser(
+        id,
+        record,
+        emit,
+        profile,
+        browserTargetUrl,
+      );
       browser = launched.browser;
       if (controller.signal.aborted) {
         throw new SessionStoppedError();
       }
+      const freshCtx = this.freshContexts.get(id);
+      const regressions = record.targetRoot === null
+        ? []
+        : loadRegressions(record.targetRoot);
+      const prepared = this.preparedPlans.get(id);
+      this.preparedPlans.delete(id);
+      const plan = prepared?.plan ?? buildPlanForRun(record, profile, freshCtx);
+      const direction = prepared?.direction ?? selectDirection(plan, record);
+      const selectedRegressions = regressions.filter((scenario) =>
+        plan.selectedRegressionIds.includes(scenario.id) &&
+        direction.regressionIds.includes(scenario.id)
+      );
+      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
+      state.artifacts = { ...state.artifacts, plan: planArtifact };
+      emit("plan", { plan });
+      const launchedShell = await this.launchShell(id, record, profile, emit);
+      shell = launchedShell?.driver ?? null;
       const result = await runAgent({
         sessionId: id,
-        instruction: queued.instruction,
-        targetUrl: queued.targetUrl,
-        targetName: queued.targetName ?? null,
-        targetDescription: queued.targetDescription ?? null,
-        source: queued.source ?? null,
-        maxSteps: queued.maxSteps,
-        model: queued.model,
+        instruction: record.instruction,
+        targetUrl: browserTargetUrl,
+        targetName: record.targetName ?? null,
+        targetDescription: record.targetDescription ?? null,
+        source: record.source ?? null,
+        maxSteps: record.maxSteps,
+        model: record.model,
         signal: controller.signal,
         browser,
+        shell,
+        shellServices: launchedShell?.services ?? [],
+        control: this.active.get(id)?.gate ?? null,
         initialSnapshot: launched.snapshot,
         state: {
           load: () => this.store.readAgentState(id),
@@ -850,21 +1597,182 @@ export class SessionManager {
         },
         onEvent: agentEvent,
       });
-      state.verdict = result.verdict;
+      const statesText = `${JSON.stringify(result.stateGraph, null, 2)}\n`;
+      assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
+      state.artifacts = { ...state.artifacts, states: "states.json" };
+      emit("state_graph", {
+        nodes: result.stateGraph.nodes.length,
+        edges: result.stateGraph.edges.length,
+        frontier: result.stateGraph.frontier.length,
+        overflow: result.stateGraph.overflow,
+      });
+      const detectors = browser.detectors();
+      const target = record.targetRoot !== null && record.targetInstance !== null
+        ? { root: record.targetRoot, instance: record.targetInstance }
+        : null;
+      const verified = (record.verification?.kind !== undefined &&
+        record.verification.kind !== "explore") ||
+        (profile !== null && profile.claims.length > 0);
+      const usesModeProbe = profile?.claims.some(
+        (claim) => claim.oracle.kind === "mode_parity",
+      ) === true;
+      let modeProbe: TargetModeProbe | null = null;
+      if (usesModeProbe && record.targetRoot !== null && record.targetInstance !== null) {
+        const paths = targetPaths(record.targetRoot);
+        const manifest = readManifest(paths);
+        modeProbe = new TargetModeProbe(paths, manifest, record.targetInstance);
+      }
+      const usesBaseProbe = profile?.claims.some(
+        (claim) => claim.oracle.kind === "differential_json",
+      ) === true;
+      let baseProbe: BaseTargetProbe | null = null;
+      if (
+        usesBaseProbe &&
+        record.targetRoot !== null &&
+        record.verification?.base !== null &&
+        record.verification?.base !== undefined
+      ) {
+        baseProbe = new BaseTargetProbe({
+          root: record.targetRoot,
+          baseRef: record.verification.base,
+          modeId: record.targetBinding?.mode ?? record.verification.mode ?? null,
+        });
+        const provisioned = await baseProbe.provision();
+        if (!provisioned) {
+          emit("base_probe.failed", { error: baseProbe.error });
+        }
+      }
+      let referee: Awaited<ReturnType<typeof runReferee>>;
+      const baseProbeForRun = baseProbe;
+      try {
+        referee = await runReferee({
+          sessionId: id,
+          artifactsDir: this.store.artifactsDir(id),
+          mode: verified ? "verified" : "ad-hoc",
+          target,
+          profile,
+          scenario: result.scenario,
+          scenarioOverflow: result.scenarioOverflow,
+          candidates: result.candidates,
+          legacyFindings: result.findings,
+          detectors,
+          budgetExhausted: result.budgetExhausted,
+          claimIds: direction.claimIds,
+          regressionScenarios: selectedRegressions,
+          probeMode: modeProbe === null
+            ? undefined
+            : (mode, path) => modeProbe.fetchMode(mode, path),
+          probeBase: baseProbeForRun === null
+            ? undefined
+            : (path) => baseProbeForRun.fetchBase(path),
+          shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
+          faultPlan: record.verification?.driverConfig.faults.plan ?? null,
+          proxyUrl: proxy?.entryUrl ?? null,
+          signal: controller.signal,
+        });
+      } finally {
+        if (modeProbe !== null) {
+          await modeProbe.close();
+        }
+        if (baseProbe !== null) {
+          await baseProbe.close();
+        }
+      }
+      state.verdict = referee.verdict;
       state.summary = result.summary;
-      state.findings = result.findings;
-      emit("result", { status: state.verdict, summary: state.summary, findings: state.findings });
+      state.findings = referee.findings;
+      state.quarantinedFindings = referee.quarantinedFindings;
+      state.referee = referee.report;
+      if (record.targetRoot !== null && referee.findings.length > 0) {
+        try {
+          persistConfirmedRegressions(
+            record.targetRoot,
+            id,
+            result.candidates,
+            result.scenario,
+            referee.findings,
+            referee.verdict,
+            record.targetBinding?.revision ?? record.verification?.revision ?? null,
+          );
+        } catch (caught) {
+          state.error = state.error ?? `regression persistence failed: ${messageOf(caught)}`;
+        }
+      }
+      if (record.targetRoot !== null) {
+        try {
+          const pack = loadRegressions(record.targetRoot);
+          if (pack.length > 0) {
+            const exportDir = join(this.store.artifactsDir(id), "exports");
+            mkdirSync(exportDir, { recursive: true });
+            const playwright = renderPlaywrightExport(pack);
+            const pytest = renderPytestExport(pack);
+            writeFileSync(join(exportDir, "regressions.playwright.ts"), playwright);
+            writeFileSync(join(exportDir, "regressions.pytest.py"), pytest);
+            state.artifacts = {
+              ...state.artifacts,
+              playwrightExport: "exports/regressions.playwright.ts",
+              pytestExport: "exports/regressions.pytest.py",
+            };
+          }
+        } catch (caught) {
+          state.error = state.error ?? `regression export failed: ${messageOf(caught)}`;
+        }
+      }
+      const reportText = `${JSON.stringify({
+        version: 1,
+        sessionId: id,
+        plan,
+        referee: referee.report,
+        findings: referee.findings,
+        quarantinedFindings: referee.quarantinedFindings,
+        scenario: "scenario.json",
+      }, null, 2)}\n`;
+      assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
+      const coverage = buildCoverageReport({
+        sessionId: id,
+        states: {
+          nodes: result.stateGraph.nodes.length,
+          edges: result.stateGraph.edges.length,
+          frontier: result.stateGraph.frontier.length,
+          overflow: result.stateGraph.overflow,
+        },
+        selectedClaims: direction.claimIds,
+        selectedRegressionIds: plan.selectedRegressionIds,
+        claims: referee.report.claims,
+        detectorIssues: referee.report.detectorIssues,
+        gaps: plan.gaps,
+      });
+      const coverageText = `${JSON.stringify(coverage, null, 2)}\n`;
+      assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");
+      writeFileSync(join(this.store.artifactsDir(id), "coverage.json"), coverageText);
+      state.artifacts = {
+        ...state.artifacts,
+        scenario: "scenario.json",
+        report: "report.json",
+        coverage: "coverage.json",
+      };
+      emit("referee", { report: referee.report, summary: referee.summary });
+      emit("result", {
+        status: state.verdict,
+        summary: state.summary,
+        findings: state.findings,
+        quarantinedFindings: state.quarantinedFindings,
+        referee: state.referee,
+      });
     } catch (caught) {
       if (caught instanceof SessionStoppedError || controller.signal.aborted) {
         state.status = "stopped";
         state.error = "Stopped by user";
       } else {
         state.status = "failed";
+        state.verdict = "blocked";
         state.error = messageOf(caught);
         emit("error", { message: state.error });
       }
     } finally {
-      await this.finalizeRun(id, queued, emit, state, browser);
+      await this.finalizeRun(id, record, emit, state, browser, shell, lease, proxy);
     }
     assert(state.stepCount >= 0, "run state must stay valid");
   }

@@ -23,7 +23,9 @@ import { formatDate, formatDuration, truncate } from "@/format";
 import type { Target, Health, ModelsResponse, PublicSettings, SessionRecord } from "@/types";
 
 const DEFAULT_INSTRUCTION = "Verify the invariants for the feature branch.";
-const AUTOMATIC_DIRECTIONS = 4;
+const DIRECTION_OPTIONS = ["auto", "1", "2", "3", "4", "5", "6", "7", "8"] as const;
+const BROWSER_ENGINE_OPTIONS = ["chromium", "firefox", "webkit"] as const;
+const SHELL_CHOICES = ["default", "target-exec", "remote-http", "off"] as const;
 const TEXTAREA_CLASS =
   "min-h-32 w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm " +
   "outline-none transition-colors placeholder:text-muted-foreground " +
@@ -78,34 +80,72 @@ function useRecentSessions(): [SessionRecord[], () => Promise<void>] {
   return [query.data?.sessions ?? [], query.refresh];
 }
 
-function TelemetryFields({
+function VerificationModeField({
+  kind,
+  setKind,
+}: {
+  readonly kind: RunFormState["verificationKind"];
+  readonly setKind: (value: RunFormState["verificationKind"]) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor="verification-kind">Verification mode</Label>
+      <select
+        className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
+        id="verification-kind"
+        onChange={(event) => setKind(event.target.value as RunFormState["verificationKind"])}
+        value={kind}
+      >
+        <option value="explore">Explore shared target URL</option>
+        <option value="bootstrap">Bootstrap fresh isolated targets</option>
+        <option value="commit">Verify commit on fresh isolated targets</option>
+        <option value="pr">Verify PR / base-vs-head on fresh targets</option>
+      </select>
+      {kind !== "explore" ? (
+        <p className="text-xs text-muted-foreground">
+          Builds the target from the selected repository revision and allocates one fresh target
+          per direction. The target must have a repoRoot or a target root path below.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function TargetContextFields({
   targetRoot,
   setTargetRoot,
   targetInstance,
   setTargetInstance,
+  showInstance,
 }: {
   readonly targetRoot: string;
   readonly setTargetRoot: (value: string) => void;
   readonly targetInstance: string;
   readonly setTargetInstance: (value: string) => void;
+  readonly showInstance: boolean;
 }) {
   return (
-    <details className="rounded-lg border border-border px-3 py-2 text-sm">
-      <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-        Attach target telemetry (optional)
-      </summary>
-      <div className="mt-3 space-y-3">
-        <div className="space-y-1.5">
-          <Label htmlFor="target-root">Target root directory</Label>
-          <Input
-            id="target-root"
-            onChange={(event) => setTargetRoot(event.target.value)}
-            placeholder="/path/to/repo"
-            value={targetRoot}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="target-instance">Target instance name</Label>
+    <div className="space-y-3 rounded-lg border border-border px-3 py-3">
+      <div className="space-y-1">
+        <Label className="text-xs font-medium" htmlFor="target-root">
+          Target root / repo path (optional for URL explore)
+        </Label>
+        <Input
+          id="target-root"
+          onChange={(event) => setTargetRoot(event.target.value)}
+          placeholder="/path/to/repo"
+          value={targetRoot}
+        />
+        <p className="text-[11px] leading-snug text-muted-foreground">
+          Same source context as the CLI: when set, the backend agent receives branch, diff,
+          changed files and read_file access. Required for fresh bootstrap/commit/PR runs.
+        </p>
+      </div>
+      {showInstance ? (
+        <div className="space-y-1">
+          <Label className="text-xs font-medium" htmlFor="target-instance">
+            Target instance name (optional)
+          </Label>
           <Input
             id="target-instance"
             onChange={(event) => setTargetInstance(event.target.value)}
@@ -113,11 +153,148 @@ function TelemetryFields({
             value={targetInstance}
           />
         </div>
-      </div>
-    </details>
+      ) : null}
+    </div>
   );
 }
 
+function OptionsSelect({
+  id,
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly onChange: (value: string) => void;
+  readonly options: readonly { readonly value: string; readonly label: string }[];
+}) {
+  return (
+    <div className="space-y-1">
+      <Label className="text-xs font-medium" htmlFor={id}>
+        {label}
+      </Label>
+      <select
+        className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
+        id={id}
+        onChange={(event) => onChange(event.target.value)}
+        value={value}
+      >
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function LabeledInput({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder,
+  className = "",
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly onChange: (value: string) => void;
+  readonly placeholder: string;
+  readonly className?: string;
+}) {
+  return (
+    <div className={`space-y-1 ${className}`}>
+      <Label className="text-xs font-medium" htmlFor={id}>
+        {label}
+      </Label>
+      <Input
+        id={id}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        value={value}
+      />
+    </div>
+  );
+}
+
+const DIRECTION_SELECT_OPTIONS = DIRECTION_OPTIONS.map((option) => ({
+  value: option,
+  label: option === "auto" ? "Auto (planner chooses)" : option,
+}));
+const BROWSER_SELECT_OPTIONS = BROWSER_ENGINE_OPTIONS.map((engine) => ({
+  value: engine,
+  label: engine,
+}));
+const SHELL_SELECT_OPTIONS = SHELL_CHOICES.map((choice) => ({
+  value: choice,
+  label: choice === "default"
+    ? "Default (from verify.json)"
+    : choice === "off"
+      ? "Disabled"
+      : choice,
+}));
+
+function VerificationOptionsFields({ form }: { readonly form: RunFormState }) {
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <OptionsSelect
+        id="run-directions"
+        label="Directions (auto = planner capacity)"
+        onChange={form.setDirections}
+        options={DIRECTION_SELECT_OPTIONS}
+        value={form.directions}
+      />
+      <OptionsSelect
+        id="run-browser-engine"
+        label="Browser engine"
+        onChange={form.setBrowserEngine}
+        options={BROWSER_SELECT_OPTIONS}
+        value={form.browserEngine}
+      />
+      <OptionsSelect
+        id="run-shell"
+        label="Shell driver"
+        onChange={form.setShellChoice}
+        options={SHELL_SELECT_OPTIONS}
+        value={form.shellChoice}
+      />
+      <LabeledInput
+        id="run-mode"
+        label="Target mode (optional)"
+        onChange={form.setMode}
+        placeholder="full / mock / default"
+        value={form.mode}
+      />
+      <LabeledInput
+        id="run-revision"
+        label="Revision (optional)"
+        onChange={form.setRevision}
+        placeholder="HEAD or checked-out commit"
+        value={form.revision}
+      />
+      <LabeledInput
+        id="run-base"
+        label="Base ref (optional)"
+        onChange={form.setBase}
+        placeholder="main"
+        value={form.base}
+      />
+      <LabeledInput
+        className="sm:col-span-2"
+        id="run-fault-plan"
+        label="Fault plan (optional)"
+        onChange={form.setFaultPlan}
+        placeholder="named plan from verify.json, e.g. degraded"
+        value={form.faultPlan}
+      />
+    </div>
+  );
+}
 interface RunFormState {
   readonly instruction: string;
   readonly setInstruction: (value: string) => void;
@@ -127,9 +304,75 @@ interface RunFormState {
   readonly setTargetRoot: (value: string) => void;
   readonly targetInstance: string;
   readonly setTargetInstance: (value: string) => void;
+  readonly verificationKind: "explore" | "bootstrap" | "commit" | "pr";
+  readonly setVerificationKind: (value: "explore" | "bootstrap" | "commit" | "pr") => void;
+  readonly directions: string;
+  readonly setDirections: (value: string) => void;
+  readonly browserEngine: string;
+  readonly setBrowserEngine: (value: string) => void;
+  readonly shellChoice: string;
+  readonly setShellChoice: (value: string) => void;
+  readonly mode: string;
+  readonly setMode: (value: string) => void;
+  readonly revision: string;
+  readonly setRevision: (value: string) => void;
+  readonly base: string;
+  readonly setBase: (value: string) => void;
+  readonly faultPlan: string;
+  readonly setFaultPlan: (value: string) => void;
   readonly busy: boolean;
   readonly error: string | null;
   readonly submit: () => Promise<void>;
+}
+
+function buildDriverConfig(form: VerificationFormValues): Record<string, unknown> {
+  const driverConfig: Record<string, unknown> = {};
+  if (form.browserEngine !== "chromium") {
+    driverConfig["browser"] = { driver: "playwright", engine: form.browserEngine };
+  }
+  if (form.shellChoice !== "default") {
+    driverConfig["shell"] = form.shellChoice === "off"
+      ? { driver: "target-exec", enabled: false }
+      : { driver: form.shellChoice, enabled: true };
+  }
+  if (form.faultPlan.trim().length > 0) {
+    driverConfig["faults"] = { plan: form.faultPlan.trim() };
+  }
+  return driverConfig;
+}
+
+interface VerificationFormValues {
+  readonly verificationKind: string;
+  readonly browserEngine: string;
+  readonly shellChoice: string;
+  readonly mode: string;
+  readonly revision: string;
+  readonly base: string;
+  readonly faultPlan: string;
+}
+
+function buildVerificationRequest(
+  form: VerificationFormValues,
+): Record<string, unknown> | undefined {
+  const driverConfig = buildDriverConfig(form);
+  const hasDriverConfig = Object.keys(driverConfig).length > 0;
+  const hasExtras =
+    form.verificationKind !== "explore" ||
+    form.mode.trim().length > 0 ||
+    form.revision.trim().length > 0 ||
+    form.base.trim().length > 0 ||
+    hasDriverConfig;
+  if (!hasExtras) {
+    return undefined;
+  }
+  return {
+    kind: form.verificationKind,
+    freshTargets: form.verificationKind !== "explore",
+    mode: form.mode.trim() || null,
+    revision: form.revision.trim() || null,
+    base: form.base.trim() || null,
+    driverConfig: hasDriverConfig ? driverConfig : undefined,
+  };
 }
 
 function useRunForm(
@@ -141,6 +384,16 @@ function useRunForm(
   const [fast, setFast] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
   const [targetInstance, setTargetInstance] = useState("");
+  const [verificationKind, setVerificationKind] = useState<
+    "explore" | "bootstrap" | "commit" | "pr"
+  >("explore");
+  const [directions, setDirections] = useState("auto");
+  const [browserEngine, setBrowserEngine] = useState("chromium");
+  const [shellChoice, setShellChoice] = useState("default");
+  const [mode, setMode] = useState("");
+  const [revision, setRevision] = useState("");
+  const [base, setBase] = useState("");
+  const [faultPlan, setFaultPlan] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async (): Promise<void> => {
@@ -155,14 +408,24 @@ function useRunForm(
     }
     setBusy(true);
     try {
+      const verification = buildVerificationRequest({
+        verificationKind,
+        browserEngine,
+        shellChoice,
+        mode,
+        revision,
+        base,
+        faultPlan,
+      });
       const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", {
         instruction: instruction.trim(),
         targetId: selectedTargetId,
         model,
-        directions: AUTOMATIC_DIRECTIONS,
+        directions: directions === "auto" ? "auto" : Number(directions),
         recording: fast ? "fast" : "full",
         targetRoot: targetRoot.trim() || null,
-        targetInstance: targetInstance.trim() || null,
+        targetInstance: verification === undefined ? targetInstance.trim() || null : null,
+        verification,
       });
       onStarted(result.sessions);
     } catch (caught) {
@@ -173,10 +436,12 @@ function useRunForm(
   };
   return {
     instruction, setInstruction, fast, setFast, targetRoot, setTargetRoot,
-    targetInstance, setTargetInstance, busy, error, submit,
+    targetInstance, setTargetInstance, verificationKind, setVerificationKind,
+    directions, setDirections, browserEngine, setBrowserEngine,
+    shellChoice, setShellChoice, mode, setMode, revision, setRevision,
+    base, setBase, faultPlan, setFaultPlan, busy, error, submit,
   };
 }
-
 function TargetField({
   targets,
   selectedTargetId,
@@ -366,13 +631,16 @@ function RunFormFields({
         setModel={setModel}
       />
       <InstructionField onChange={form.setInstruction} value={form.instruction} />
-      <FastModeField fast={form.fast} setFast={form.setFast} />
-      <TelemetryFields
-        targetInstance={form.targetInstance}
-        targetRoot={form.targetRoot}
+      <VerificationModeField kind={form.verificationKind} setKind={form.setVerificationKind} />
+      <TargetContextFields
         setTargetInstance={form.setTargetInstance}
         setTargetRoot={form.setTargetRoot}
+        showInstance={form.verificationKind === "explore"}
+        targetInstance={form.targetInstance}
+        targetRoot={form.targetRoot}
       />
+      <VerificationOptionsFields form={form} />
+      <FastModeField fast={form.fast} setFast={form.setFast} />
       <SubmitRow form={form} health={health} />
     </form>
   );

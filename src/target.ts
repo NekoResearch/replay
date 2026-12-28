@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -78,6 +85,13 @@ const MAX_PORT_ATTEMPTS = 5;
 const HEALTH_POLL_MS = 250;
 const PROBE_BODY_LIMIT_BYTES = 262_144;
 const EXEC_TIMEOUT_FLOOR_MS = 120_000;
+const SHELL_TIMEOUT_MIN_MS = 1_000;
+const SHELL_TIMEOUT_MAX_MS = 60_000;
+const SHELL_OUTPUT_CHARS_MAX = 16_000;
+const SHELL_ARGS_MAX = 64;
+const SHELL_ARG_CHARS_MAX = 4_000;
+const SHELL_GRACE_MS = 5_000;
+const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 
 function dockerArgs(args: readonly string[]): string[] {
   assert(args.length > 0, "docker args must not be empty");
@@ -1350,6 +1364,11 @@ export async function downTarget(
   if (errors.length > 0) {
     throw new TargetError(errors.join("\n"));
   }
+  for (const name of destroyed) {
+    if (name !== "<orphan>") {
+      await cleanupTargetSnapshot(paths, manifest, name);
+    }
+  }
   assert(options.all || destroyed.length === 1, "single down must destroy one instance");
   return destroyed;
 }
@@ -1535,6 +1554,334 @@ export async function execInTarget(
     stream: "stdout",
   });
   return result.code;
+}
+
+export interface CaptureExecOptions {
+  readonly service: string | null;
+  readonly command: readonly string[];
+  readonly timeoutMs: number;
+  readonly outputCharsMax: number;
+}
+
+export interface CaptureExecResult {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly durationMs: number;
+}
+
+function assertCaptureExecOptions(options: CaptureExecOptions): void {
+  assert(options.command.length >= 1, "capture exec needs a command");
+  assert(options.command.length <= SHELL_ARGS_MAX, "capture exec argv must stay bounded");
+  for (const arg of options.command) {
+    assert(arg.length <= SHELL_ARG_CHARS_MAX, "capture exec argument must stay bounded");
+    assert(!arg.includes("\u0000"), "capture exec argument must not contain NUL");
+  }
+  assert(Number.isInteger(options.timeoutMs), "capture exec timeout must be an integer");
+  assert(
+    options.timeoutMs >= SHELL_TIMEOUT_MIN_MS && options.timeoutMs <= SHELL_TIMEOUT_MAX_MS,
+    "capture exec timeout out of range",
+  );
+  assert(Number.isInteger(options.outputCharsMax), "capture exec output limit must be an integer");
+  assert(
+    options.outputCharsMax >= 1 && options.outputCharsMax <= SHELL_OUTPUT_CHARS_MAX,
+    "capture exec output limit out of range",
+  );
+  if (options.service !== null) {
+    assert(SERVICE_PATTERN.test(options.service), "capture exec service name must be safe");
+  }
+}
+
+function clipStream(text: string, maxChars: number): string {
+  assert(maxChars >= 0, "clip budget must be non-negative");
+  if (text.length <= maxChars) {
+    return text;
+  }
+  if (maxChars === 0) {
+    return "";
+  }
+  const dropped = text.length - maxChars;
+  const marker = `\n...[truncated ${dropped} chars]\n`;
+  if (marker.length >= maxChars) {
+    return text.slice(0, maxChars);
+  }
+  const keep = maxChars - marker.length;
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  const clipped = `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
+  assert(clipped.length <= maxChars, "clipped stream must respect budget");
+  assert(clipped.length > 0, "clipped stream must not be empty when budget is positive");
+  return clipped;
+}
+
+function boundCaptureOutput(
+  stdout: string,
+  stderr: string,
+  limit: number,
+): { readonly stdout: string; readonly stderr: string; readonly truncated: boolean } {
+  assert(limit >= 1, "output limit must be positive");
+  assert(stdout.length >= 0, "stdout length must be non-negative");
+  if (stdout.length + stderr.length <= limit) {
+    return { stdout, stderr, truncated: false };
+  }
+  let stdoutBudget = Math.min(stdout.length, Math.floor(limit * 0.7));
+  let stderrBudget = Math.min(stderr.length, limit - stdoutBudget);
+  stdoutBudget = Math.min(stdout.length, limit - stderrBudget);
+  const boundedStdout = clipStream(stdout, stdoutBudget);
+  const boundedStderr = clipStream(stderr, stderrBudget);
+  assert(boundedStdout.length + boundedStderr.length <= limit, "bounded output must fit limit");
+  assert(boundedStdout.length + boundedStderr.length > 0 || limit === 0, "bounded output shape");
+  return { stdout: boundedStdout, stderr: boundedStderr, truncated: true };
+}
+
+function timeoutWrappedCommand(command: readonly string[], timeoutMs: number): string[] {
+  assert(command.length >= 1, "timeout wrapper needs a command");
+  assert(timeoutMs >= SHELL_TIMEOUT_MIN_MS, "timeout wrapper needs bounded time");
+  const seconds = Math.ceil(timeoutMs / 1_000);
+  return ["timeout", "--kill-after=2s", `${seconds}s`, ...command];
+}
+
+export async function captureInTarget(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  options: CaptureExecOptions,
+): Promise<CaptureExecResult> {
+  assertCaptureExecOptions(options);
+  assert(paths.root.length > 0, "capture exec needs a target root");
+  assert(name.length > 0, "capture exec needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  const wrapped = timeoutWrappedCommand(options.command, options.timeoutMs);
+  let cmd: string[];
+  let env: Record<string, string> | undefined;
+  if (state.mode === "container") {
+    if (state.containerName === null) {
+      throw new TargetError(`instance ${name} has no container`);
+    }
+    cmd = dockerArgs(["exec", state.containerName, ...wrapped]);
+  } else {
+    if (manifest.build.kind !== "compose") {
+      throw new TargetError(`instance ${name} is compose but manifest is not compose`);
+    }
+    if (options.service === null) {
+      throw new TargetError("exec against a compose target needs an allowed service");
+    }
+    const composeFile = resolve(paths.root, manifest.build.file);
+    const project = state.projectName ?? "";
+    const profiles = modeProfilesById(manifest, state.targetMode);
+    env = {
+      ...manifest.env,
+      ...modeEnvById(manifest, state.targetMode),
+      TARGET_ENTRY_PORT: String(state.entryPort),
+      TARGET_INSTANCE: state.name,
+    };
+    const subArgs = ["exec", "-T", options.service, ...wrapped];
+    cmd = dockerArgs(composeArgs(composeFile, project, profiles, subArgs));
+  }
+  const result = await runCapture(cmd, {
+    timeoutMs: options.timeoutMs + SHELL_GRACE_MS,
+    env,
+  });
+  const timedOut = result.timedOut || result.code === 124 || result.code === 137;
+  const bounded = boundCaptureOutput(result.stdout, result.stderr, options.outputCharsMax);
+  assert(bounded.stdout.length + bounded.stderr.length <= options.outputCharsMax, "output cap");
+  assert(result.durationMs >= 0, "capture exec duration must be non-negative");
+  return {
+    code: result.code,
+    stdout: bounded.stdout,
+    stderr: bounded.stderr,
+    timedOut,
+    truncated: bounded.truncated || result.stdout.includes("...[truncated "),
+    durationMs: Math.round(result.durationMs),
+  };
+}
+
+export interface TargetSnapshotRecord {
+  readonly version: 1;
+  readonly name: string;
+  readonly image: string;
+  readonly imageId: string;
+  readonly imageFingerprint: string;
+  readonly rev: string;
+  readonly targetMode: string;
+  readonly createdAt: number;
+}
+
+const SNAPSHOT_IMAGE_PREFIX = "replay-snapshot-";
+const SNAPSHOT_COMMIT_TIMEOUT_MS = 30_000;
+
+function snapshotRecordFile(paths: TargetPaths, name: string): string {
+  assert(name.length > 0, "snapshot record needs an instance name");
+  const dir = resolve(paths.stateDir, "snapshots");
+  const file = resolve(dir, `${name}.json`);
+  assert(file.startsWith(paths.stateDir), "snapshot record must stay under state");
+  return file;
+}
+
+function readSnapshotRecord(paths: TargetPaths, name: string): TargetSnapshotRecord | null {
+  const file = snapshotRecordFile(paths, name);
+  if (!existsSync(file)) {
+    return null;
+  }
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return null;
+    }
+    const record = raw as Record<string, unknown>;
+    if (
+      record["version"] !== 1 ||
+      record["name"] !== name ||
+      typeof record["image"] !== "string" ||
+      typeof record["imageId"] !== "string" ||
+      typeof record["imageFingerprint"] !== "string" ||
+      typeof record["rev"] !== "string" ||
+      typeof record["targetMode"] !== "string" ||
+      typeof record["createdAt"] !== "number"
+    ) {
+      return null;
+    }
+    const parsed: TargetSnapshotRecord = {
+      version: 1,
+      name,
+      image: record["image"],
+      imageId: record["imageId"],
+      imageFingerprint: record["imageFingerprint"],
+      rev: record["rev"],
+      targetMode: record["targetMode"],
+      createdAt: record["createdAt"],
+    };
+    return parsed.image.startsWith(SNAPSHOT_IMAGE_PREFIX) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSnapshotRecord(paths: TargetPaths, record: TargetSnapshotRecord): void {
+  assert(record.name.length > 0, "snapshot record needs a name");
+  const file = snapshotRecordFile(paths, record.name);
+  mkdirSync(resolve(paths.stateDir, "snapshots"), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`);
+  renameSync(tmp, file);
+  assert(existsSync(file), "snapshot record must exist after write");
+}
+
+export async function prepareTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<TargetSnapshotRecord> {
+  assert(paths.root.length > 0, "snapshot preparation needs a target root");
+  assert(name.length > 0, "snapshot preparation needs an instance name");
+  const state = readInstanceState(paths, name);
+  if (state === null) {
+    throw new TargetError(`no such target instance: ${name}`);
+  }
+  if (state.mode !== "container" || state.containerName === null) {
+    throw new TargetError("snapshot reset supports Dockerfile container targets only");
+  }
+  const existing = readSnapshotRecord(paths, name);
+  if (existing !== null) {
+    const existingId = await imageIdOf(existing.image);
+    if (existingId === existing.imageId) {
+      return existing;
+    }
+  }
+  const image = `${SNAPSHOT_IMAGE_PREFIX}${manifest.id}-${rootHash(paths.root)}-${name}`;
+  const commit = await dockerCapture(
+    ["commit", state.containerName, image],
+    SNAPSHOT_COMMIT_TIMEOUT_MS,
+  );
+  if (commit.code !== 0) {
+    const detail = (commit.stderr || commit.stdout).trim();
+    throw new TargetError(`docker commit snapshot failed: ${detail}`);
+  }
+  const imageId = await imageIdOf(image);
+  const imageFingerprint = await imageFingerprintOf(image);
+  if (imageId === null || imageFingerprint === null) {
+    throw new TargetError(`snapshot image ${image} could not be inspected`);
+  }
+  const record: TargetSnapshotRecord = {
+    version: 1,
+    name,
+    image,
+    imageId,
+    imageFingerprint,
+    rev: state.rev,
+    targetMode: state.targetMode,
+    createdAt: Date.now(),
+  };
+  writeSnapshotRecord(paths, record);
+  assert(record.imageId === imageId, "snapshot image id must round-trip");
+  return record;
+}
+
+export async function resetTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<InstanceState> {
+  assertInstanceName(name);
+  return withLock(paths, instanceLockKey(name), instanceLockOptions(manifest), async () => {
+    const state = readInstanceState(paths, name);
+    if (state === null) {
+      throw new TargetError(`no such target instance: ${name}`);
+    }
+    const record = readSnapshotRecord(paths, name);
+    if (record === null) {
+      throw new TargetError("snapshot reset called before snapshot preparation");
+    }
+    if (state.mode !== "container") {
+      throw new TargetError("snapshot reset supports Dockerfile container targets only");
+    }
+    const mode = resolveMode(manifest, state.targetMode);
+    const startedAt = performance.now();
+    await destroyInstance(paths, manifest, state);
+    const next = await startContainer(
+      paths,
+      manifest,
+      name,
+      record.image,
+      record.imageId,
+      record.imageFingerprint,
+      state.rev,
+      state.entryPort,
+      mode,
+    );
+    assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
+    const resetMs = performance.now() - startedAt;
+    appendRuntimeEvent(paths, name, "target.reset", {
+      targetId: manifest.id,
+      mode: next.targetMode,
+      resetMs: Math.round(resetMs),
+      strategy: "snapshot",
+    });
+    return next;
+  });
+}
+
+export async function cleanupTargetSnapshot(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+): Promise<void> {
+  assert(paths.root.length > 0, "snapshot cleanup needs a root");
+  assert(name.length > 0, "snapshot cleanup needs a name");
+  const record = readSnapshotRecord(paths, name);
+  rmSync(snapshotRecordFile(paths, name), { force: true });
+  if (record === null) {
+    return;
+  }
+  if (!record.image.startsWith(`${SNAPSHOT_IMAGE_PREFIX}${manifest.id}-`)) {
+    return;
+  }
+  await dockerCapture(["image", "rm", "-f", record.image], 30_000);
 }
 
 export function loadPaths(root: string): TargetPaths {

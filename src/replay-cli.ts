@@ -26,6 +26,9 @@ Session commands:
   show <id> Show one session and its steps
   run       Start an agent run
   stop <id> Stop a running session
+  pause <id>   Pause a running session
+  resume <id>  Resume a paused session
+  takeover <id> <action>  Run one audited action while paused
   settings  Show model provider settings
 
 Target flags:
@@ -46,11 +49,16 @@ Target flags:
 Session flags:
   --url URL                URL of the target application
   --instruction TEXT       Instruction for the agent
-  --directions 1..4        Parallel exploration directions
+  --directions auto|1..8   Planned exploration directions (default auto)
   --max-steps 1..60        Agent action budget
   --fast                   Skip video and trace recording
-  --target-root DIR        Target root for telemetry attachment
+  --target-root DIR        Target root for telemetry or fresh verification
   --target-instance NAME   Target instance for telemetry attachment
+  --kind bootstrap|commit|pr|explore
+  --revision REF --base REF --mode ID
+  --browser-engine chromium|firefox|webkit
+  --shell|--no-shell --shell-driver target-exec|remote-http
+  --fault-plan NAME
   --wait                   Wait for sessions to finish
   --timeout seconds        Wait timeout, 1 to 900
   --id <session-id>        Session id for stop
@@ -59,6 +67,7 @@ Session flags:
 
 Environment:
   REPLAY_WEB_URL           Web server URL (default http://127.0.0.1:4174)
+  REPLAY_API_TOKEN         Optional bearer token for /api/* routes
 
 Local commands:
   web       Start the local Replay web app and server

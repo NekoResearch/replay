@@ -148,6 +148,48 @@ The runtime injects `REPLAY_TARGET_ID`, `REPLAY_INSTANCE`, `REPLAY_MODE`, `REPLA
 - Read evidence with `replay telemetry --root . --name <name> [--service s] [--kind k] [--since time] [--limit n] [--json]`. Reads are capped at the last 1,000,000 bytes of each file and 5,000 events; malformed lines are counted, not thrown. Starting or resetting an instance clears its telemetry; `down` keeps it.
 - Verification must assert telemetry: expected lifecycle events, at least one service `state` event per verified flow, proxy access lines for entry requests, `malformedLines: 0`, and correlation ids where available.
 
+## Verification profile
+
+After a target passes, author an optional `.replay/target/verify.json` when the app has testable shell or claim surfaces. Never put credential values in it; reference environment variable names only.
+
+```json
+{
+  "version": 1,
+  "shell": {
+    "enabled": true,
+    "defaultService": "app",
+    "allowedServices": ["app", "postgres"]
+  },
+  "roles": [
+    {
+      "id": "admin",
+      "username_env": "VERIFY_ADMIN_USER",
+      "password_env": "VERIFY_ADMIN_PASSWORD",
+      "login": {
+        "path": "/login",
+        "username_selector": "input[name=username]",
+        "password_selector": "input[name=password]",
+        "submit_selector": "button[type=submit]",
+        "success_path": "/dashboard"
+      }
+    }
+  ],
+  "reset": { "strategy": "fresh" },
+  "flows": ["login", "create bookmark", "search", "logout"],
+  "claims": [
+    {
+      "id": "shell-alive",
+      "title": "Target shell responds inside the app service",
+      "steps": [],
+      "oracle": { "kind": "shell_exit_zero", "command": "true" }
+    }
+  ],
+  "gaps": ["Stripe checkout uses a local stub"]
+}
+```
+
+Use `allowedServices` from the manifest's compose service inventory. Keep claims deterministic and reference observable state, URLs, HTTP status, shell exit/stdout or browser detectors. A claim without a checkable oracle is not a claim. Add `"role": "<id>"` to authenticate with the role's login flow using server environment credentials before replay. Persistence claims can use `persists_after_reload`; idempotency/metamorphic claims can use `metamorphic_unchanged` with a shell command that should remain unchanged before and after scenario steps; mode parity claims can use `mode_parity` with a declared reference mode and JSON field; base-versus-head claims can use `differential_json` with a path, field and `same` or `different` relation when running with `--base`. Run `replay verify --root . --mode <id>` again after editing the profile, then run a fresh `--kind bootstrap` verification to produce `plan.json` and `report.json`.
+
 ## Workflow
 
 ### 1. Bounded inventory (45 seconds)

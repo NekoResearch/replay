@@ -9,57 +9,117 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   chromium,
+  firefox as firefoxBrowser,
+  webkit as webkitBrowser,
   type Browser,
   type BrowserContext,
   type Locator,
   type Page,
   type Response,
 } from "playwright-core";
-import { requireChromium } from "./chromium.ts";
+import {
+  BROWSER_ACTIONS,
+  assertBrowserAction,
+  assertBrowserEngine,
+  createBrowserDescriptor,
+  DriverLifecycle,
+  type AuthCapability,
+  type AuthObservation,
+  type BrowserToolArtifacts,
+  type BrowserCapability,
+  type RoleCredentials,
+  type RoleLoginSpec,
+  type BrowserEngine,
+  type BrowserObservation,
+  type DriverDescriptor,
+  type DriverLifecycleState,
+} from "../verifier/contracts.ts";
+import { chromiumStatus, requireChromium } from "./chromium.ts";
+import { assert } from "../manifest.ts";
+import type { BrowserDetectors } from "../verifier/oracle.ts";
+import type { FaultRule } from "../verifier/profile.ts";
+import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
-let sharedBrowser: Browser | null = null;
-let sharedLaunch: Promise<Browser> | null = null;
+type PlaywrightBrowserType = typeof chromium;
+interface SharedBrowserEntry {
+  browser: Browser | null;
+  launch: Promise<Browser> | null;
+}
+const sharedBrowsers = new Map<BrowserEngine, SharedBrowserEntry>();
+const PLAYWRIGHT_BROWSERS: Readonly<Record<BrowserEngine, PlaywrightBrowserType>> = {
+  chromium,
+  firefox: firefoxBrowser,
+  webkit: webkitBrowser,
+};
 
-async function acquireSharedBrowser(): Promise<Browser> {
-  if (sharedBrowser !== null && sharedBrowser.isConnected()) {
-    return sharedBrowser;
+async function requireEngineInstalled(engine: BrowserEngine): Promise<void> {
+  assertBrowserEngine(engine);
+  if (engine === "chromium") {
+    requireChromium();
+    return;
   }
-  if (sharedLaunch !== null) {
-    return sharedLaunch;
+  const browserType = PLAYWRIGHT_BROWSERS[engine];
+  const executablePath = browserType.executablePath();
+  if (existsSync(executablePath)) {
+    return;
   }
-  requireChromium();
-  sharedLaunch = chromium
+  const version = chromiumStatus().version;
+  throw new Error(
+    `Browser engine ${engine} is not installed at ${executablePath}. ` +
+      `Run "bunx playwright-core@${version} install ${engine}" to install it.`,
+  );
+}
+
+async function acquireSharedBrowser(
+  engine: BrowserEngine,
+  engineFactory?: (engine: BrowserEngine) => Promise<Browser>,
+): Promise<Browser> {
+  assertBrowserEngine(engine);
+  if (engineFactory !== undefined) {
+    const injected = await engineFactory(engine);
+    assert(injected !== null && typeof injected === "object", "engine factory must return browser");
+    return injected;
+  }
+  await requireEngineInstalled(engine);
+  let entry = sharedBrowsers.get(engine);
+  if (entry === undefined) {
+    entry = { browser: null, launch: null };
+    sharedBrowsers.set(engine, entry);
+  }
+  assert(sharedBrowsers.size <= 3, "shared browser cache must stay bounded by engine count");
+  if (entry.browser !== null && entry.browser.isConnected()) {
+    return entry.browser;
+  }
+  if (entry.launch !== null) {
+    return entry.launch;
+  }
+  const browserType = PLAYWRIGHT_BROWSERS[engine];
+  entry.launch = browserType
     .launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
     .then((browser) => {
-      sharedBrowser = browser;
-      sharedLaunch = null;
+      assert(entry !== undefined, "shared browser entry must exist");
+      entry.browser = browser;
+      entry.launch = null;
       browser.on("disconnected", () => {
-        if (sharedBrowser === browser) {
-          sharedBrowser = null;
+        if (entry.browser === browser) {
+          entry.browser = null;
         }
       });
       return browser;
     })
     .catch((error: unknown) => {
-      sharedLaunch = null;
+      entry.launch = null;
       throw error;
     });
-  return sharedLaunch;
+  return entry.launch;
 }
-import { assert } from "../manifest.ts";
-import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
-export interface BrowserToolOutcome {
-  readonly ok: boolean;
-  readonly summary: string;
-  readonly error: string | null;
-  readonly text: string;
+export interface BrowserToolOutcome extends BrowserObservation {
   readonly screenshot: string | null;
   readonly snapshot: BrowserSnapshot | null;
-  readonly durationMs: number;
 }
 
-export type BrowserLogChannel = "console" | "network" | "pageerror" | "blocked";
+export type BrowserLogChannel = "console" | "network" | "pageerror" | "blocked" | "fault";
 
 export interface BrowserLogEntry {
   readonly channel: BrowserLogChannel;
@@ -71,13 +131,13 @@ export interface BrowserOptions {
   readonly sessionId: string;
   readonly artifactsDir: string;
   readonly recording: "full" | "fast";
+  readonly engine?: BrowserEngine;
+  readonly engineFactory?: (engine: BrowserEngine) => Promise<Browser>;
+  readonly faults?: readonly FaultRule[];
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
-export interface BrowserArtifacts {
-  readonly video: string | null;
-  readonly trace: string | null;
-}
+export type BrowserArtifacts = BrowserToolArtifacts;
 
 const REF_PATTERN = /^e\d{1,4}$/;
 const MAX_TEXT_CHARS = 5_000;
@@ -315,19 +375,42 @@ function normalizeAgentUrl(targetUrl: string): string {
   return parsed.toString();
 }
 
-export class BrowserDriver {
+function sanitizeLoginError(error: unknown, credentials: RoleCredentials): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  let clean = raw;
+  if (credentials.username.length > 0) {
+    clean = clean.split(credentials.username).join("***");
+  }
+  if (credentials.password.length > 0) {
+    clean = clean.split(credentials.password).join("***");
+  }
+  return truncate(clean, 300);
+}
+
+export class BrowserDriver implements BrowserCapability, AuthCapability {
+  readonly descriptor: DriverDescriptor;
   private readonly targetUrl: string;
   private readonly origin: string;
   private readonly artifactsDir: string;
   private readonly recording: "full" | "fast";
+  private readonly engine: BrowserEngine;
+  private readonly engineFactory: ((engine: BrowserEngine) => Promise<Browser>) | undefined;
+  private readonly faults: readonly FaultRule[];
+  private readonly faultRemaining = new Map<string, number>();
   private readonly onLog: (entry: BrowserLogEntry) => void;
+  private readonly lifecycle = new DriverLifecycle();
   private context: BrowserContext | null = null;
   private page: Page | null = null;
   private tempVideoDir: string | null = null;
   private tracingStarted = false;
   private blockedRequests = 0;
   private consoleErrors = 0;
+  private readonly consoleErrorDetails: string[] = [];
+  private readonly pageErrorDetails: string[] = [];
+  private readonly httpErrorDetails: string[] = [];
+  private readonly requestFailureDetails: string[] = [];
   private lastRefs = new Map<string, BrowserSnapshotElement>();
+  private closedArtifacts: BrowserArtifacts | null = null;
 
   constructor(options: BrowserOptions) {
     assert(options.sessionId.length > 0, "browser needs a session id");
@@ -335,12 +418,28 @@ export class BrowserDriver {
     this.origin = new URL(this.targetUrl).origin;
     this.artifactsDir = options.artifactsDir;
     this.recording = options.recording;
+    this.engine = assertBrowserEngine(options.engine ?? "chromium");
+    this.engineFactory = options.engineFactory;
+    this.faults = options.faults ?? [];
+    assert(this.faults.length <= 16, "browser fault rules must stay bounded");
+    for (const rule of this.faults) {
+      assert(!this.faultRemaining.has(rule.id), "browser fault rule ids must be unique");
+      this.faultRemaining.set(rule.id, rule.count);
+    }
     this.onLog = options.onLog;
+    this.descriptor = createBrowserDescriptor(this.engine, chromiumStatus().version);
+    assert(this.descriptor.metadata["engine"] === this.engine, "driver engine must match option");
+  }
+
+  lifecycleState(): DriverLifecycleState {
+    return this.lifecycle.current;
   }
 
   async launch(): Promise<BrowserSnapshot> {
+    assert(this.lifecycle.current === "created", "browser driver can launch only once");
+    assert(this.descriptor.kind === "browser", "browser driver descriptor must be browser kind");
     mkdirSync(join(this.artifactsDir, "steps"), { recursive: true });
-    const browser = await acquireSharedBrowser();
+    const browser = await acquireSharedBrowser(this.engine, this.engineFactory);
     if (this.recording === "full") {
       this.tempVideoDir = mkdtempSync(join(tmpdir(), "replay-agent-video-"));
       this.context = await browser.newContext({
@@ -364,13 +463,100 @@ export class BrowserDriver {
     await this.page.waitForTimeout(ACTION_WAIT_MS);
     const snapshot = await this.captureSnapshot();
     await this.screenshotFile("steps/0000.png");
+    this.lifecycle.activate();
     return snapshot;
   }
 
-  private handleRoute(route: {
-    request(): { url(): string };
+  async login(spec: RoleLoginSpec, credentials: RoleCredentials): Promise<AuthObservation> {
+    assert(this.lifecycle.current === "active", "browser must be active before role login");
+    assert(credentials.username.length > 0, "role login needs a username");
+    assert(credentials.password.length > 0, "role login needs a password");
+    const page = this.requirePage();
+    const resolved = new URL(spec.path, this.targetUrl);
+    if (resolved.origin !== this.origin) {
+      return {
+        ok: false,
+        summary: "Role login blocked",
+        error: "login path escapes target origin",
+        screenshot: null,
+        snapshot: null,
+      };
+    }
+    let screenshot: string | null = null;
+    try {
+      await page.goto(resolved.toString(), {
+        waitUntil: "domcontentloaded",
+        timeout: NAV_TIMEOUT_MS,
+      });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.locator(spec.usernameSelector).first().fill(credentials.username, {
+        timeout: CLICK_TIMEOUT_MS,
+      });
+      await page.locator(spec.passwordSelector).first().fill(credentials.password, {
+        timeout: CLICK_TIMEOUT_MS,
+      });
+      await page.locator(spec.submitSelector).first().click({ timeout: CLICK_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS * 2);
+      screenshot = await this.screenshotFile("steps/role-login.png");
+      const finalUrl = new URL(page.url());
+      if (finalUrl.origin !== this.origin) {
+        throw new Error("role login navigated off target origin");
+      }
+      if (spec.successPath !== null && !finalUrl.pathname.startsWith(spec.successPath)) {
+        return {
+          ok: false,
+          summary: "Role login did not reach success path",
+          error: `expected path ${spec.successPath}`,
+          screenshot,
+          snapshot: await this.trySnapshot(),
+        };
+      }
+      const snapshot = await this.captureSnapshot();
+      assert(snapshot.url.length > 0, "post-login snapshot needs a URL");
+      assert(screenshot === null || screenshot.startsWith("steps/"), "login screenshot bounded");
+      return {
+        ok: true,
+        summary: "Role login reached success state",
+        error: null,
+        screenshot,
+        snapshot,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        summary: "Role login failed",
+        error: sanitizeLoginError(error, credentials),
+        screenshot,
+        snapshot: await this.trySnapshot(),
+      };
+    }
+  }
+
+  private matchFault(pathname: string, method: string): FaultRule | null {
+    assert(pathname.startsWith("/"), "fault path must be absolute");
+    for (const rule of this.faults) {
+      const remaining = this.faultRemaining.get(rule.id) ?? 0;
+      if (remaining <= 0) {
+        continue;
+      }
+      if (rule.method !== undefined && rule.method !== null && rule.method !== method) {
+        continue;
+      }
+      const matched = rule.match.endsWith("*")
+        ? pathname.startsWith(rule.match.slice(0, -1))
+        : pathname === rule.match;
+      if (matched) {
+        return rule;
+      }
+    }
+    return null;
+  }
+
+  private async handleRoute(route: {
+    request(): { url(): string; method(): string };
     continue(): Promise<void>;
     abort(errorCode?: string): Promise<void>;
+    fulfill(options: { status?: number; contentType?: string; body?: string }): Promise<void>;
   }): Promise<void> {
     const raw = route.request().url();
     let parsed: URL;
@@ -384,12 +570,37 @@ export class BrowserDriver {
     if (localProtocol) {
       return route.continue();
     }
-    if (parsed.origin === this.origin) {
-      return route.continue();
+    if (parsed.origin !== this.origin) {
+      this.blockedRequests += 1;
+      this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
+      return route.abort("blockedbyclient");
     }
-    this.blockedRequests += 1;
-    this.emitLog("blocked", { origin: parsed.origin, path: parsed.pathname.slice(0, 200) });
-    return route.abort("blockedbyclient");
+    const rule = this.matchFault(parsed.pathname, route.request().method().toUpperCase());
+    if (rule !== null) {
+      const remaining = this.faultRemaining.get(rule.id) ?? 0;
+      assert(remaining > 0, "matched fault rule must have remaining count");
+      this.faultRemaining.set(rule.id, remaining - 1);
+      this.emitLog("fault", {
+        ruleId: rule.id,
+        action: rule.action,
+        path: parsed.pathname.slice(0, 200),
+        remaining: remaining - 1,
+      });
+      if (rule.action === "abort") {
+        await route.abort("failed");
+        return;
+      }
+      if (rule.action === "status") {
+        await route.fulfill({
+          status: rule.status,
+          contentType: "text/plain",
+          body: "Replay injected fault",
+        });
+        return;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, rule.delayMs));
+    }
+    return route.continue();
   }
 
   private emitLog(channel: BrowserLogChannel, data: Record<string, unknown>): void {
@@ -405,6 +616,7 @@ export class BrowserDriver {
       const level = message.type();
       if (level === "error") {
         this.consoleErrors += 1;
+        this.remember(this.consoleErrorDetails, truncate(message.text(), 400));
       }
       if (level === "error" || level === "warning") {
         this.emitLog("console", {
@@ -416,27 +628,48 @@ export class BrowserDriver {
     });
     page.on("pageerror", (error) => {
       this.consoleErrors += 1;
+      this.remember(this.pageErrorDetails, truncate(error.message, 400));
       this.emitLog("pageerror", { message: truncate(error.message, 800) });
     });
     page.on("requestfailed", (request) => {
       const type = request.resourceType();
       if (type === "fetch" || type === "xhr" || type === "document") {
+        const failure = truncate(request.failure()?.errorText ?? "failed", 200);
+        if (request.url().startsWith(this.origin)) {
+          const detail = `${request.method()} ${request.url()} ${failure}`;
+          this.remember(this.requestFailureDetails, detail);
+        }
         this.emitLog("network", {
           event: "requestfailed",
           method: request.method(),
           url: truncate(request.url(), 400),
           resourceType: type,
-          failure: truncate(request.failure()?.errorText ?? "failed", 200),
+          failure,
         });
       }
     });
     page.on("response", (response) => this.logResponse(response));
   }
 
+  private remember(target: string[], value: string): void {
+    assert(target.length <= 50, "detector log must stay bounded");
+    assert(value.length > 0, "detector detail must not be empty");
+    if (target.length >= 50) {
+      target.shift();
+    }
+    target.push(value);
+  }
+
   private logResponse(response: Response): void {
     const type = response.request().resourceType();
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
+    }
+    if (response.status() >= 500) {
+      this.remember(
+        this.httpErrorDetails,
+        `${response.request().method()} ${response.url()} ${response.status()}`,
+      );
     }
     if (response.status() >= 400) {
       this.emitLog("network", {
@@ -599,6 +832,11 @@ export class BrowserDriver {
       await page.waitForTimeout(ACTION_WAIT_MS);
       return "Navigated back";
     }
+    if (name === "reload") {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return "Reloaded page";
+    }
     throw new Error(`unknown tool "${name}"`);
   }
 
@@ -653,18 +891,29 @@ export class BrowserDriver {
     args: Record<string, unknown>,
     stepSeq: number,
   ): Promise<BrowserToolOutcome> {
+    assert(BROWSER_ACTIONS.includes(name as (typeof BROWSER_ACTIONS)[number]), "browser action");
+    assertBrowserAction(name);
     assert(stepSeq >= 0, "step sequence must be non-negative");
+    assert(this.lifecycle.current !== "created", "browser driver must be launched before execute");
+    this.lifecycle.assertActive();
     const startedAt = performance.now();
     try {
       const summary = await this.perform(name, args);
       return this.outcome(stepSeq, summary, true, null, startedAt);
     } catch (error) {
       const reason = errorMessage(error);
+      assert(reason.length <= 500, "error message must stay bounded");
+      assert(reason.length > 0, "error message must not be empty");
       return this.outcome(stepSeq, `Tool ${name} failed`, false, reason, startedAt);
     }
   }
 
   async close(): Promise<BrowserArtifacts> {
+    if (!this.lifecycle.close()) {
+      assert(this.closedArtifacts !== null, "closed browser must retain artifacts");
+      assert(this.closedArtifacts.video === null || this.closedArtifacts.video.length > 0, "video");
+      return this.closedArtifacts;
+    }
     const artifacts: { video: string | null; trace: string | null } = { video: null, trace: null };
     if (this.context !== null) {
       if (this.tracingStarted) {
@@ -703,6 +952,8 @@ export class BrowserDriver {
       this.tempVideoDir = null;
     }
     assert(artifacts.video === null || artifacts.video.endsWith(".webm"), "video artifact path");
+    assert(this.lifecycle.current === "closed", "closed lifecycle must reach closed state");
+    this.closedArtifacts = { video: artifacts.video, trace: artifacts.trace };
     return artifacts;
   }
 
@@ -712,5 +963,14 @@ export class BrowserDriver {
 
   errorCount(): number {
     return this.consoleErrors;
+  }
+
+  detectors(): BrowserDetectors {
+    return {
+      consoleErrors: [...this.consoleErrorDetails],
+      pageErrors: [...this.pageErrorDetails],
+      httpErrors: [...this.httpErrorDetails],
+      requestFailures: [...this.requestFailureDetails],
+    };
   }
 }
