@@ -1,5 +1,6 @@
 import { generateText, type LanguageModel } from "ai";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
 import {
   MAX_PLANNED_DIRECTIONS,
   MAX_RISK_DIRECTIONS,
@@ -263,7 +264,7 @@ export async function planRiskDirections(input: RiskPlannerInput): Promise<RiskP
   assert(input.model.length > 0, "risk planner needs a model");
   assert(input.sessionId.length > 0, "risk planner needs a session id");
   assert(input.maxDirections >= 1 && input.maxDirections <= MAX_RISK_DIRECTIONS, "risk cap");
-  assert(input.maxSteps >= 1 && input.maxSteps <= 60, "risk max steps bounded");
+  assert(input.maxSteps >= 1 && input.maxSteps <= BROWSER_ACTIONS_MAX, "risk max steps bounded");
   const startedAt = performance.now();
   let context: RiskPlannerContext;
   let allowedFiles: readonly string[];

@@ -112,7 +112,7 @@ describe("INV-DRIVER-1 declared driver actions and engines", () => {
   });
 
   test("accepts every declared action and rejects unknown actions", () => {
-    expect(BROWSER_ACTIONS.length).toBe(8);
+    expect(BROWSER_ACTIONS.length).toBe(9);
     for (const action of BROWSER_ACTIONS) {
       expect(assertBrowserAction(action)).toBe(action);
     }
@@ -1108,6 +1108,21 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
       evidence: ["steps/0001.png"],
     });
     expect(step.evidence).toEqual(["steps/0001.png"]);
+    expect(step.ok).toBe(true);
+    const failedStep = parseScenarioStep({
+      driver: "browser",
+      action: "resize",
+      args: { width: 390, height: 844 },
+      ok: false,
+    });
+    expect(failedStep.ok).toBe(false);
+    expect(() =>
+      parseScenarioStep({
+        driver: "browser",
+        action: "resize",
+        args: { width: 100, height: 844 },
+      })
+    ).toThrow();
     const shellStep = parseScenarioStep({
       driver: "shell",
       action: "exec",
@@ -1196,6 +1211,14 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
     const base = { snapshot, detectors };
     const present = parseOracle({ kind: "text_present", text: "bookmark" });
     expect((await evaluateOracle(present, base)).passed).toBe(true);
+    const layoutOracle = parseOracle({ kind: "layout_issue", text: "overlap" });
+    const layoutSnapshot = {
+      ...snapshot,
+      layout: ["overlap \"Long label\" with \"3 open issues\""],
+    };
+    expect((await evaluateOracle(layoutOracle, { ...base, snapshot: layoutSnapshot })).passed)
+      .toBe(true);
+    expect((await evaluateOracle(layoutOracle, base)).passed).toBe(false);
     const absent = parseOracle({ kind: "text_absent", text: "boom" });
     expect((await evaluateOracle(absent, base)).passed).toBe(true);
     const urlOracle = parseOracle({ kind: "url_contains", text: "/bookmarks" });
@@ -1795,6 +1818,7 @@ describe("INV-TAKEOVER-1 audited human takeover", () => {
       { action: "press", args: { key: "Enter" } },
       { action: "navigate", args: { url: "/items" } },
       { action: "scroll", args: { direction: "down", amount: 600 } },
+      { action: "resize", args: { width: 390, height: 844 } },
       { action: "back", args: {} },
       { action: "reload" },
     ];
@@ -1812,6 +1836,9 @@ describe("INV-TAKEOVER-1 audited human takeover", () => {
       { action: "navigate", args: { url: "x".repeat(2_001) } },
       { action: "scroll", args: { direction: "sideways" } },
       { action: "scroll", args: { direction: "down", amount: 10 } },
+      { action: "resize", args: { width: 100, height: 844 } },
+      { action: "resize", args: { width: 390 } },
+      { action: "resize", args: { width: 390, height: 844, extra: true } },
       { action: "snapshot", args: { ref: "e1" } },
       { action: "snapshot", args: { text: "x".repeat(3_000) } },
       { action: "snapshot", extra: true },
@@ -2109,12 +2136,12 @@ describe("INV-BUDGET-3 agent step cap includes non-browser actions", () => {
   test("non-browser shell, source and proposal turns do not exhaust the agent loop early", () => {
     const forTwo = agentStepLimit(2);
     const forTwenty = agentStepLimit(20);
-    const forMax = agentStepLimit(60);
+    const forMax = agentStepLimit(120);
     expect(forTwo).toBeGreaterThan(2 + 30);
     expect(forTwenty).toBeGreaterThan(20 + 12 + 30);
-    expect(forMax).toBeGreaterThanOrEqual(60 + 30);
-    expect(forMax).toBeLessThanOrEqual(160);
-    for (const steps of [0, 61, 1.5]) {
+    expect(forMax).toBeGreaterThanOrEqual(120 + 30);
+    expect(forMax).toBeLessThanOrEqual(224);
+    for (const steps of [0, 121, 1.5]) {
       expect(() => agentStepLimit(steps)).toThrow();
     }
   });

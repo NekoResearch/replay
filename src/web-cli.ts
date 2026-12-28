@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "./core/limits.ts";
 import { ArmPolicyError, parseDiscoveryArms } from "./core/arms.ts";
 
 export { CliError } from "./errors.ts";
@@ -467,7 +468,12 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const directions = directionsRaw === null || directionsRaw === "auto"
     ? directionsRaw
     : parsePositiveInt(directionsRaw, "--directions", 1, 12);
-  const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
+  const maxSteps = parsePositiveInt(
+    flagValue(args, "--max-steps"),
+    "--max-steps",
+    1,
+    BROWSER_ACTIONS_MAX,
+  );
   const timeoutSec =
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
     WAIT_TIMEOUT_DEFAULT_SEC;
@@ -608,7 +614,7 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions auto|1..12] [--max-steps 1..60] [--fast]
+      [--directions auto|1..12] [--max-steps 1..120] [--fast]
       [--target-root DIR] [--target-instance NAME]
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
       [--revision REF] [--base REF] [--mode ID]
@@ -620,7 +626,7 @@ Session commands:
   pause <id>                               Pause before the next agent action
   resume <id>                              Resume a paused session
   takeover <id> <action> [--args JSON]     Run one audited human action while paused
-      actions: snapshot|click|type|press|navigate|scroll|back|reload
+      actions: snapshot|click|type|press|navigate|scroll|resize|back|reload
       flags: --ref e1 --text TEXT --key KEY --url URL --direction down --amount 600
   settings [--json]                        Show model provider settings
 

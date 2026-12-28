@@ -46,6 +46,8 @@ export function renderPlaywrightExport(scenarios: readonly RegressionScenario[])
     '        if (step.action === "back") await page.goBack();',
     '        if (step.action === "scroll") await page.mouse.wheel(' +
       '0, Number(args["amount"] ?? 600));',
+    '        if (step.action === "resize") await page.setViewportSize({' +
+      'width: Number(args["width"]), height: Number(args["height"])});',
     "      }",
     "      const oracle = scenario.oracle;",
     '      if (oracle["kind"] === "text_present") await expect(page.locator("body"))' +
@@ -104,6 +106,9 @@ export function renderPytestExport(scenarios: readonly RegressionScenario[]): st
     "                page.go_back()",
     "            elif step['action'] == 'scroll':",
     "                page.mouse.wheel(0, int(args.get('amount', 600)))",
+    "            elif step['action'] == 'resize':",
+    "                page.set_viewport_size({'width': int(args['width']), " +
+      "'height': int(args['height'])})",
     "        oracle = scenario['oracle']",
     "        body = page.locator('body').inner_text()",
     "        if oracle['kind'] == 'text_present':",

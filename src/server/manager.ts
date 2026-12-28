@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
 import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
@@ -105,7 +106,7 @@ const MAX_URL_CHARS = 2_000;
 const MAX_TARGET_ROOT_CHARS = 500;
 const MAX_MODEL_CHARS = 200;
 const MAX_STEPS_DEFAULT = 40;
-const MAX_STEPS_LIMIT = 60;
+const MAX_STEPS_LIMIT = BROWSER_ACTIONS_MAX;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
@@ -1971,6 +1972,7 @@ export class SessionManager {
           shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
           faultPlan: record.verification?.driverConfig.faults.plan ?? null,
           proxyUrl: proxy?.entryUrl ?? null,
+          timeoutMs: Math.min(1_800_000, Math.max(300_000, record.maxSteps * 5_000)),
           signal: controller.signal,
         });
       } finally {

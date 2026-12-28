@@ -1,5 +1,12 @@
 import { assert } from "../manifest.ts";
 import {
+  SCENARIO_STEPS_MAX,
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
+import {
   BROWSER_ACTIONS,
   SHELL_COMMAND_CHARS_MAX,
   assertBrowserAction,
@@ -14,7 +21,7 @@ export class ScenarioError extends Error {
   }
 }
 
-export const SCENARIO_STEPS_MAX = 80;
+export { SCENARIO_STEPS_MAX };
 const MAX_ARGS_KEYS = 8;
 const MAX_ARG_STRING_CHARS = 2_000;
 const MAX_ARGS_JSON_CHARS = 4_000;
@@ -28,6 +35,7 @@ export interface ScenarioStep {
   readonly action: string;
   readonly args: Readonly<Record<string, unknown>>;
   readonly evidence: readonly string[];
+  readonly ok?: boolean;
 }
 
 export interface ScenarioRecorder {
@@ -130,6 +138,19 @@ function validateBrowserStep(action: BrowserActionName, args: Record<string, unk
     if (typeof args["direction"] !== "string") {
       throw new ScenarioError("scroll scenario step needs direction");
     }
+    return;
+  }
+  if (action === "resize") {
+    const width = args["width"];
+    const height = args["height"];
+    if (
+      typeof width !== "number" || !Number.isInteger(width) ||
+      width < VIEWPORT_WIDTH_MIN || width > VIEWPORT_WIDTH_MAX ||
+      typeof height !== "number" || !Number.isInteger(height) ||
+      height < VIEWPORT_HEIGHT_MIN || height > VIEWPORT_HEIGHT_MAX
+    ) {
+      throw new ScenarioError("resize scenario step needs bounded width and height");
+    }
   }
 }
 
@@ -173,6 +194,10 @@ export function parseScenarioStep(raw: unknown): ScenarioStep {
   }
   const args = normalizeArgs(record["args"]);
   const evidence = normalizeEvidence(record["evidence"]);
+  const okRaw = record["ok"];
+  if (okRaw !== undefined && typeof okRaw !== "boolean") {
+    throw new ScenarioError("scenario step ok must be a boolean");
+  }
   if (driver === "browser") {
     const browserAction = assertBrowserAction(action);
     validateBrowserStep(browserAction, args);
@@ -180,7 +205,7 @@ export function parseScenarioStep(raw: unknown): ScenarioStep {
     assertShellAction(action);
     validateShellStep(args);
   }
-  const step: ScenarioStep = { driver, action, args, evidence };
+  const step: ScenarioStep = { driver, action, args, evidence, ok: okRaw !== false };
   assert(step.action.length > 0, "parsed scenario step must have action");
   assert(step.evidence.length <= MAX_EVIDENCE_PER_STEP, "scenario evidence bounded");
   return step;

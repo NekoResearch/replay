@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "./limits.ts";
 import { DISCOVERY_ARMS, type DiscoveryArm } from "./arms.ts";
 import {
   DISCOVERY_ORACLE_TEMPLATES,
@@ -177,17 +178,23 @@ export function defaultDirectionBudget(
   priority = 3,
 ): DirectionBudget {
   assert(DISCOVERY_ARMS.includes(arm), "direction budget needs a valid arm");
-  assert(Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= 60, "budget maxSteps range");
+  assert(
+    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= BROWSER_ACTIONS_MAX,
+    "budget maxSteps range",
+  );
   assert(Number.isInteger(priority) && priority >= 1 && priority <= 5, "budget priority range");
   let browserCap = maxSteps;
   if (arm === "white-box") {
     browserCap = priority === 1 ? 18 : priority === 2 ? 14 : 10;
   }
-  const browserActions = Math.max(1, Math.min(60, maxSteps, browserCap));
+  const browserActions = Math.max(1, Math.min(BROWSER_ACTIONS_MAX, maxSteps, browserCap));
   const sourceReads = arm === "white-box" ? (priority <= 1 ? 5 : priority <= 2 ? 4 : 2) : 0;
   const shellCalls = arm === "white-box" ? (priority <= 1 ? 8 : 6) : 6;
   const budget: DirectionBudget = { browserActions, sourceReads, shellCalls };
-  assert(budget.browserActions >= 1 && budget.browserActions <= 60, "browser budget bounded");
+  assert(
+    budget.browserActions >= 1 && budget.browserActions <= BROWSER_ACTIONS_MAX,
+    "browser budget bounded",
+  );
   assert(budget.sourceReads >= 0 && budget.sourceReads <= 12, "source budget bounded");
   assert(budget.shellCalls >= 0 && budget.shellCalls <= 30, "shell budget bounded");
   return budget;
@@ -361,7 +368,10 @@ export function parseRiskDirections(
   context: RiskDirectionParseContext,
 ): RiskDirectionParseResult {
   assert(context.maxDirections >= 1 && context.maxDirections <= MAX_PLANNED_DIRECTIONS, "cap");
-  assert(context.maxSteps >= 1 && context.maxSteps <= 60, "risk parse max steps range");
+  assert(
+    context.maxSteps >= 1 && context.maxSteps <= BROWSER_ACTIONS_MAX,
+    "risk parse max steps range",
+  );
   if (typeof rawText !== "string" || rawText.length > MAX_RAW_TEXT_CHARS) {
     return { directions: [], dropped: [], error: "planner response is missing or too large" };
   }

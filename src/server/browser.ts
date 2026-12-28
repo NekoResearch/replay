@@ -36,6 +36,12 @@ import {
 } from "../verifier/contracts.ts";
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
+import {
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
 import type { BrowserDetectors, HttpOracleResponse } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
@@ -175,6 +181,7 @@ export function isBrowserResourceLoadError(text: string): boolean {
   return RESOURCE_ERROR_PATTERN.test(text);
 }
 const MAX_SCROLL_PX = 2_000;
+const MAX_LAYOUT_WARNINGS = 12;
 const KEY_NAMES = [
   "Enter",
   "Escape",
@@ -367,6 +374,87 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     }
     elements.push({ ref, role, label, detail: detail.join(" ") });
   }
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  const layout = [];
+  const vpLabel = viewport.width + "x" + viewport.height;
+  if (document.documentElement.scrollWidth > viewport.width + 2) {
+    layout.push(
+      "horizontal-overflow scrollWidth=" + document.documentElement.scrollWidth +
+      " viewport=" + vpLabel,
+    );
+  }
+  const TEXT_SELECTOR =
+    "a,button,span,div,p,li,td,th,label,h1,h2,h3,h4,h5,strong,small,em,time";
+  const boxes = [];
+  for (const node of document.querySelectorAll(TEXT_SELECTOR)) {
+    if (boxes.length >= 140 || layout.length >= ${MAX_LAYOUT_WARNINGS}) {
+      break;
+    }
+    let ownText = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        ownText += child.nodeValue || "";
+      }
+    }
+    const text = norm(ownText).slice(0, 60);
+    if (text.length === 0) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) {
+      continue;
+    }
+    const style = getComputedStyle(node);
+    if (style.visibility === "hidden" || style.display === "none" ||
+        Number(style.opacity) === 0) {
+      continue;
+    }
+    const tag = node.tagName.toLowerCase();
+    boxes.push({ node, text, tag, rect });
+    const left = Math.round(rect.left);
+    const right = Math.round(rect.right);
+    if (rect.right > viewport.width + 2 || rect.left < -2) {
+      layout.push(
+        "clipped " + tag + " \"" + text + "\" x=" + left + ".." + right +
+        " viewport=" + vpLabel,
+      );
+      continue;
+    }
+    const clippedX = style.overflowX === "hidden" || style.overflowX === "clip" ||
+      style.textOverflow === "ellipsis";
+    if (clippedX && node.scrollWidth > node.clientWidth + 2) {
+      layout.push(
+        "truncated " + tag + " \"" + text + "\" scrollWidth=" + node.scrollWidth +
+        " clientWidth=" + node.clientWidth,
+      );
+    }
+  }
+  for (let i = 0; i < boxes.length && layout.length < ${MAX_LAYOUT_WARNINGS}; i++) {
+    const a = boxes[i];
+    for (let j = i + 1; j < boxes.length && layout.length < ${MAX_LAYOUT_WARNINGS}; j++) {
+      const b = boxes[j];
+      if (a.node.contains(b.node) || b.node.contains(a.node)) {
+        continue;
+      }
+      const x1 = Math.max(a.rect.left, b.rect.left);
+      const y1 = Math.max(a.rect.top, b.rect.top);
+      const x2 = Math.min(a.rect.right, b.rect.right);
+      const y2 = Math.min(a.rect.bottom, b.rect.bottom);
+      if (x2 - x1 < 3 || y2 - y1 < 3) {
+        continue;
+      }
+      const overlap = (x2 - x1) * (y2 - y1);
+      const minArea = Math.min(
+        a.rect.width * a.rect.height,
+        b.rect.width * b.rect.height,
+      );
+      if (minArea <= 0 || overlap / minArea < 0.2) {
+        continue;
+      }
+      layout.push("overlap \"" + a.text + "\" with \"" + b.text + "\"");
+      break;
+    }
+  }
   const bodyText = (document.body ? document.body.innerText : "")
     .split(/\n+/)
     .map((line) => norm(line))
@@ -377,17 +465,28 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     title: document.title || "",
     elements,
     text: bodyText.slice(0, ${MAX_TEXT_CHARS}),
+    viewport,
+    layout,
   };
 })()`;
 
 export function formatSnapshot(snapshot: BrowserSnapshot): string {
   assert(snapshot.url.length > 0, "snapshot needs a URL");
+  assert((snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS, "layout warnings bounded");
   const lines = [
     `URL: ${snapshot.url}`,
     `TITLE: ${snapshot.title || "(none)"}`,
-    "",
-    "INTERACTIVE:",
   ];
+  if (snapshot.viewport !== undefined) {
+    lines.push(`VIEWPORT: ${snapshot.viewport.width}x${snapshot.viewport.height}`);
+  }
+  if ((snapshot.layout?.length ?? 0) > 0) {
+    lines.push("LAYOUT WARNINGS:");
+    for (const warning of snapshot.layout ?? []) {
+      lines.push(`- ${warning.slice(0, 240)}`);
+    }
+  }
+  lines.push("", "INTERACTIVE:");
   for (const element of snapshot.elements) {
     const detail = element.detail.length > 0 ? ` ${element.detail}` : "";
     lines.push(`[${element.ref}] ${element.role} "${element.label}"${detail}`);
@@ -449,6 +548,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly pageErrorDetails: string[] = [];
   private readonly httpErrorDetails: string[] = [];
   private readonly requestFailureDetails: string[] = [];
+  private layoutIssueDetails: string[] = [];
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -742,6 +842,11 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
     const raw = await this.requirePage().evaluate(SNAPSHOT_SCRIPT);
     const snapshot = raw as BrowserSnapshot;
+    assert(
+      (snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS,
+      "snapshot layout warnings bounded",
+    );
+    this.layoutIssueDetails = [...(snapshot.layout ?? [])];
     this.lastRefs = new Map();
     for (const element of snapshot.elements) {
       this.lastRefs.set(element.ref, element);
@@ -931,6 +1036,23 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       await page.waitForTimeout(ACTION_WAIT_MS);
       return `Scrolled ${direction} by ${amount}px`;
     }
+    if (name === "resize") {
+      const width = this.readViewportArg(
+        args,
+        "width",
+        VIEWPORT_WIDTH_MIN,
+        VIEWPORT_WIDTH_MAX,
+      );
+      const height = this.readViewportArg(
+        args,
+        "height",
+        VIEWPORT_HEIGHT_MIN,
+        VIEWPORT_HEIGHT_MAX,
+      );
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(ACTION_WAIT_MS);
+      return `Resized viewport to ${width}x${height}`;
+    }
     if (name === "back") {
       await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
       await page.waitForTimeout(ACTION_WAIT_MS);
@@ -972,6 +1094,21 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       throw new Error("ref must look like e1");
     }
     return ref;
+  }
+
+  private readViewportArg(
+    args: Record<string, unknown>,
+    key: string,
+    min: number,
+    max: number,
+  ): number {
+    assert(min > 0 && min < max, "viewport bounds must be ordered");
+    const value = args[key];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`${key} must be an integer in [${min}, ${max}]`);
+    }
+    assert(value >= min && value <= max, "viewport argument must stay bounded");
+    return value;
   }
 
   private readStringArg(args: Record<string, unknown>, key: string, max: number): string {
@@ -1075,6 +1212,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       pageErrors: [...this.pageErrorDetails],
       httpErrors: [...this.httpErrorDetails],
       requestFailures: [...this.requestFailureDetails],
+      layoutIssues: [...this.layoutIssueDetails],
     };
   }
 

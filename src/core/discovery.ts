@@ -12,6 +12,7 @@ export const DISCOVERY_ORACLE_TEMPLATES = [
   "auth_boundary",
   "repeated_submit_no_duplicate",
   "api_contract",
+  "responsive_layout",
   "custom_observed",
 ] as const;
 export type DiscoveryOracleTemplate = (typeof DISCOVERY_ORACLE_TEMPLATES)[number];
@@ -67,6 +68,11 @@ export const DISCOVERY_ORACLE_LIBRARY: readonly OracleTemplateGuide[] = [
     id: "api_contract",
     oracleKinds: "http_status, http_json_equals, shell_exit_zero, shell_stdout_contains",
     description: "Observed API or backend state matches the UI contract.",
+  },
+  {
+    id: "responsive_layout",
+    oracleKinds: "layout_issue, detector, text_present, http_status",
+    description: "Widths around 1440, 768 and 390 render without clipping or overlap.",
   },
   {
     id: "custom_observed",
@@ -126,6 +132,8 @@ export interface DiscoveryPrepass {
   readonly checklist: readonly DiscoveryCheck[];
   readonly invariants: readonly string[];
   readonly oracleTemplates: readonly OracleTemplateGuide[];
+  readonly shellAvailable: boolean;
+  readonly responsive: boolean;
 }
 
 export interface DiscoveryPrepassInput {
@@ -133,7 +141,10 @@ export interface DiscoveryPrepassInput {
   readonly targetDescription: string | null;
   readonly snapshot: BrowserSnapshot;
   readonly hasShell: boolean;
+  readonly instruction?: string;
 }
+
+const RESPONSIVE_PATTERN = /\b(desktop|tablet|mobile|responsive|widths?|css pixels?)\b/i;
 
 const MAX_CHECKLIST_CHECKS = 5;
 const MAX_PLAN_CHECKS = 5;
@@ -312,6 +323,20 @@ function pushValidationCheck(
   });
 }
 
+function pushResponsiveCheck(checks: DiscoveryCheck[]): void {
+  pushCheck(checks, {
+    id: "responsive-layout",
+    goal: "Check desktop, tablet and mobile widths for clipping, overflow and overlap.",
+    template: "responsive_layout",
+    symbols: ["resize", "LAYOUT WARNINGS"],
+    steps: [
+      "Resize to 1440x900, 768x1024 and 390x844 and snapshot each width.",
+      "Inspect LAYOUT WARNINGS for clipped, truncated, overlapping or overflowing content.",
+      "Use oracle kind layout_issue with the warning substring when a layout defect appears.",
+    ],
+  });
+}
+
 function pushStateChecks(
   checks: DiscoveryCheck[],
   snapshot: BrowserSnapshot,
@@ -394,6 +419,7 @@ function buildChecklist(
   inventory: DiscoveryInventory,
   description: string | null,
   hasShell: boolean,
+  responsive: boolean,
 ): DiscoveryCheck[] {
   assert(inventory.total >= 0, "inventory total non-negative");
   const checks: DiscoveryCheck[] = [];
@@ -403,6 +429,9 @@ function buildChecklist(
   }
   pushPrimaryFlowCheck(checks, snapshot);
   pushValidationCheck(checks, snapshot, inventory);
+  if (responsive) {
+    pushResponsiveCheck(checks);
+  }
   pushStateChecks(checks, snapshot, inventory);
   pushShellCheck(checks, hasShell);
   assert(checks.length >= 1 && checks.length <= MAX_CHECKLIST_CHECKS, "checklist bounded");
@@ -414,11 +443,15 @@ export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPr
   assert(input.targetUrl.length > 0, "discovery prepass needs target URL");
   assert(input.snapshot.elements.length <= MAX_PREPASS_ELEMENTS, "prepass elements bounded");
   const inventory = buildInventory(input.snapshot);
+  const responsive = RESPONSIVE_PATTERN.test(
+    `${input.instruction ?? ""}\n${input.targetDescription ?? ""}`,
+  );
   const checklist = buildChecklist(
     input.snapshot,
     inventory,
     input.targetDescription,
     input.hasShell,
+    responsive,
   );
   const prepass: DiscoveryPrepass = {
     version: 1,
@@ -428,6 +461,8 @@ export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPr
     checklist,
     invariants: [...DISCOVERY_INVARIANTS],
     oracleTemplates: [...DISCOVERY_ORACLE_LIBRARY],
+    shellAvailable: input.hasShell,
+    responsive,
   };
   assert(prepass.checklist.length >= 1 && prepass.checklist.length <= MAX_CHECKLIST_CHECKS,
     "prepass checklist bounded");
@@ -504,13 +539,33 @@ export function discoveryPromptLines(prepass: DiscoveryPrepass): string[] {
     lines.push(`- ${invariant}`);
   }
   appendOracleLibrary(lines);
+  if (prepass.responsive) {
+    lines.push(
+      "Responsive testing:",
+      "- The instruction requests responsive coverage. Use resize(width, height) with " +
+        "1440x900, 768x1024 and 390x844, then snapshot each width.",
+      "- Re-check lists, menus, labels, sidebars and dialogs at mobile width; report any " +
+        "LAYOUT WARNINGS clipping, overlap, truncation or horizontal overflow.",
+      "- Confirm a layout defect with oracle kind layout_issue and a warning substring.",
+    );
+  }
+  if (!prepass.shellAvailable) {
+    lines.push(
+      "- Shell oracles are unavailable in this session; use browser, HTTP, detector or " +
+        "layout_issue oracles instead.",
+    );
+  }
   lines.push(
     "Discovery workflow:",
     "- First call submit_discovery_plan with 1 to 5 concrete checks derived from the prepass.",
     "- Do not call browser or shell tools until the plan is accepted.",
     "- Execute one planned check at a time and record the observed state transitions.",
+    "- Test boundary cases for each form and list after the happy path: duplicate or " +
+      "whitespace-only input, invalid formats, maximum lengths, special or wide characters, " +
+      "decimal or negative numbers, repeated submits, sort order and counts after mutation, " +
+      "stale or deleted records, direct URLs and reload persistence.",
     "- If a check exposes a bug, call propose_finding with a typed oracle matching the " +
-      "observed failure, then finish when the plan is covered or budget is low.",
+      "observed failure immediately, then continue or finish when the plan is covered.",
     "- If a flow is not relevant after inspecting the app, say so in finish's summary.",
   );
   const text = lines.join("\n");

@@ -9,6 +9,15 @@ import {
 } from "ai";
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import {
+  BROWSER_ACTIONS_MAX,
+  MAX_AGENT_STEP_LIMIT,
+  SCENARIO_STEPS_MAX,
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
 import { formatSnapshot } from "./browser.ts";
 import { armAllowsReadFile, armPromptLines, type DiscoveryArm } from "../core/arms.ts";
 import {
@@ -147,7 +156,6 @@ const RUN_TIMEOUT_MS = 15 * 60_000;
 const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
 const MAX_NON_BROWSER_STEPS = 16;
-const MAX_AGENT_STEP_LIMIT = 160;
 const STUCK_WARNING_THRESHOLD = 2;
 const FINISH_RESERVE_ACTIONS = 2;
 const BROWSER_TOOLS = [
@@ -157,6 +165,7 @@ const BROWSER_TOOLS = [
   "press",
   "navigate",
   "scroll",
+  "resize",
   "back",
   "reload",
 ] as const;
@@ -215,6 +224,10 @@ const navigateSchema = z.object({
 const scrollSchema = z.object({
   direction: z.enum(["up", "down", "left", "right", "top", "bottom"]),
   amount: z.number().int().min(50).max(2000).optional(),
+});
+const resizeSchema = z.object({
+  width: z.number().int().min(VIEWPORT_WIDTH_MIN).max(VIEWPORT_WIDTH_MAX),
+  height: z.number().int().min(VIEWPORT_HEIGHT_MIN).max(VIEWPORT_HEIGHT_MAX),
 });
 const readFileSchema = z.object({
   path: z.string().describe("Path relative to the repository root"),
@@ -318,10 +331,19 @@ function discoveryModePromptLines(): string[] {
       "the referee; fix the oracle or finish with what you actually observed.",
     "- The oracle must assert the observed failure condition (for example body code 500 " +
       "when the API reports 500), not the desired healthy behavior.",
+    "- Test boundary cases for every form and list after the happy path: duplicate or " +
+      "whitespace-only values, invalid formats, maximum lengths, wide or special characters, " +
+      "decimal or negative numbers, repeated submits, sort/count changes after mutations, " +
+      "stale or deleted records, direct URLs, reload persistence and responsive widths.",
+    "- After a layout anomaly appears in LAYOUT WARNINGS, snapshot the page and confirm it " +
+      "with oracle kind layout_issue using a warning substring.",
+    "- Call propose_finding immediately when you observe a defect; do not save findings for " +
+      "the end.",
+    "- Do not finish after only the happy paths when planned checks or boundary cases remain.",
     `- Reserve the last ${FINISH_RESERVE_ACTIONS} browser actions for propose_finding and ` +
       "finish. Do not start a new flow when the reserve is active.",
   ];
-  assert(lines.length === 5, "discovery prompt lines must stay bounded");
+  assert(lines.length === 9, "discovery prompt lines must stay bounded");
   return lines;
 }
 
@@ -336,8 +358,10 @@ function systemPrompt(
   const lines = [
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
-    "Use browser tools: snapshot, click, type, press, navigate, scroll, back, reload.",
+    `Use browser tools: ${BROWSER_TOOLS.join(", ")}.`,
+    "Use resize to test desktop (1440x900), tablet (768x1024) and mobile (390x844) widths.",
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
+    "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
     "Rules:",
     "- Only interact with the target. External requests are blocked.",
     `- You have at most ${maxSteps} browser actions.`,
@@ -406,7 +430,7 @@ function sourceContextLines(source: SourceContext | null): string[] {
 
 function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass | null): string {
   assert(ctx.instruction.length > 0, "agent instruction must not be empty");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "agent max steps out of range");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "agent max steps out of range");
   const initial = formatSnapshot(ctx.initialSnapshot);
   const discoveryLines = discoveryPrepass === null
     ? []
@@ -654,7 +678,10 @@ function parseCheckpointCore(
   ) {
     return null;
   }
-  if (typeof actions !== "number" || !Number.isInteger(actions) || actions < 0 || actions > 60) {
+  if (
+    typeof actions !== "number" || !Number.isInteger(actions) ||
+    actions < 0 || actions > BROWSER_ACTIONS_MAX
+  ) {
     return null;
   }
   for (const message of messages) {
@@ -703,7 +730,7 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(sourceReads >= 0 && sourceReads <= MAX_SOURCE_READS, "checkpoint reads bounded");
   assert(shellCalls >= 0 && shellCalls <= SHELL_CALLS_MAX, "checkpoint shell calls bounded");
   assert(shellMs >= 0 && shellMs <= SHELL_TOTAL_MS_MAX, "checkpoint shell ms bounded");
-  assert(scenario.length <= 80, "checkpoint scenario steps bounded");
+  assert(scenario.length <= SCENARIO_STEPS_MAX, "checkpoint scenario steps bounded");
   assert(candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   return {
     version: 1,
@@ -735,7 +762,7 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
   assert(candidate.shellCalls >= 0 && candidate.shellCalls <= SHELL_CALLS_MAX, "shell calls");
   assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
-  assert(candidate.scenario.length <= 80, "scenario steps");
+  assert(candidate.scenario.length <= SCENARIO_STEPS_MAX, "scenario steps");
   assert(candidate.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings");
   if (candidate.stateGraph !== null) {
     const graph = StateGraph.fromSnapshot(candidate.stateGraph);
@@ -1032,7 +1059,17 @@ function formatCompactObservation(outcome: BrowserObservation, state: RunState):
   }
   const snapshot = outcome.snapshot;
   if (snapshot !== null) {
-    lines.push(`URL: ${snapshot.url}`, `TITLE: ${snapshot.title || "(none)"}`, "INTERACTIVE:");
+    lines.push(`URL: ${snapshot.url}`, `TITLE: ${snapshot.title || "(none)"}`);
+    if (snapshot.viewport !== undefined) {
+      lines.push(`VIEWPORT: ${snapshot.viewport.width}x${snapshot.viewport.height}`);
+    }
+    if ((snapshot.layout?.length ?? 0) > 0) {
+      lines.push("LAYOUT WARNINGS:");
+      for (const warning of snapshot.layout ?? []) {
+        lines.push(`- ${truncate(warning, 220)}`);
+      }
+    }
+    lines.push("INTERACTIVE:");
     for (const element of snapshot.elements) {
       const detail = element.detail.length > 0 ? ` ${truncate(element.detail, 80)}` : "";
       lines.push(`[${element.ref}] ${element.role} "${truncate(element.label, 70)}"${detail}`);
@@ -1102,12 +1139,13 @@ function recordScenario(
   action: string,
   args: Record<string, unknown>,
   evidence: readonly string[],
+  ok: boolean,
 ): void {
   assert(driver === "browser" || driver === "shell", "scenario driver must be valid");
   assert(action.length > 0, "scenario action must not be empty");
   const wasOverflow = state.scenario.overflow;
   try {
-    recordScenarioStep(state.scenario, { driver, action, args, evidence });
+    recordScenarioStep(state.scenario, { driver, action, args, evidence, ok });
   } catch (error) {
     state.ctx.onEvent("scenario_step_skipped", {
       driver,
@@ -1116,9 +1154,9 @@ function recordScenario(
     });
   }
   if (!wasOverflow && state.scenario.overflow) {
-    state.ctx.onEvent("scenario_overflow", { limit: 80 });
+    state.ctx.onEvent("scenario_overflow", { limit: SCENARIO_STEPS_MAX });
   }
-  assert(state.scenario.steps.length <= 80, "recorded scenario must stay bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "recorded scenario bounded");
 }
 
 async function awaitHumanControl(state: RunState): Promise<void> {
@@ -1143,7 +1181,7 @@ function updateBrowserProgress(
     state.lastSnapshot = outcome.snapshot;
   }
   if (state.discoveryPrepass === null || name === "snapshot" || name === "scroll" ||
-    !outcome.ok) {
+    name === "resize" || !outcome.ok) {
     return;
   }
   if (beforeState !== null && state.graph.currentStateId === beforeState) {
@@ -1203,6 +1241,7 @@ function createBrowserTool(
         name,
         scenarioArgs(priorSnapshot, name, args),
         outcome.screenshot === null ? [] : [outcome.screenshot],
+        outcome.ok,
       );
       saveCheckpoint(state);
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
@@ -1330,6 +1369,7 @@ function createShellTool(state: RunState) {
         "exec",
         { ...args, service: observation.service },
         observation.artifact === null ? [] : [observation.artifact],
+        observation.ok,
       );
       saveCheckpoint(state);
       const body = `${observation.text}\n\n${shellBudgetText(state)}`;
@@ -1345,15 +1385,32 @@ const IMMEDIATE_ORACLE_KINDS = new Set<OracleSpec["kind"]>([
   "url_contains",
   "url_absent",
   "detector",
+  "layout_issue",
   "http_status",
   "http_json_equals",
 ]);
+
+function shellOracleUnavailable(state: RunState, oracle: OracleSpec): string | null {
+  assert(oracle.kind.length > 0, "candidate oracle must have a kind");
+  if (state.ctx.shell !== null) {
+    return null;
+  }
+  if (oracle.kind.startsWith("shell_") || oracle.kind === "metamorphic_unchanged") {
+    return "shell oracles are unavailable without shell access; use browser, HTTP, " +
+      "detector or layout_issue oracles";
+  }
+  return null;
+}
 
 async function immediateOracleRejection(
   state: RunState,
   oracle: OracleSpec,
 ): Promise<string | null> {
   assert(oracle.kind.length > 0, "candidate oracle must have a kind");
+  const unavailable = shellOracleUnavailable(state, oracle);
+  if (unavailable !== null) {
+    return unavailable;
+  }
   if (state.discoveryPrepass === null || !IMMEDIATE_ORACLE_KINDS.has(oracle.kind)) {
     return null;
   }
@@ -1555,7 +1612,7 @@ function createReadFileTool(state: RunState) {
 }
 
 function createBrowserActionTools(state: RunState) {
-  assert(BROWSER_TOOLS.length === 8, "browser tool registry must stay complete");
+  assert(BROWSER_TOOLS.length === 9, "browser tool registry must stay complete");
   return {
     snapshot: createBrowserTool(
       state,
@@ -1593,6 +1650,12 @@ function createBrowserActionTools(state: RunState) {
       "Scroll the page up, down, left, right, top or bottom.",
       scrollSchema,
     ),
+    resize: createBrowserTool(
+      state,
+      "resize",
+      "Set the viewport size in CSS pixels, for example 1440x900, 768x1024 or 390x844.",
+      resizeSchema,
+    ),
     back: createBrowserTool(state, "back", "Go back in browser history.", emptyObjectSchema),
     reload: createBrowserTool(state, "reload", "Reload the current page.", emptyObjectSchema),
   };
@@ -1629,7 +1692,7 @@ function saveCheckpoint(state: RunState): void {
   assert(state.sourceReads.value <= MAX_SOURCE_READS, "source read count must be bounded");
   assert(state.shellCalls.value >= 0 && state.shellCalls.value <= SHELL_CALLS_MAX, "shell calls");
   assert(state.shellMs.value >= 0 && state.shellMs.value <= SHELL_TOTAL_MS_MAX, "shell ms");
-  assert(state.scenario.steps.length <= 80, "scenario steps bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "scenario steps bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings bounded");
   assert(state.stuckCount >= 0 && state.stuckCount <= 60, "stuck count must stay bounded");
   const compacted = compactModelMessages(state.messages);
@@ -1681,7 +1744,7 @@ function initialMessages(
 
 export function agentStepLimit(maxSteps: number): number {
   assert(
-    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= 60,
+    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= BROWSER_ACTIONS_MAX,
     "agent max steps out of range",
   );
   const nonBrowser = MAX_SOURCE_READS + SHELL_CALLS_MAX + MAX_CANDIDATE_FINDINGS +
@@ -1751,7 +1814,7 @@ async function generateWithAgent(
 
 function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult {
   assert(finish.summary.length > 0, "agent result needs a summary");
-  assert(state.scenario.steps.length <= 80, "agent scenario must stay bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "agent scenario must stay bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "agent candidates must stay bounded");
   const stateGraph = state.graph.toSnapshot();
   assert(stateGraph.nodes.length <= 500, "agent state graph must stay bounded");
@@ -1777,7 +1840,10 @@ function resumedAgentResult(
     return null;
   }
   assert(checkpoint.finish.summary.length > 0, "checkpoint finish needs summary");
-  assert(checkpoint.scenario.length <= 80, "checkpoint scenario must be bounded");
+  assert(
+    checkpoint.scenario.length <= SCENARIO_STEPS_MAX,
+    "checkpoint scenario must be bounded",
+  );
   assert(checkpoint.candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   const graph = checkpoint.stateGraph === null
     ? new StateGraph().toSnapshot()
@@ -1801,7 +1867,7 @@ function buildRunState(
   discoveryPrepass: DiscoveryPrepass | null,
 ): RunState {
   assert(messages.length > 0, "run state needs messages");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "run state needs bounded steps");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "bounded run steps");
   const graph = checkpoint?.stateGraph === null || checkpoint?.stateGraph === undefined
     ? new StateGraph()
     : StateGraph.fromSnapshot(checkpoint.stateGraph);
@@ -1835,14 +1901,17 @@ function buildRunState(
     lastSnapshot: ctx.initialSnapshot,
     stuckCount: checkpoint?.stuckCount ?? 0,
   };
-  assert(runState.actions.value >= 0 && runState.actions.value <= 60, "resumed actions bounded");
+  assert(
+    runState.actions.value >= 0 && runState.actions.value <= BROWSER_ACTIONS_MAX,
+    "resumed actions bounded",
+  );
   assert(runState.sourceReads.value >= 0, "resumed source reads must be non-negative");
   assert(runState.sourceReads.value <= MAX_SOURCE_READS, "resumed source reads bounded");
   assert(runState.shellCalls.value >= 0, "resumed shell calls must be non-negative");
   assert(runState.shellCalls.value <= SHELL_CALLS_MAX, "resumed shell calls bounded");
   assert(runState.shellMs.value >= 0, "resumed shell ms must be non-negative");
   assert(runState.shellMs.value <= SHELL_TOTAL_MS_MAX, "resumed shell ms bounded");
-  assert(runState.scenario.steps.length <= 80, "resumed scenario bounded");
+  assert(runState.scenario.steps.length <= SCENARIO_STEPS_MAX, "resumed scenario bounded");
   assert(runState.candidates.length <= MAX_CANDIDATE_FINDINGS, "resumed candidates bounded");
   assert(runState.stuckCount >= 0 && runState.stuckCount <= 60, "resumed stuck bounded");
   return runState;
@@ -1850,7 +1919,7 @@ function buildRunState(
 
 export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   assert(ctx.instruction.length > 0, "agent needs an instruction");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "agent max steps out of range");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "agent max steps range");
   assert(ctx.sessionId.length > 0, "agent needs a session id");
   if (ctx.signal.aborted) {
     throw new SessionStoppedError();
@@ -1867,6 +1936,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
         targetDescription: ctx.targetDescription,
         snapshot: ctx.initialSnapshot,
         hasShell: ctx.shell !== null,
+        instruction: ctx.instruction,
       })
     : null;
   if (checkpoint !== null) {

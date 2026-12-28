@@ -149,13 +149,21 @@ function stepSummary(step: ScenarioStep, index: number): string {
   const detail = step.driver === "shell"
     ? String(step.args["command"] ?? "")
     : JSON.stringify(step.args);
-  return truncate(`${index + 1}. ${step.driver}.${step.action} ${detail}`, 240);
+  return truncate(`${index + 1}. ${step.driver}.${step.action} ${detail}`, 170);
 }
 
 function scenarioStepsText(steps: readonly ScenarioStep[]): string {
-  const lines = steps.slice(0, 12).map((step, index) => stepSummary(step, index));
+  const usable = steps.filter((step) => step.ok !== false);
+  const selected = usable.length <= 12
+    ? usable
+    : [...usable.slice(0, 4), ...usable.slice(-8)];
+  const lines = selected.map((step, index) => stepSummary(step, index));
+  if (usable.length > selected.length) {
+    const omitted = usable.length - selected.length;
+    lines.splice(4, 0, `... ${omitted} steps omitted ...`);
+  }
   const text = lines.join("\n");
-  assert(text.length <= 12 * 260, "scenario text must stay bounded");
+  assert(text.length <= 14 * 180, "scenario text must stay bounded");
   return truncate(text, MAX_STEP_TEXT_CHARS);
 }
 
@@ -356,6 +364,9 @@ async function replaySteps(
     }
     if (signal.aborted) {
       return { ok: false, reason: "session stopped" };
+    }
+    if (step.ok === false) {
+      continue;
     }
     if (step.driver === "browser") {
       const outcome = await replay.browser.execute(step.action, { ...step.args }, index + 1);
@@ -865,7 +876,6 @@ function detectorCandidates(
   }
   const kinds: DetectorKind[] = [
     "page_error",
-    "console_error",
     "http_5xx",
     "request_failure",
   ];
@@ -1022,7 +1032,8 @@ async function evaluateCandidate(
   const allEvidence = relevantEvidencePaths(steps, steps.length, extraEvidence);
   const hashed = hashEvidence(options.artifactsDir, allEvidence);
   if (classification.outcome === "confirmed") {
-    const shrunk = task.steps.length > 1 && context !== null
+    const shrunk = options.mode === "verified" && task.steps.length > 1 &&
+        context !== null
       ? await shrinkScenario(options, context, profile, task, deadline)
       : { steps, attempts: 0 };
     const reproduction = {

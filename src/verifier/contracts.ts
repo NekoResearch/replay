@@ -12,6 +12,7 @@ export const BROWSER_ACTIONS = [
   "press",
   "navigate",
   "scroll",
+  "resize",
   "back",
   "reload",
 ] as const;

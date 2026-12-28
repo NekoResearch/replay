@@ -46,6 +46,12 @@ export const oracleSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("detector"), detector: z.enum(DETECTOR_KINDS) }).strict(),
   z
     .object({
+      kind: z.literal("layout_issue"),
+      text: z.string().min(1).max(MAX_TEXT_CHARS),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("shell_exit_zero"),
       command: z.string().min(1).max(MAX_COMMAND_CHARS),
       service: serviceSchema,
@@ -149,10 +155,17 @@ export interface BrowserDetectors {
   readonly pageErrors: readonly string[];
   readonly httpErrors: readonly string[];
   readonly requestFailures: readonly string[];
+  readonly layoutIssues?: readonly string[];
 }
 
 export function emptyDetectors(): BrowserDetectors {
-  return { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] };
+  return {
+    consoleErrors: [],
+    pageErrors: [],
+    httpErrors: [],
+    requestFailures: [],
+    layoutIssues: [],
+  };
 }
 
 export function detectorIssueCount(detectors: BrowserDetectors): number {
@@ -323,6 +336,19 @@ function jsonFieldValue(body: string, field: string): unknown {
   return current;
 }
 
+function layoutIssueEvaluation(text: string, ctx: OracleContext): OracleEvaluation {
+  assert(text.length > 0, "layout oracle needs warning text");
+  const warnings = ctx.snapshot?.layout ?? ctx.detectors.layoutIssues ?? [];
+  const matched = warnings.some((warning) => warning.includes(text));
+  return {
+    passed: matched,
+    blocked: false,
+    reason: matched
+      ? "layout warning matched observed page geometry"
+      : "layout warning was not observed in current page geometry",
+  };
+}
+
 async function httpOracleEvaluation(
   oracle: Extract<OracleSpec, { readonly kind: "http_status" | "http_json_equals" }>,
   ctx: OracleContext,
@@ -487,6 +513,9 @@ export async function evaluateOracle(
         ? `detector ${oracle.detector} observed ${issues.length} issue(s)`
         : `detector ${oracle.detector} was clean`,
     };
+  }
+  if (oracle.kind === "layout_issue") {
+    return layoutIssueEvaluation(oracle.text, ctx);
   }
   if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
     return httpOracleEvaluation(oracle, ctx);

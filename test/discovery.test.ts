@@ -160,6 +160,21 @@ describe("discovery prepass and plan validation", () => {
       .toBe(true);
     expect(prepass.invariants.length).toBeGreaterThan(3);
     expect(prepass.oracleTemplates.length).toBeGreaterThan(5);
+    expect(prepass.shellAvailable).toBe(true);
+    expect(prepass.responsive).toBe(false);
+  });
+
+  test("adds a responsive layout check when the instruction requests widths", () => {
+    const prepass = buildDiscoveryPrepass({
+      targetUrl: SNAPSHOT.url,
+      targetDescription: "Login credentials: admin / admin.",
+      snapshot: SNAPSHOT,
+      hasShell: false,
+      instruction: "Test at desktop, tablet and mobile widths around 1440, 768 and 390.",
+    });
+    expect(prepass.responsive).toBe(true);
+    expect(prepass.shellAvailable).toBe(false);
+    expect(prepass.checklist.some((check) => check.template === "responsive_layout")).toBe(true);
   });
 
   test("accepts valid plans and rejects duplicates, unknown templates and overflow", () => {
@@ -276,6 +291,34 @@ describe("discovery agent loop", () => {
     expect(result.candidates.length).toBe(0);
     const rejection = events.find((event) => event.type === "finding_candidate_rejected");
     expect(String(rejection?.data["reason"] ?? "")).toContain("HTTP JSON field");
+  });
+
+  test("rejects a shell oracle immediately when shell is unavailable", async () => {
+    const events: Array<{ readonly type: string; readonly data: Record<string, unknown> }> = [];
+    const browser = stubBrowser(SNAPSHOT);
+    const model = scriptedModel([
+      [toolCall("submit_discovery_plan", { checks: [validPlanCheck()] }, "call-0")],
+      [toolCall("propose_finding", {
+        title: "API state mismatch",
+        severity: "major",
+        expected: "API lists record",
+        actual: "API missing record",
+        oracle: {
+          kind: "shell_stdout_contains",
+          command: "curl -s http://localhost/api/items",
+          text: "record",
+        },
+      }, "call-1")],
+      [toolCall("finish", { status: "failed", summary: "done", findings: [] }, "call-2")],
+    ]);
+    const ctx = context(model, { browser, discoveryEnabled: true, shell: null });
+    const result = await runAgent({
+      ...ctx,
+      onEvent: (type, data) => events.push({ type, data }),
+    });
+    expect(result.candidates.length).toBe(0);
+    const rejection = events.find((event) => event.type === "finding_candidate_rejected");
+    expect(String(rejection?.data["reason"] ?? "")).toContain("shell oracles are unavailable");
   });
 
   test("rejects a candidate whose typed oracle does not match observed state", async () => {

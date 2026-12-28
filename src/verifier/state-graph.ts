@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
 
 export interface AppStateNode {
@@ -296,7 +297,7 @@ export class StateGraph {
     stepSeq: number,
     role: string | null = null,
   ): StateRecordResult {
-    assert(stepSeq >= 0 && stepSeq <= 60, "state step sequence out of range");
+    assert(stepSeq >= 0 && stepSeq <= BROWSER_ACTIONS_MAX, "state step sequence range");
     const built = buildNode(snapshot, stepSeq, role);
     const existing = this.nodeMap.get(built.id);
     if (existing !== undefined) {
@@ -344,7 +345,7 @@ export class StateGraph {
     ok: boolean,
   ): AppStateEdge | null {
     assert(action.length > 0 && action.length <= 40, "state edge action must be bounded");
-    assert(stepSeq >= 0 && stepSeq <= 60, "state edge step sequence out of range");
+    assert(stepSeq >= 0 && stepSeq <= BROWSER_ACTIONS_MAX, "state edge sequence range");
     if (!this.nodeMap.has(toId)) {
       return null;
     }

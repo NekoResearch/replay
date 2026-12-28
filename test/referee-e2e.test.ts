@@ -301,6 +301,62 @@ describe("referee fresh-state reproduction e2e", () => {
         ?? [];
       expect(shrunkLines.length).toBeLessThan(2);
 
+      const failedNoiseScenario = [
+        {
+          driver: "browser" as const,
+          action: "click",
+          args: { ref: "e999" },
+          evidence: [],
+          ok: false,
+        },
+        {
+          driver: "browser" as const,
+          action: "navigate",
+          args: { url: "/" },
+          evidence: [],
+          ok: true,
+        },
+      ];
+      const skipped = await runReferee({
+        sessionId: "s-referee-12345686",
+        artifactsDir: join(artifactsDir, "skip-failed"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile,
+        scenario: failedNoiseScenario,
+        scenarioOverflow: false,
+        candidates: [{ ...candidate, id: "cand-04", stepCount: 2 }],
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(skipped.findings.length).toBe(1);
+
+      const consoleNoiseDir = join(artifactsDir, "console-noise");
+      mkdirSync(consoleNoiseDir, { recursive: true });
+      const consoleNoise = await runReferee({
+        sessionId: "s-referee-12345687",
+        artifactsDir: consoleNoiseDir,
+        mode: "ad-hoc",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: null,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [],
+        legacyFindings: [],
+        detectors: {
+          consoleErrors: ["benign app console error"],
+          pageErrors: [],
+          httpErrors: [],
+          requestFailures: [],
+        },
+        budgetExhausted: false,
+        signal,
+      });
+      expect(consoleNoise.report.candidates.length).toBe(0);
+      expect(consoleNoise.findings.length).toBe(0);
+
       const endpointProfile = parseVerificationProfile({
         version: 1,
         shell: { enabled: true, allowedServices: ["target"] },
