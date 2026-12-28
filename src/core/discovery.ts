@@ -306,18 +306,23 @@ function pushValidationCheck(
   checks: DiscoveryCheck[],
   snapshot: BrowserSnapshot,
   inventory: DiscoveryInventory,
+  loginLikelyPage: boolean,
 ): void {
-  if (inventory.inputs === 0) {
+  if (inventory.inputs === 0 && !loginLikelyPage) {
     return;
+  }
+  const symbols = symbolFor(snapshot, isInputRole);
+  if (symbols.length === 0) {
+    symbols.push("Sign In");
   }
   pushCheck(checks, {
     id: "invalid-input",
     goal: "Submit empty or invalid form input and verify a visible error blocks bad state.",
     template: "validation_error",
-    symbols: symbolFor(snapshot, isInputRole),
+    symbols,
     steps: [
-      "Snapshot the form and identify required inputs.",
-      "Submit invalid or empty input through the form.",
+      "Sign in if needed, then snapshot the main form and identify required inputs.",
+      "Submit invalid, duplicate, or whitespace-only input through the form.",
       "Verify a visible validation error and no unintended state change.",
     ],
   });
@@ -424,11 +429,12 @@ function buildChecklist(
   assert(inventory.total >= 0, "inventory total non-negative");
   const checks: DiscoveryCheck[] = [];
   pushLoadCheck(checks, snapshot);
-  if (loginLikely(snapshot, description)) {
+  const loginPage = loginLikely(snapshot, description);
+  if (loginPage) {
     pushAuthCheck(checks, snapshot);
   }
   pushPrimaryFlowCheck(checks, snapshot);
-  pushValidationCheck(checks, snapshot, inventory);
+  pushValidationCheck(checks, snapshot, inventory, loginPage);
   if (responsive) {
     pushResponsiveCheck(checks);
   }

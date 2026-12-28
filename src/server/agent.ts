@@ -158,6 +158,10 @@ const MODEL_MAX_RETRIES = 2;
 const MAX_NON_BROWSER_STEPS = 16;
 const STUCK_WARNING_THRESHOLD = 2;
 const FINISH_RESERVE_ACTIONS = 2;
+const MAX_AGENT_TURNS = 4;
+const CONTINUE_PROMPT =
+  "Continue testing with a tool call now. Do not reply with plain text only; " +
+  "call finish when the session is done.";
 const BROWSER_TOOLS = [
   "snapshot",
   "click",
@@ -362,6 +366,7 @@ function systemPrompt(
     "Use resize to test desktop (1440x900), tablet (768x1024) and mobile (390x844) widths.",
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
+    "Every assistant turn must call at least one tool. Never reply with plain text only.",
     "Rules:",
     "- Only interact with the target. External requests are blocked.",
     `- You have at most ${maxSteps} browser actions.`,
@@ -1473,6 +1478,28 @@ function createSubmitPlanTool(state: RunState) {
   });
 }
 
+function normalizeCandidateTitle(value: string): string {
+  assert(value.length <= 200, "candidate title bounded before normalization");
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function duplicateCandidate(
+  state: RunState,
+  input: { readonly title: string; readonly oracle: OracleSpec },
+): CandidateFinding | null {
+  const title = normalizeCandidateTitle(input.title);
+  const oracle = JSON.stringify(input.oracle);
+  for (const existing of state.candidates) {
+    if (normalizeCandidateTitle(existing.title) === title) {
+      return existing;
+    }
+    if (JSON.stringify(existing.oracle) === oracle) {
+      return existing;
+    }
+  }
+  return null;
+}
+
 function createProposeFindingTool(state: RunState) {
   assert(state !== null, "propose_finding tool needs run state");
   return tool({
@@ -1494,6 +1521,16 @@ function createProposeFindingTool(state: RunState) {
       }
       if (state.candidates.length >= MAX_CANDIDATE_FINDINGS) {
         return `Finding candidate limit reached (${MAX_CANDIDATE_FINDINGS}).`;
+      }
+      const duplicate = duplicateCandidate(state, parsed.data);
+      if (duplicate !== null) {
+        const reason = `duplicate of ${duplicate.id}`;
+        state.ctx.onEvent("finding_candidate_rejected", {
+          title: parsed.data.title,
+          oracle: parsed.data.oracle,
+          reason,
+        });
+        return `Candidate not recorded: ${reason}. Continue testing other behavior.`;
       }
       const rejection = await immediateOracleRejection(state, parsed.data.oracle);
       if (rejection !== null) {
@@ -1755,26 +1792,17 @@ export function agentStepLimit(maxSteps: number): number {
   return limit;
 }
 
-async function generateWithAgent(
+async function runModelTurn(
   ctx: AgentContext,
   state: RunState,
   tools: ReturnType<typeof createTools>,
   model: ReturnType<typeof createLanguageModel>,
   controller: AbortController,
   messages: ModelMessage[],
+  usage: UsageAccumulator,
 ): Promise<string> {
-  assert(messages.length > 0, "agent messages must not be empty");
-  assert(MODEL_MAX_RETRIES >= 0 && MODEL_MAX_RETRIES <= 5, "model retries must stay bounded");
-  let finalText = "";
-  const usage: UsageAccumulator = {
-    inputTokens: 0,
-    outputTokens: 0,
-    reportedCost: 0,
-    estimatedCost: 0,
-    allReported: true,
-    steps: 0,
-    pricing: pricingForModel(ctx.model),
-  };
+  assert(messages.length > 0, "agent turn messages must not be empty");
+  let turnText = "";
   const result = await generateText({
     model,
     system: systemPrompt(
@@ -1799,8 +1827,8 @@ async function generateWithAgent(
     ],
     onStepFinish: (step) => {
       if (step.text.trim().length > 0) {
-        finalText = truncate(step.text, MAX_CONTENT_CHARS);
-        ctx.onEvent("assistant", { text: finalText });
+        turnText = truncate(step.text, MAX_CONTENT_CHARS);
+        ctx.onEvent("assistant", { text: turnText });
       }
       ctx.onEvent("usage", usageFromStep(usage, step));
       appendStep(state.messages, step);
@@ -1808,8 +1836,61 @@ async function generateWithAgent(
     },
   });
   assert(result !== null, "model generation must return a result");
+  return result.text || turnText;
+}
+
+async function generateWithAgent(
+  ctx: AgentContext,
+  state: RunState,
+  tools: ReturnType<typeof createTools>,
+  model: ReturnType<typeof createLanguageModel>,
+  controller: AbortController,
+  messages: ModelMessage[],
+): Promise<string> {
+  assert(messages.length > 0, "agent messages must not be empty");
+  assert(MODEL_MAX_RETRIES >= 0 && MODEL_MAX_RETRIES <= 5, "model retries must stay bounded");
+  const usage: UsageAccumulator = {
+    inputTokens: 0,
+    outputTokens: 0,
+    reportedCost: 0,
+    estimatedCost: 0,
+    allReported: true,
+    steps: 0,
+    pricing: pricingForModel(ctx.model),
+  };
+  let finalText = "";
+  for (let turn = 0; turn < MAX_AGENT_TURNS; turn += 1) {
+    if (controller.signal.aborted) {
+      break;
+    }
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+      break;
+    }
+    const turnMessages = turn === 0
+      ? [...messages]
+      : compactModelMessages(state.messages);
+    const text = await runModelTurn(
+      ctx,
+      state,
+      tools,
+      model,
+      controller,
+      turnMessages,
+      usage,
+    );
+    if (text.trim().length > 0) {
+      finalText = truncate(text, MAX_CONTENT_CHARS);
+    }
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+      break;
+    }
+    if (turn + 1 < MAX_AGENT_TURNS) {
+      state.messages.push({ role: "user", content: CONTINUE_PROMPT });
+      saveCheckpoint(state);
+    }
+  }
   assert(agentStepLimit(ctx.maxSteps) <= MAX_AGENT_STEP_LIMIT, "agent step cap bounded");
-  return result.text || finalText;
+  return finalText;
 }
 
 function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult {

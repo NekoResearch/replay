@@ -410,7 +410,17 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
       continue;
     }
     const tag = node.tagName.toLowerCase();
-    boxes.push({ node, text, tag, rect });
+    let overlay = false;
+    let ancestor = node;
+    for (let depth = 0; depth < 8 && ancestor; depth++) {
+      const position = getComputedStyle(ancestor).position;
+      if (position === "fixed" || position === "absolute") {
+        overlay = true;
+        break;
+      }
+      ancestor = ancestor.parentElement;
+    }
+    boxes.push({ node, text, tag, rect, overlay });
     const left = Math.round(rect.left);
     const right = Math.round(rect.right);
     if (rect.right > viewport.width + 2 || rect.left < -2) {
@@ -433,7 +443,7 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     const a = boxes[i];
     for (let j = i + 1; j < boxes.length && layout.length < ${MAX_LAYOUT_WARNINGS}; j++) {
       const b = boxes[j];
-      if (a.node.contains(b.node) || b.node.contains(a.node)) {
+      if (a.overlay || b.overlay || a.node.contains(b.node) || b.node.contains(a.node)) {
         continue;
       }
       const x1 = Math.max(a.rect.left, b.rect.left);
@@ -938,6 +948,25 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     return locators;
   }
 
+  private refMatches(
+    ref: string,
+    role: string | null,
+    label: string | null,
+  ): boolean {
+    assert(ref.length > 0, "ref identity check needs a ref");
+    const element = this.lastRefs.get(ref);
+    if (element === undefined) {
+      return false;
+    }
+    if (role !== null && element.role !== role) {
+      return false;
+    }
+    if (label !== null && element.label !== label) {
+      return false;
+    }
+    return true;
+  }
+
   private async resolveTarget(
     page: Page,
     args: Record<string, unknown>,
@@ -945,6 +974,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     const ref = this.readRef(args);
     const role = this.optionalStringArg(args, "targetRole", 40);
     const label = this.optionalStringArg(args, "targetLabel", 160);
+    if (this.refMatches(ref, role, label)) {
+      const locator = await this.pointTo(page, ref);
+      return { locator, ref };
+    }
     if (role !== null && label !== null) {
       for (const candidate of this.semanticLocators(page, role, label)) {
         try {

@@ -164,6 +164,26 @@ describe("discovery prepass and plan validation", () => {
     expect(prepass.responsive).toBe(false);
   });
 
+  test("includes validation and auth checks for a logged-out entry page", () => {
+    const landing: BrowserSnapshot = {
+      url: "http://example.test/",
+      title: "Books",
+      elements: [{ ref: "e1", role: "link", label: "Sign In", detail: "" }],
+      text: "Welcome Sign In",
+    };
+    const prepass = buildDiscoveryPrepass({
+      targetUrl: landing.url,
+      targetDescription: null,
+      snapshot: landing,
+      hasShell: false,
+      instruction: "Test the book list area.",
+    });
+    const templates = prepass.checklist.map((check) => check.template);
+    expect(templates).toContain("auth_boundary");
+    expect(templates).toContain("validation_error");
+    expect(prepass.shellAvailable).toBe(false);
+  });
+
   test("adds a responsive layout check when the instruction requests widths", () => {
     const prepass = buildDiscoveryPrepass({
       targetUrl: SNAPSHOT.url,
@@ -291,6 +311,45 @@ describe("discovery agent loop", () => {
     expect(result.candidates.length).toBe(0);
     const rejection = events.find((event) => event.type === "finding_candidate_rejected");
     expect(String(rejection?.data["reason"] ?? "")).toContain("HTTP JSON field");
+  });
+
+  test("continues after a plain-text turn until finish is called", async () => {
+    const browser = stubBrowser(SNAPSHOT);
+    const model = scriptedModel([
+      [{ type: "text" as const, text: "I will check the next flow." }],
+      [toolCall("finish", { status: "passed", summary: "finished", findings: [] }, "call-2")],
+    ]);
+    const ctx = context(model, { browser, discoveryEnabled: false });
+    const result = await runAgent(ctx);
+    expect(result.summary).toBe("finished");
+    expect(result.budgetExhausted).toBe(false);
+  });
+
+  test("rejects duplicate candidate findings with the same oracle", async () => {
+    const events: Array<{ readonly type: string; readonly data: Record<string, unknown> }> = [];
+    const browser = stubBrowser(SNAPSHOT);
+    const candidate = {
+      title: "Bookmarks list visible",
+      severity: "major",
+      expected: "missing",
+      actual: "present",
+      oracle: { kind: "text_present", text: "Bookmarks" },
+    };
+    const model = scriptedModel([
+      [toolCall("submit_discovery_plan", { checks: [validPlanCheck()] }, "call-0")],
+      [toolCall("propose_finding", candidate, "call-1")],
+      [toolCall("propose_finding", { ...candidate, title: "Different wording" }, "call-2")],
+      [toolCall("finish", { status: "failed", summary: "done", findings: [] }, "call-3")],
+    ]);
+    const ctx = context(model, { browser, discoveryEnabled: true });
+    const result = await runAgent({
+      ...ctx,
+      onEvent: (type, data) => events.push({ type, data }),
+    });
+    expect(result.candidates.length).toBe(1);
+    const rejections = events.filter((event) => event.type === "finding_candidate_rejected");
+    expect(rejections.length).toBe(1);
+    expect(String(rejections[0]?.data["reason"] ?? "")).toContain("duplicate");
   });
 
   test("rejects a shell oracle immediately when shell is unavailable", async () => {

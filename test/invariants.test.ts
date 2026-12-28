@@ -1656,6 +1656,21 @@ describe("INV-STATE-1 and INV-CONTEXT-1 state graph and context bounds", () => {
     };
   }
 
+  test("round-trips state graph nodes beyond the legacy 60 action bound", () => {
+    const graph = new StateGraph();
+    const snapshot: BrowserSnapshot = {
+      url: "http://127.0.0.1:4174/items/70",
+      title: "Items",
+      elements: [{ ref: "e1", role: "button", label: "Delete", detail: "" }],
+      text: "Item 70 delete",
+    };
+    graph.recordState(snapshot, 0, null);
+    graph.recordState(snapshot, 70, null);
+    const restored = StateGraph.fromSnapshot(graph.toSnapshot());
+    expect(restored).not.toBeNull();
+    expect(restored?.toSnapshot().nodes[0]?.lastStepSeq).toBe(70);
+  });
+
   test("dedupes states, links edges, caps graph size and round-trips", () => {
     const graph = new StateGraph();
     const first = graph.recordState(snapshot("/bookmarks", "Saved 42 items"), 0);

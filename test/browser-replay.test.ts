@@ -46,6 +46,50 @@ describe("responsive viewport and layout observations", () => {
 });
 
 describe("semantic browser replay fallback", () => {
+  test("prefers a matching recorded ref over an ambiguous semantic match", async () => {
+    if (!chromiumAvailable) return;
+    const root = mkdtempSync(join(tmpdir(), "replay-ref-first-"));
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(
+        "<!doctype html><title>Replay</title>" +
+          "<body><button type=\"button\" onclick=\"document.body.textContent='first'\">" +
+          "Edit</button><button type=\"button\" " +
+          "onclick=\"document.body.textContent='second'\">Edit</button></body>",
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      ),
+    });
+    const targetUrl = `http://127.0.0.1:${server.port}/`;
+    const browser = new BrowserDriver({
+      targetUrl,
+      sessionId: "s-ref-first-12345678",
+      artifactsDir: join(root, "artifacts"),
+      recording: "fast",
+      onLog: () => {},
+    });
+    try {
+      const initial = await browser.launch();
+      const second = initial.elements[1];
+      expect(second?.label).toBe("Edit");
+      const outcome = await browser.execute(
+        "click",
+        {
+          ref: second?.ref ?? "e2",
+          targetRole: "button",
+          targetLabel: second?.label ?? "Edit",
+        },
+        1,
+      );
+      expect(outcome.ok).toBe(true);
+      expect(outcome.snapshot?.text ?? "").toContain("second");
+    } finally {
+      await browser.close();
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   test("clicks by recorded role and label when the fresh ref is absent", async () => {
     if (!chromiumAvailable) return;
     const root = mkdtempSync(join(tmpdir(), "replay-semantic-replay-"));

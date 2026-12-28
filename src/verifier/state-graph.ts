@@ -167,9 +167,10 @@ export function parseAppStateNode(raw: unknown): AppStateNode | null {
     elementCount < 0 || elementCount > 90 ||
     typeof summary !== "string" || summary.length > SUMMARY_CHARS_MAX ||
     typeof excerpt !== "string" || excerpt.length > EXCERPT_CHARS_MAX ||
-    typeof firstStepSeq !== "number" || !Number.isInteger(firstStepSeq) || firstStepSeq < 0 ||
+    typeof firstStepSeq !== "number" || !Number.isInteger(firstStepSeq) ||
+    firstStepSeq < 0 || firstStepSeq > BROWSER_ACTIONS_MAX ||
     typeof lastStepSeq !== "number" || !Number.isInteger(lastStepSeq) ||
-    lastStepSeq < firstStepSeq || lastStepSeq > 60 ||
+    lastStepSeq < firstStepSeq || lastStepSeq > BROWSER_ACTIONS_MAX ||
     typeof visits !== "number" || !Number.isInteger(visits) || visits < 1
   ) {
     return null;
@@ -204,7 +205,8 @@ function parseEdge(raw: unknown, nodeIds: ReadonlySet<string>): AppStateEdge | n
     typeof to !== "string" || !STATE_ID_PATTERN.test(to) ||
     typeof action !== "string" || action.length === 0 || action.length > 40 ||
     typeof argsSummary !== "string" || argsSummary.length > ARGS_SUMMARY_CHARS_MAX ||
-    typeof stepSeq !== "number" || !Number.isInteger(stepSeq) || stepSeq < 0 || stepSeq > 60 ||
+    typeof stepSeq !== "number" || !Number.isInteger(stepSeq) || stepSeq < 0 ||
+    stepSeq > BROWSER_ACTIONS_MAX ||
     typeof ok !== "boolean"
   ) {
     return null;
