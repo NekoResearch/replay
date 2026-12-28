@@ -1,0 +1,13 @@
+.git
+data
+node_modules
+workingdocs
+evals
+launch
+dist
+test
+web/src
+web/node_modules
+*.log
+.env
+.env.*

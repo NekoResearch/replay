@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "id": "replay-self",
+  "name": "Replay self-QA",
+  "build": {
+    "kind": "dockerfile",
+    "dockerfile": ".replay/target/Dockerfile",
+    "context": "."
+  },
+  "entryPort": 8080,
+  "health": { "path": "/api/health", "expectStatus": 200 },
+  "env": {
+    "REPLAY_WEB_HOST": "0.0.0.0",
+    "REPLAY_WEB_PORT": "8080",
+    "REPLAY_WEB_DATA_DIR": "/tmp/replay-self-data/sessions",
+    "REPLAY_WEB_TARGETS_FILE": "/tmp/replay-self-data/targets.json",
+    "REPLAY_WEB_SETTINGS_FILE": "/tmp/replay-self-data/settings.json",
+    "REPLAY_WEB_MODEL_CACHE_FILE": "/tmp/replay-self-data/models.json",
+    "HOME": "/tmp"
+  },
+  "limits": {
+    "buildTimeoutMs": 300000,
+    "readyTimeoutMs": 60000,
+    "stopTimeoutSec": 5,
+    "cpus": 1,
+    "memoryMb": 768,
+    "pidsLimit": 256
+  },
+  "services": [
+    { "id": "target", "role": "backend", "kind": "real" }
+  ],
+  "gaps": [
+    "Inner Replay runs without provider keys or Chromium so self-QA cannot recurse into nested agent runs",
+    "Default self-QA target has no API token; auth checks require setting REPLAY_API_TOKEN in the target environment"
+  ]
+}

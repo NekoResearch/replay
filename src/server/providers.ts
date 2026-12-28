@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createAnthropic } from "@ai-sdk/anthropic";
@@ -57,7 +58,11 @@ interface ProviderDefinition {
   readonly defaultModel: string;
   readonly staticModels: readonly string[];
   readonly fetchModels: (apiKey: string) => Promise<RawModel[]>;
-  readonly createModel: (modelId: string, apiKey: string) => LanguageModel;
+  readonly createModel: (
+    modelId: string,
+    apiKey: string,
+    sessionId: string | undefined,
+  ) => LanguageModel;
 }
 
 const MODEL_FETCH_TIMEOUT_MS = 10_000;
@@ -65,12 +70,18 @@ const MAX_MODEL_RESPONSE_CHARS = 3_000_000;
 const MAX_MODELS_PER_PROVIDER = 600;
 const CATALOG_TTL_MS = 5 * 60_000;
 const DEFAULT_MODEL_PREFERENCE = [
+  "opencode/deepseek-v4.1-flash",
   "zai/glm-4.7",
   "openrouter/deepseek/deepseek-v4.1-flash-1214",
   "openai/gpt-4.1-mini",
   "anthropic/claude-sonnet-4-5",
   "google/gemini-2.5-flash",
 ] as const;
+const OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
+const OPENCODE_MODELS_URL = "https://opencode.ai/inference/go/v1/models";
+const OPENCODE_USER_AGENT = "replay/0.1.0";
+const OPENCODE_SESSION_MAX_CHARS = 120;
+const OPENCODE_SESSION_PATTERN = /^[A-Za-z0-9._-]+$/;
 const OPENAI_NON_CHAT = /(audio|realtime|transcribe|tts|search|embedding|image|moderation|dall-e)/;
 const MAX_MODEL_CACHE_CHARS = 1_000_000;
 
@@ -292,6 +303,80 @@ async function fetchGoogleModels(apiKey: string): Promise<RawModel[]> {
   return dedupeModels(models);
 }
 
+function openCodeSupportsTools(entry: Record<string, unknown>): boolean {
+  const capabilities = entry["capabilities"];
+  if (!isRecord(capabilities)) {
+    return false;
+  }
+  const tools = capabilities["tools"];
+  if (!isRecord(tools)) {
+    return false;
+  }
+  return tools["supported"] === true;
+}
+
+async function fetchOpenCodeModels(apiKey: string): Promise<RawModel[]> {
+  assert(apiKey.length > 0, "OpenCode API key must not be empty");
+  assert(OPENCODE_MODELS_URL.endsWith("/v1/models"), "OpenCode models URL must end in /v1/models");
+  const body = await fetchJsonEndpoint(
+    OPENCODE_MODELS_URL,
+    {
+      Authorization: `Bearer ${apiKey}`,
+      "User-Agent": OPENCODE_USER_AGENT,
+      Accept: "application/json",
+    },
+    "OpenCode",
+  );
+  const models: RawModel[] = [];
+  for (const entry of dataArray(body).slice(0, 1_000)) {
+    if (!isRecord(entry) || entry["type"] !== "chat") {
+      continue;
+    }
+    if (!openCodeSupportsTools(entry)) {
+      continue;
+    }
+    const id = stringOf(entry, "id");
+    if (id === null) {
+      continue;
+    }
+    models.push({ id, name: stringOf(entry, "name") ?? id });
+  }
+  assert(models.length <= 1_000, "OpenCode models must stay bounded");
+  assert(models.every((model) => model.id.length > 0), "OpenCode model ids must not be empty");
+  return dedupeModels(models);
+}
+
+function openCodeSessionHeader(sessionId: string | undefined): string {
+  if (sessionId === undefined) {
+    const generated = randomUUID();
+    assert(generated.length > 0, "generated OpenCode session id must not be empty");
+    return `ses_replay_${generated}`;
+  }
+  assert(sessionId.length > 0, "session id must not be empty");
+  assert(sessionId.length <= OPENCODE_SESSION_MAX_CHARS, "session id must stay bounded");
+  assert(OPENCODE_SESSION_PATTERN.test(sessionId), "session id must be header safe");
+  return `ses_${sessionId}`;
+}
+
+function createOpenCodeModel(
+  modelId: string,
+  apiKey: string,
+  sessionId: string | undefined,
+): LanguageModel {
+  assert(modelId.length > 0, "OpenCode model id must not be empty");
+  assert(apiKey.length > 0, "OpenCode API key must not be empty");
+  const provider = createOpenAICompatible({
+    name: "opencode",
+    apiKey,
+    baseURL: OPENCODE_BASE_URL,
+    headers: {
+      "User-Agent": OPENCODE_USER_AGENT,
+      "x-opencode-session": openCodeSessionHeader(sessionId),
+    },
+  });
+  return provider.chatModel(modelId);
+}
+
 function createOpenRouterModel(modelId: string, apiKey: string): LanguageModel {
   assert(modelId.length > 0, "OpenRouter model id must not be empty");
   assert(apiKey.length > 0, "OpenRouter API key must not be empty");
@@ -362,6 +447,22 @@ const PROVIDER_DEFINITIONS: readonly ProviderDefinition[] = [
     fetchModels: fetchZaiModels,
     createModel: createZaiModel,
   },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    defaultModel: "deepseek-v4.1-flash",
+    staticModels: [
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+      "kimi-k3.1-pro",
+      "kimi-k3",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "qwen3.8-max",
+    ],
+    fetchModels: fetchOpenCodeModels,
+    createModel: createOpenCodeModel,
+  },
 ];
 
 function providerById(providerId: string): ProviderDefinition | null {
@@ -369,7 +470,7 @@ function providerById(providerId: string): ProviderDefinition | null {
   return PROVIDER_DEFINITIONS.find((definition) => definition.id === providerId) ?? null;
 }
 
-export function createLanguageModel(model: string): LanguageModel {
+export function createLanguageModel(model: string, sessionId?: string): LanguageModel {
   const parts = parseModelParts(model);
   if (parts === null) {
     throw new Error(`invalid model "${model}"`);
@@ -386,7 +487,7 @@ export function createLanguageModel(model: string): LanguageModel {
     throw new Error(`No API key configured for ${definition.name}`);
   }
   assert(parts.modelId.length > 0, "model id must be non-empty");
-  const languageModel = definition.createModel(parts.modelId, apiKey);
+  const languageModel = definition.createModel(parts.modelId, apiKey, sessionId);
   assert(languageModel !== null, "provider must create a language model");
   return languageModel;
 }

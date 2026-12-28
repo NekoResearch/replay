@@ -748,7 +748,7 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     expect(JSON.parse(serializePlan(auto)).directions.length).toBe(8);
     expect(() => buildVerificationPlan({ ...base, maxParallel: 0 })).toThrow();
     expect(() =>
-      buildVerificationPlan({ ...base, requestedDirections: 9 })
+      buildVerificationPlan({ ...base, requestedDirections: 13 })
     ).toThrow();
   });
 });
@@ -975,6 +975,31 @@ describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () 
         .toBe(true);
     }
     expect(buildCoverageReport({ ...base, claims: [] }).coverageMet).toBe(false);
+    const regression = {
+      candidateId: "reg-0123456789ab",
+      title: "Regression: checkout bug",
+      severity: "major" as const,
+      outcome: "passed" as const,
+      attempts: 2,
+      reproduced: 0,
+      deterministic: true,
+      reason: "oracle did not match",
+    };
+    const regressionOnly = buildCoverageReport({
+      ...base,
+      claims: [],
+      selectedClaims: [],
+      regressions: [regression],
+    });
+    expect(regressionOnly.coverageMet).toBe(true);
+    expect(regressionOnly.regressions).toEqual([regression]);
+    expect(buildCoverageReport({
+      ...base,
+      claims: [],
+      selectedClaims: [],
+      regressions: [{ ...regression, outcome: "confirmed", reproduced: 2 }],
+    }).coverageMet).toBe(false);
+    expect(buildCoverageReport({ ...base, claims: [], regressions: [] }).coverageMet).toBe(false);
     expect(() => buildCoverageReport({ ...base, claims: [], sessionId: "" })).toThrow();
   });
 
@@ -1357,6 +1382,8 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
                               requiredClaimsPassed: passed,
                               requiredClaimsFailed: failed,
                               requiredClaimsBlocked: blocked,
+                              requiredRegressionsTotal: 0,
+                              requiredRegressionsPassed: 0,
                               confirmedFindings: confirmed + (runState ? 1 : 0),
                               quarantinedFindings: quarantined,
                               detectorIssues: detector,
@@ -1418,6 +1445,8 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
       requiredClaimsPassed: 1,
       requiredClaimsFailed: 0,
       requiredClaimsBlocked: 0,
+      requiredRegressionsTotal: 0,
+      requiredRegressionsPassed: 0,
       confirmedFindings: 0,
       quarantinedFindings: 0,
       detectorIssues: 0,
@@ -1431,6 +1460,37 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
     expect(() => deriveVerdict({ ...base, requiredClaimsFailed: 1 })).toThrow();
     expect(() => deriveVerdict({ ...base, confirmedFindings: 1.5 })).toThrow();
     expect(() => deriveVerdict({ ...base, coverageMet: "yes" as never })).toThrow();
+    expect(() => deriveVerdict({
+      ...base,
+      requiredClaimsTotal: 0,
+      requiredClaimsPassed: 0,
+      requiredRegressionsTotal: 2,
+      requiredRegressionsPassed: 1,
+      coverageMet: true,
+    })).not.toThrow();
+  });
+
+  test("passes a verified regressions-only check when every regression passes", () => {
+    const base: VerdictInput = {
+      mode: "verified",
+      requiredClaimsTotal: 0,
+      requiredClaimsPassed: 0,
+      requiredClaimsFailed: 0,
+      requiredClaimsBlocked: 0,
+      requiredRegressionsTotal: 2,
+      requiredRegressionsPassed: 2,
+      confirmedFindings: 0,
+      quarantinedFindings: 0,
+      detectorIssues: 0,
+      coverageMet: true,
+      budgetExhausted: false,
+      runtimeBlocked: false,
+    };
+    expect(deriveVerdict(base)).toBe("passed");
+    expect(deriveVerdict({ ...base, requiredRegressionsPassed: 1 })).toBe("inconclusive");
+    expect(deriveVerdict({ ...base, confirmedFindings: 1 })).toBe("failed");
+    expect(deriveVerdict({ ...base, requiredRegressionsTotal: 0, requiredRegressionsPassed: 0,
+      coverageMet: false })).toBe("inconclusive");
   });
 });
 

@@ -2,6 +2,7 @@ import { ArrowUpRight, CircleAlert, Film, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { apiGet, artifactUrl } from "@/api";
+import { ArmBadge } from "@/components/arm-badge";
 import { EvidenceImage } from "@/components/evidence-image";
 import { Badge } from "@/components/ui/badge";
 import { statusBadgeClass, verdictBadgeClass } from "@/components/result-badges";
@@ -210,6 +211,7 @@ function CompareCardBody({
     <Card className="min-w-0 gap-3 overflow-hidden">
       <CardHeader className="gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
+          {session.arm ? <ArmBadge arm={session.arm} /> : null}
           <Badge variant="outline">{session.direction ?? "Run"}</Badge>
           <Badge className={statusBadgeClass(session.status)} variant="outline">
             {session.status === "running" ? <Loader2 className="animate-spin" /> : null}

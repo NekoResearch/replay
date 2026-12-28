@@ -1,14 +1,18 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { assert } from "../src/manifest.ts";
 import { EVAL_CASES, EVAL_CATEGORIES, EVAL_DIFFICULTIES, validateCatalog } from "./catalog.ts";
 import { formatReport, buildReport } from "./report.ts";
+import {
+  parseEvalNumber,
+  resolveEvalOutputPaths,
+  writeEvalReport,
+} from "./eval-store.ts";
 import { runVariant } from "./runner.ts";
 import { startEvalServer } from "./server.ts";
 import type {
   EvalCase,
   EvalCategory,
   EvalDifficulty,
+  EvalDiscoveryArm,
   EvalRunMode,
   EvalVariant,
   EvalVariantResult,
@@ -25,7 +29,9 @@ Options:
   --difficulty LIST          Comma-separated easy|medium|hard|super-hard
   --split all|dev|holdout    Case split (default all)
   --case ID                  Exact case id
-  --report PATH              JSON report destination
+  --arms black-box|white-box|both  Discovery arms (default black-box)
+  --eval-number N            Versioned output slot under data/evals/eval-NNNN
+  --report PATH              Override JSON report destination
   --keep-work                Keep temporary fixtures and server data
   --help                     Show this help
 `;
@@ -38,6 +44,8 @@ interface EvalOptions {
   readonly difficulties: readonly EvalDifficulty[];
   readonly split: "all" | "dev" | "holdout";
   readonly caseId: string | null;
+  readonly arms: EvalDiscoveryArm;
+  readonly evalNumber: number | null;
   readonly report: string | null;
   readonly keepWork: boolean;
 }
@@ -92,10 +100,16 @@ function parseOptions(argv: readonly string[]): EvalOptions | null {
   for (const difficulty of difficulties) {
     assert(EVAL_DIFFICULTIES.includes(difficulty), `unknown difficulty: ${difficulty}`);
   }
+  const armsRaw = flagValue(argv, "--arms") ?? "black-box";
+  if (armsRaw !== "black-box" && armsRaw !== "white-box" && armsRaw !== "both") {
+    throw new Error("--arms must be black-box, white-box or both");
+  }
   return {
     tier: tierRaw,
     mode: modeRaw,
     variant: variantRaw,
+    arms: armsRaw,
+    evalNumber: parseEvalNumber(flagValue(argv, "--eval-number")),
     categories,
     difficulties,
     split: splitRaw,
@@ -136,18 +150,6 @@ function commitSha(): string {
   return text;
 }
 
-function reportPath(options: EvalOptions): string {
-  if (options.report !== null) {
-    return resolve(options.report);
-  }
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return resolve(
-    import.meta.dir,
-    "reports",
-    `${options.tier}-${options.mode}-${stamp}.json`,
-  );
-}
-
 function progress(result: EvalVariantResult): void {
   const mark = result.passed ? "PASS" : "FAIL";
   const bad = result.checks.filter((check) => !check.passed).map((check) => check.name);
@@ -180,6 +182,7 @@ async function main(argv: readonly string[]): Promise<number> {
           item,
           variant,
           options.mode,
+          options.arms,
           options.keepWork,
         );
         results.push(result);
@@ -204,12 +207,19 @@ async function main(argv: readonly string[]): Promise<number> {
     model: server.model,
     tier,
     mode: options.mode,
+    discoveryArms: options.arms,
   });
-  const output = reportPath(options);
-  mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-  process.stdout.write(formatReport(report));
-  process.stdout.write(`report: ${output}\n`);
+  const paths = resolveEvalOutputPaths({
+    evalNumber: options.evalNumber,
+    arm: options.arms,
+    reportPath: options.report,
+  });
+  const markdown = formatReport(report);
+  writeEvalReport(paths, report, markdown);
+  process.stdout.write(markdown);
+  process.stdout.write(
+    `eval: ${paths.evalNumber}\nreport: ${paths.reportPath}\nsummary: ${paths.summaryPath}\n`,
+  );
   return report.summary.failed === 0 ? 0 : 1;
 }
 

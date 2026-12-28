@@ -17,6 +17,7 @@ describe("replay CLI", () => {
   test("routes target and session command names", () => {
     expect(isTargetCommand("build")).toBe(true);
     expect(isTargetCommand("verify")).toBe(true);
+    expect(isTargetCommand("check")).toBe(true);
     expect(isTargetCommand("run")).toBe(false);
     expect(isWebCommand("run")).toBe(true);
     expect(isWebCommand("show")).toBe(true);
@@ -29,6 +30,21 @@ describe("replay CLI", () => {
     const stdout = new TextDecoder().decode(result.stdout);
     expect(stdout).toContain("Target commands:");
     expect(stdout).toContain("Session commands:");
+    expect(stdout).toContain("check");
+    expect(stdout).toContain("Check flags:");
+  });
+
+  test("check rejects an unknown claim id before touching Docker", () => {
+    const result = run([
+      "check",
+      "--root",
+      join(import.meta.dir, ".."),
+      "--claim",
+      "missing-claim",
+    ]);
+    expect(result.exitCode).toBe(2);
+    const stderr = new TextDecoder().decode(result.stderr);
+    expect(stderr).toContain("unknown claim id");
   });
 
   test("rejects unknown commands with exit code 2", () => {

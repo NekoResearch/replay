@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
+import { ArmPolicyError, parseDiscoveryArms } from "./core/arms.ts";
 
 export { CliError } from "./errors.ts";
 
@@ -397,6 +398,18 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
     throw new CliError("--shell-driver must be target-exec or remote-http", 2);
   }
   const faultPlan = flagValue(args, "--fault-plan");
+  const armsRaw = flagValue(args, "--arms");
+  let discoveryArms: readonly string[] | null = null;
+  if (armsRaw !== null) {
+    try {
+      discoveryArms = parseDiscoveryArms(armsRaw);
+    } catch (error) {
+      if (error instanceof ArmPolicyError) {
+        throw new CliError(`--arms: ${error.message}`, 2);
+      }
+      throw error;
+    }
+  }
   const provided =
     kind !== null ||
     revision !== null ||
@@ -406,7 +419,8 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
     freshRaw !== undefined ||
     shellRaw !== undefined ||
     shellDriver !== null ||
-    faultPlan !== null;
+    faultPlan !== null ||
+    discoveryArms !== null;
   if (!provided) {
     return null;
   }
@@ -426,6 +440,9 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
   }
   if (freshRaw !== undefined) {
     verification["freshTargets"] = freshRaw;
+  }
+  if (discoveryArms !== null) {
+    verification["discoveryArms"] = discoveryArms;
   }
   const driverConfig = buildCliDriverConfig(engine, shellRaw, shellDriver, faultPlan);
   if (driverConfig !== undefined) {
@@ -449,7 +466,7 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const directionsRaw = flagValue(args, "--directions");
   const directions = directionsRaw === null || directionsRaw === "auto"
     ? directionsRaw
-    : parsePositiveInt(directionsRaw, "--directions", 1, 8);
+    : parsePositiveInt(directionsRaw, "--directions", 1, 12);
   const maxSteps = parsePositiveInt(flagValue(args, "--max-steps"), "--max-steps", 1, 60);
   const timeoutSec =
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
@@ -591,12 +608,13 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions auto|1..8] [--max-steps 1..60] [--fast]
+      [--directions auto|1..12] [--max-steps 1..60] [--fast]
       [--target-root DIR] [--target-instance NAME]
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
       [--revision REF] [--base REF] [--mode ID]
       [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
       [--shell-driver target-exec|remote-http] [--fault-plan NAME]
+      [--arms black-box|white-box|both|comma-list]
       [--wait] [--timeout seconds] [--json]
   stop <id>                                Stop a running session
   pause <id>                               Pause before the next agent action

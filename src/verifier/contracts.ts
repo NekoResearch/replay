@@ -1,6 +1,6 @@
 import { assert } from "../manifest.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
-import type { BrowserDetectors } from "./oracle.ts";
+import type { BrowserDetectors, HttpOracleResponse } from "./oracle.ts";
 
 export const BROWSER_ENGINES = ["chromium", "firefox", "webkit"] as const;
 export type BrowserEngine = (typeof BROWSER_ENGINES)[number];
@@ -76,6 +76,7 @@ export interface BrowserCapability {
   blockedCount(): number;
   errorCount(): number;
   detectors(): BrowserDetectors;
+  probeHttp?(path: string): Promise<HttpOracleResponse | null>;
   lifecycleState(): DriverLifecycleState;
 }
 

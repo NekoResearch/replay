@@ -1,5 +1,5 @@
 import { assert } from "../manifest.ts";
-import type { ClaimOutcome } from "./verdict.ts";
+import type { CandidateOutcome, ClaimOutcome } from "./verdict.ts";
 
 export interface CoverageStates {
   readonly nodes: number;
@@ -15,6 +15,7 @@ export interface CoverageReport {
   readonly selectedClaims: readonly string[];
   readonly selectedRegressionIds: readonly string[];
   readonly claims: readonly ClaimOutcome[];
+  readonly regressions: readonly CandidateOutcome[];
   readonly detectorIssues: number;
   readonly coverageMet: boolean;
   readonly gaps: readonly string[];
@@ -26,6 +27,7 @@ export interface CoverageInput {
   readonly selectedClaims: readonly string[];
   readonly selectedRegressionIds: readonly string[];
   readonly claims: readonly ClaimOutcome[];
+  readonly regressions?: readonly CandidateOutcome[];
   readonly detectorIssues: number;
   readonly gaps: readonly string[];
 }
@@ -36,12 +38,18 @@ export function buildCoverageReport(input: CoverageInput): CoverageReport {
   assert(input.states.frontier >= 0, "coverage frontier non-negative");
   assert(input.selectedClaims.length <= 200, "coverage claims bounded");
   assert(input.claims.length <= 200, "coverage outcomes bounded");
+  const regressions = input.regressions ?? [];
+  assert(regressions.length <= 200, "coverage regressions bounded");
   assert(input.detectorIssues >= 0, "coverage detector issues non-negative");
   const required = input.claims.filter((claim) => claim.required);
+  const claimsPassed = required.every((claim) => claim.outcome === "passed");
+  const regressionsPassed = regressions.every((regression) => regression.outcome === "passed");
   const coverageMet =
-    required.length > 0 && required.every((claim) => claim.outcome === "passed");
+    (required.length > 0 || regressions.length > 0) && claimsPassed && regressionsPassed;
   if (coverageMet) {
-    assert(required.every((claim) => claim.outcome === "passed"), "coverage requires passed");
+    assert(claimsPassed, "coverage claims must pass");
+    assert(regressionsPassed, "coverage regressions must pass");
+    assert(required.length > 0 || regressions.length > 0, "coverage needs checks");
   }
   const report: CoverageReport = {
     version: 1,
@@ -50,11 +58,13 @@ export function buildCoverageReport(input: CoverageInput): CoverageReport {
     selectedClaims: [...input.selectedClaims],
     selectedRegressionIds: [...input.selectedRegressionIds],
     claims: input.claims.map((claim) => ({ ...claim })),
+    regressions: regressions.map((regression) => ({ ...regression })),
     detectorIssues: input.detectorIssues,
     coverageMet,
     gaps: [...input.gaps],
   };
   assert(report.version === 1, "coverage report version must be 1");
   assert(report.claims.length === input.claims.length, "coverage claims must round-trip");
+  assert(report.regressions.length === regressions.length, "coverage regressions round-trip");
   return report;
 }

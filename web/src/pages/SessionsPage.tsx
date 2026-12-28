@@ -38,6 +38,7 @@ import type { Target, SessionRecord } from "@/types";
 
 type StatusFilter = "all" | SessionRecord["status"];
 type VerdictFilter = "all" | SessionRecord["verdict"];
+type ArmFilter = "all" | "black-box" | "white-box";
 
 const STATUS_OPTIONS: ReadonlyArray<{ value: StatusFilter; label: string }> = [
   { value: "all", label: "All statuses" },
@@ -57,6 +58,12 @@ const VERDICT_OPTIONS: ReadonlyArray<{ value: VerdictFilter; label: string }> = 
   { value: "blocked", label: "Blocked" },
   { value: "inconclusive", label: "Inconclusive" },
   { value: "unknown", label: "Unknown" },
+];
+
+const ARM_OPTIONS: ReadonlyArray<{ value: ArmFilter; label: string }> = [
+  { value: "all", label: "All arms" },
+  { value: "black-box", label: "Black-box" },
+  { value: "white-box", label: "White-box" },
 ];
 
 function optionLabel<T extends string>(
@@ -93,10 +100,12 @@ function matchesQuery(session: SessionRecord, query: string): boolean {
   }
   const haystack = [
     session.id,
+    session.label ?? "",
     session.instruction,
     session.targetUrl,
     session.targetName ?? "",
     session.direction ?? "",
+    session.arm ?? "",
     session.summary ?? "",
     session.model,
   ]
@@ -147,6 +156,8 @@ function SessionsToolbar({
   setStatusFilter,
   verdictFilter,
   setVerdictFilter,
+  armFilter,
+  setArmFilter,
   onRefresh,
 }: {
   readonly search: string;
@@ -155,6 +166,8 @@ function SessionsToolbar({
   readonly setStatusFilter: (value: StatusFilter) => void;
   readonly verdictFilter: VerdictFilter;
   readonly setVerdictFilter: (value: VerdictFilter) => void;
+  readonly armFilter: ArmFilter;
+  readonly setArmFilter: (value: ArmFilter) => void;
   readonly onRefresh: () => void;
 }) {
   return (
@@ -171,7 +184,7 @@ function SessionsToolbar({
           aria-label="Search sessions"
           className="h-9 w-full pl-9"
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search instruction, target, direction…"
+          placeholder="Search instruction, target, arm, direction…"
           value={search}
         />
       </div>
@@ -186,6 +199,12 @@ function SessionsToolbar({
         onChange={(value) => setVerdictFilter(value as VerdictFilter)}
         options={VERDICT_OPTIONS}
         value={verdictFilter}
+      />
+      <StaticFilter
+        label="Filter by arm"
+        onChange={(value) => setArmFilter(value as ArmFilter)}
+        options={ARM_OPTIONS}
+        value={armFilter}
       />
       <Button aria-label="Refresh sessions" onClick={onRefresh} size="icon" variant="outline">
         <RefreshCw />
@@ -215,12 +234,13 @@ function SessionCard({
         {summaryBadge(session)}
         {verdictBadge(session)}
         {session.direction ? <Badge variant="secondary">{session.direction}</Badge> : null}
+        {session.arm ? <Badge variant="outline">{session.arm}</Badge> : null}
         <span className="ml-auto text-[11px] text-muted-foreground">
           {formatDate(session.startedAt)}
         </span>
       </div>
       <p className="mt-2 text-sm font-medium text-foreground">
-        {truncate(session.instruction, 140)}
+        {truncate(session.label ?? session.instruction, 140)}
       </p>
       <div
         className={
@@ -279,9 +299,11 @@ interface SessionFilters {
   readonly search: string;
   readonly statusFilter: StatusFilter;
   readonly verdictFilter: VerdictFilter;
+  readonly armFilter: ArmFilter;
   readonly setSearch: (value: string) => void;
   readonly setStatusFilter: (value: StatusFilter) => void;
   readonly setVerdictFilter: (value: VerdictFilter) => void;
+  readonly setArmFilter: (value: ArmFilter) => void;
   readonly clearFilters: () => void;
 }
 
@@ -289,18 +311,22 @@ function useSessionFilters(): SessionFilters {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>("all");
+  const [armFilter, setArmFilter] = useState<ArmFilter>("all");
   const clearFilters = (): void => {
     setSearch("");
     setStatusFilter("all");
     setVerdictFilter("all");
+    setArmFilter("all");
   };
   return {
     search,
     statusFilter,
     verdictFilter,
+    armFilter,
     setSearch,
     setStatusFilter,
     setVerdictFilter,
+    setArmFilter,
     clearFilters,
   };
 }
@@ -324,6 +350,9 @@ function filterSessions(
       return false;
     }
     if (filters.verdictFilter !== "all" && session.verdict !== filters.verdictFilter) {
+      return false;
+    }
+    if (filters.armFilter !== "all" && session.arm !== filters.armFilter) {
       return false;
     }
     return matchesQuery(session, filters.search);
@@ -387,12 +416,15 @@ function SessionsBrowser({
   const filtersActive =
     filters.search.length > 0 ||
     filters.statusFilter !== "all" ||
-    filters.verdictFilter !== "all";
+    filters.verdictFilter !== "all" ||
+    filters.armFilter !== "all";
   return (
     <>
       <SessionsToolbar
+        armFilter={filters.armFilter}
         onRefresh={onRefresh}
         search={filters.search}
+        setArmFilter={filters.setArmFilter}
         setSearch={filters.setSearch}
         setStatusFilter={filters.setStatusFilter}
         setVerdictFilter={filters.setVerdictFilter}
@@ -471,7 +503,7 @@ export function SessionsPage({
           onRefresh={refresh}
           resetKey={
             `${selectedTarget?.id ?? "all"}|${filters.search}|` +
-            `${filters.statusFilter}|${filters.verdictFilter}`
+            `${filters.statusFilter}|${filters.verdictFilter}|${filters.armFilter}`
           }
           total={sessions.length}
         />

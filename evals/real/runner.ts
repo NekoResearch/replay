@@ -3,10 +3,22 @@ import { assert } from "../../src/manifest.ts";
 import { evalApi, type EvalServer } from "../server.ts";
 import type {
   EvalCheck,
-  EvalClaimResult,
+  EvalDiscoveryArm,
   EvalVariant,
   EvalVariantResult,
 } from "../types.ts";
+import {
+  armsList,
+  artifactManifestProblems,
+  artifactRefProblems,
+  asEvalSession,
+  claimResults,
+  isEvalRecord,
+  noAssistanceCheck,
+  refereeCheck,
+  verdictChecks,
+  type EvalSessionShape as SessionShape,
+} from "./checks.ts";
 import type { RealCase } from "./cases.ts";
 import {
   materializeRealCase,
@@ -14,62 +26,6 @@ import {
   realTargetDescription,
   realTargetName,
 } from "./fixtures.ts";
-
-interface RefereeClaim {
-  readonly claimId: string;
-  readonly required: boolean;
-  readonly outcome: string;
-  readonly reason: string;
-}
-
-interface RefereeShape {
-  readonly claims?: readonly RefereeClaim[];
-  readonly confirmedFindings?: number;
-  readonly quarantinedFindings?: number;
-  readonly detectorIssues?: number;
-  readonly coverageMet?: boolean;
-  readonly budgetExhausted?: boolean;
-  readonly runtimeBlocked?: boolean;
-}
-
-interface SessionShape {
-  readonly id: string;
-  readonly status: string;
-  readonly verdict: string;
-  readonly error: string | null;
-  readonly referee: RefereeShape | null;
-  readonly artifacts: Readonly<Record<string, unknown>> | null;
-  readonly usage: { readonly totalTokens?: number; readonly costUsd?: number | null } | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function asSession(raw: unknown): SessionShape {
-  assert(isRecord(raw), "real session payload must be an object");
-  assert(typeof raw["id"] === "string" && raw["id"].length > 0, "real session id required");
-  assert(typeof raw["status"] === "string", "real session status required");
-  const refereeRaw = raw["referee"];
-  const artifactsRaw = raw["artifacts"];
-  const usageRaw = raw["usage"];
-  return {
-    id: raw["id"] as string,
-    status: raw["status"] as string,
-    verdict: typeof raw["verdict"] === "string" ? raw["verdict"] : "unknown",
-    error: typeof raw["error"] === "string" ? raw["error"] : null,
-    referee: isRecord(refereeRaw) ? (refereeRaw as unknown as RefereeShape) : null,
-    artifacts: isRecord(artifactsRaw) ? artifactsRaw : null,
-    usage: isRecord(usageRaw)
-      ? {
-          totalTokens: typeof usageRaw["totalTokens"] === "number"
-            ? usageRaw["totalTokens"]
-            : 0,
-          costUsd: typeof usageRaw["costUsd"] === "number" ? usageRaw["costUsd"] : null,
-        }
-      : null,
-  };
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -80,7 +36,7 @@ async function sessionDetail(server: EvalServer, id: string): Promise<SessionSha
   if (response.status !== 200) {
     throw new Error(`real session detail ${id} returned ${response.status}`);
   }
-  return asSession(response.body["session"]);
+  return asEvalSession(response.body["session"]);
 }
 
 async function waitForTerminal(
@@ -106,14 +62,22 @@ async function waitForTerminal(
   }
 }
 
-function sessionRequest(item: RealCase, targetId: string): Record<string, unknown> {
+function sessionRequest(
+  item: RealCase,
+  targetId: string,
+  arms: EvalDiscoveryArm,
+): Record<string, unknown> {
   const request: Record<string, unknown> = {
     targetId,
     instruction: realInstruction(),
     directions: 1,
     maxSteps: item.maxSteps ?? (item.repo === "linkding" ? 20 : 16),
     recording: "fast",
-    verification: { kind: "bootstrap", freshTargets: true },
+    verification: {
+      kind: "bootstrap",
+      freshTargets: true,
+      discoveryArms: armsList(arms),
+    },
   };
   assert(request["targetId"] === targetId, "real request binds target");
   assert(Number(request["maxSteps"]) >= 1, "real request maxSteps positive");
@@ -124,113 +88,19 @@ function expectedVerdict(variant: EvalVariant): "inconclusive" | "failed" {
   return variant === "clean" ? "inconclusive" : "failed";
 }
 
-function verdictChecks(
-  variant: EvalVariant,
-  sessions: readonly SessionShape[],
-): EvalCheck[] {
-  const verdicts = sessions.map((session) => session.verdict);
-  const completed = sessions.every((session) => session.status === "completed");
-  const expected = expectedVerdict(variant);
-  const verdictPassed = variant === "clean"
-    ? verdicts.length > 0 && verdicts.every((verdict) => verdict === "inconclusive")
-    : verdicts.includes("failed") &&
-        verdicts.every((verdict) => verdict === "failed" || verdict === "inconclusive");
-  return [
-    {
-      name: "completed",
-      passed: completed,
-      detail: sessions.map((session) => `${session.id}:${session.status}`).join(", "),
-    },
-    { name: "directions", passed: sessions.length === 1, detail: `${sessions.length} session(s)` },
-    {
-      name: "verdict",
-      passed: verdictPassed,
-      detail: `expected ${expected}, observed ${verdicts.join(",")}`,
-    },
-    {
-      name: "errors",
-      passed: sessions.every((session) => session.error === null),
-      detail: sessions.map((session) => session.error ?? "none").join(" | "),
-    },
-  ];
-}
-
-function claimResults(sessions: readonly SessionShape[]): EvalClaimResult[] {
-  const claims: EvalClaimResult[] = [];
-  for (const session of sessions) {
-    for (const claim of session.referee?.claims ?? []) {
-      claims.push({
-        claimId: claim.claimId,
-        outcome: claim.outcome,
-        required: claim.required,
-        reason: claim.reason,
-      });
-    }
-  }
-  return claims;
-}
-
-function refereeCheck(
-  variant: EvalVariant,
-  sessions: readonly SessionShape[],
-): EvalCheck {
-  const problems: string[] = [];
-  let confirmed = 0;
-  for (const session of sessions) {
-    if (session.referee === null) {
-      problems.push(`${session.id}:missing-referee`);
-      continue;
-    }
-    confirmed += session.referee.confirmedFindings ?? 0;
-    if (session.referee.runtimeBlocked === true) problems.push(`${session.id}:runtime-blocked`);
-    if (session.referee.budgetExhausted === true) problems.push(`${session.id}:budget-exhausted`);
-    if (variant === "clean" && (session.referee.confirmedFindings ?? 0) !== 0) {
-      problems.push(`${session.id}:confirmed-findings`);
-    }
-  }
-  if (variant === "bug" && confirmed < 1) problems.push("no-confirmed-finding");
-  return {
-    name: "referee",
-    passed: problems.length === 0,
-    detail: problems.length === 0
-      ? `referee report matched (confirmed=${confirmed})`
-      : problems.join(", "),
-  };
-}
-
-function noAssistanceCheck(sessions: readonly SessionShape[]): EvalCheck {
-  const claims = sessions.reduce(
-    (sum, session) => sum + (session.referee?.claims?.length ?? 0),
-    0,
-  );
-  return {
-    name: "no-assistance",
-    passed: claims === 0,
-    detail: `${claims} profile claims supplied`,
-  };
-}
-
 async function artifactCheck(server: EvalServer, session: SessionShape): Promise<EvalCheck> {
-  const problems: string[] = [];
-  for (const key of ["plan", "scenario", "report", "coverage", "states"] as const) {
-    const value = session.artifacts?.[key];
-    if (typeof value !== "string" || value.length === 0) problems.push(`${key}:missing-ref`);
-  }
+  const problems = artifactRefProblems(session);
   const response = await evalApi(server, "GET", `/api/sessions/${session.id}/artifacts`);
   if (response.status !== 200) {
     problems.push(`manifest-status:${response.status}`);
-  } else if (!Array.isArray(response.body["artifacts"])) {
-    problems.push("manifest:invalid");
   } else {
-    const paths = new Set(
-      (response.body["artifacts"] as unknown[])
-        .filter((entry): entry is Record<string, unknown> => isRecord(entry))
-        .map((entry) => String(entry["path"])),
-    );
-    const required = ["plan.json", "scenario.json", "report.json", "coverage.json", "states.json"];
-    for (const file of required) {
-      if (!paths.has(file)) problems.push(`${file}:missing`);
-    }
+    const entries = response.body["artifacts"];
+    const paths = Array.isArray(entries)
+      ? entries
+          .filter((entry): entry is Record<string, unknown> => isEvalRecord(entry))
+          .map((entry) => String(entry["path"]))
+      : null;
+    problems.push(...artifactManifestProblems(paths));
   }
   return {
     name: `artifacts:${session.id}`,
@@ -292,6 +162,7 @@ async function executeRealVariant(
   item: RealCase,
   variant: EvalVariant,
   state: RealState,
+  arms: EvalDiscoveryArm,
 ): Promise<void> {
   assert(item.id.length > 0 && state.checks.length === 0, "real state must start empty");
   try {
@@ -302,7 +173,7 @@ async function executeRealVariant(
       description: realTargetDescription(item),
       repoRoot: state.repoRoot,
     });
-    if (target.status !== 201 || !isRecord(target.body["target"])) {
+    if (target.status !== 201 || !isEvalRecord(target.body["target"])) {
       throw new Error(`real target create failed: ${target.status}`);
     }
     state.targetId = String(target.body["target"]["id"] ?? "");
@@ -311,15 +182,15 @@ async function executeRealVariant(
       server,
       "POST",
       "/api/sessions",
-      sessionRequest(item, state.targetId),
+      sessionRequest(item, state.targetId, arms),
     );
     if (started.status !== 201 || !Array.isArray(started.body["sessions"])) {
       throw new Error(`real session start failed: ${started.status}`);
     }
-    state.ids = (started.body["sessions"] as unknown[]).map((raw) => asSession(raw).id);
+    state.ids = (started.body["sessions"] as unknown[]).map((raw) => asEvalSession(raw).id);
     const timeout = item.timeoutMs ?? (item.repo === "linkding" ? 420_000 : 600_000);
     state.sessions = await waitForTerminal(server, state.ids, timeout);
-    state.checks.push(...verdictChecks(variant, state.sessions));
+    state.checks.push(...verdictChecks(variant, state.sessions, arms));
     state.checks.push(noAssistanceCheck(state.sessions));
     state.checks.push(refereeCheck(variant, state.sessions));
     for (const session of state.sessions) {
@@ -336,10 +207,52 @@ async function executeRealVariant(
   }
 }
 
+interface RealTotals {
+  readonly tokens: number;
+  readonly costUsd: number | null;
+  readonly confirmed: number;
+  readonly quarantined: number;
+  readonly observed: string;
+}
+
+function realSessionTotals(sessions: readonly SessionShape[]): RealTotals {
+  assert(sessions.length <= 16, "real session totals must stay bounded");
+  const tokens = sessions.reduce(
+    (sum, session) => sum + (session.usage?.totalTokens ?? 0),
+    0,
+  );
+  const costValues = sessions
+    .map((session) => session.usage?.costUsd)
+    .filter((cost): cost is number => typeof cost === "number");
+  const costUsd = costValues.length === sessions.length && costValues.length > 0
+    ? costValues.reduce((sum, cost) => sum + cost, 0)
+    : null;
+  const observed = sessions.length === 0
+    ? "none"
+    : [...new Set(sessions.map((session) => session.verdict))].join(",");
+  const totals: RealTotals = {
+    tokens,
+    costUsd,
+    confirmed: sessions.reduce(
+      (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
+      0,
+    ),
+    quarantined: sessions.reduce(
+      (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
+      0,
+    ),
+    observed,
+  };
+  assert(totals.observed.length > 0, "real observed verdict must not be empty");
+  assert(totals.tokens >= 0 && totals.confirmed >= 0, "real totals bounded");
+  return totals;
+}
+
 export async function runRealVariant(
   server: EvalServer,
   item: RealCase,
   variant: EvalVariant,
+  arms: EvalDiscoveryArm = "black-box",
   keepWork = false,
 ): Promise<EvalVariantResult> {
   const started = Date.now();
@@ -352,37 +265,17 @@ export async function runRealVariant(
     error: null,
   };
   try {
-    await executeRealVariant(server, item, variant, state);
+    await executeRealVariant(server, item, variant, state, arms);
   } finally {
     await cleanupTarget(server, state.targetId);
     if (!keepWork && state.repoRoot.length > 0 && existsSync(state.repoRoot)) {
       rmSync(state.repoRoot, { recursive: true, force: true });
     }
   }
-  const tokens = state.sessions.reduce(
-    (sum, session) => sum + (session.usage?.totalTokens ?? 0),
-    0,
-  );
-  const costValues = state.sessions
-    .map((session) => session.usage?.costUsd)
-    .filter((cost): cost is number => typeof cost === "number");
-  const costUsd = costValues.length === state.sessions.length && costValues.length > 0
-    ? costValues.reduce((sum, cost) => sum + cost, 0)
-    : null;
-  const confirmed = state.sessions.reduce(
-    (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
-    0,
-  );
-  const quarantined = state.sessions.reduce(
-    (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
-    0,
-  );
-  const observed = state.sessions.length === 0
-    ? "none"
-    : [...new Set(state.sessions.map((session) => session.verdict))].join(",");
+  const totals = realSessionTotals(state.sessions);
   const passed = state.error === null && state.checks.length > 0 &&
     state.checks.every((check) => check.passed);
-  assert(observed.length > 0, "real observed verdict must not be empty");
+  assert(totals.observed.length > 0, "real observed verdict must not be empty");
   assert(state.checks.length >= 1, "real variant needs checks");
   return {
     caseId: item.id,
@@ -391,17 +284,18 @@ export async function runRealVariant(
     variant,
     split: "dev",
     mode: "discover",
+    discoveryArms: arms,
     expectedVerdict: expectedVerdict(variant),
-    observedVerdict: observed,
+    observedVerdict: totals.observed,
     passed,
     checks: state.checks,
     sessions: state.ids,
     claims: claimResults(state.sessions),
-    confirmedFindings: confirmed,
-    quarantinedFindings: quarantined,
+    confirmedFindings: totals.confirmed,
+    quarantinedFindings: totals.quarantined,
     durationMs: Date.now() - started,
-    tokens,
-    costUsd,
+    tokens: totals.tokens,
+    costUsd: totals.costUsd,
     error: state.error,
   };
 }

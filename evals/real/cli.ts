@@ -1,9 +1,12 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { assert } from "../../src/manifest.ts";
 import { buildReport, formatReport } from "../report.ts";
 import { startEvalServer } from "../server.ts";
-import type { EvalVariant, EvalVariantResult } from "../types.ts";
+import {
+  parseEvalNumber,
+  resolveEvalOutputPaths,
+  writeEvalReport,
+} from "../eval-store.ts";
+import type { EvalDiscoveryArm, EvalVariant, EvalVariantResult } from "../types.ts";
 import { REAL_CASES, validateRealCases, type RealRepo } from "./cases.ts";
 import { runRealVariant } from "./runner.ts";
 
@@ -14,7 +17,9 @@ Options:
   --repo linkding|pocketbase  Restrict to one real repository
   --case ID                   Exact case id
   --variant both|clean|bug    Variant selection (default both)
-  --report PATH               JSON report destination
+  --arms black-box|white-box|both  Discovery arms (default black-box)
+  --eval-number N             Versioned output slot under data/evals/eval-NNNN
+  --report PATH               Override JSON report destination
   --keep-work                 Keep temporary target repositories
   --help                      Show this help
 `;
@@ -23,6 +28,8 @@ interface RealOptions {
   readonly repo: RealRepo | null;
   readonly caseId: string | null;
   readonly variant: "both" | EvalVariant;
+  readonly arms: EvalDiscoveryArm;
+  readonly evalNumber: number | null;
   readonly report: string | null;
   readonly keepWork: boolean;
 }
@@ -48,10 +55,16 @@ function parseOptions(argv: readonly string[]): RealOptions | null {
   if (variantRaw !== "both" && variantRaw !== "clean" && variantRaw !== "bug") {
     throw new Error("--variant must be both, clean or bug");
   }
+  const armsRaw = flagValue(argv, "--arms") ?? "black-box";
+  if (armsRaw !== "black-box" && armsRaw !== "white-box" && armsRaw !== "both") {
+    throw new Error("--arms must be black-box, white-box or both");
+  }
   return {
     repo: repoRaw,
     caseId: flagValue(argv, "--case"),
     variant: variantRaw,
+    arms: armsRaw,
+    evalNumber: parseEvalNumber(flagValue(argv, "--eval-number")),
     report: flagValue(argv, "--report"),
     keepWork: argv.includes("--keep-work"),
   };
@@ -78,12 +91,6 @@ function commitSha(): string {
   const text = result.stdout.toString().trim();
   assert(text.length > 0, "git commit sha must not be empty");
   return text;
-}
-
-function reportPath(options: RealOptions): string {
-  if (options.report !== null) return resolve(options.report);
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return resolve(import.meta.dir, "../reports", `real-${stamp}.json`);
 }
 
 function progress(result: EvalVariantResult): void {
@@ -113,7 +120,13 @@ async function main(argv: readonly string[]): Promise<number> {
   try {
     for (const item of cases) {
       for (const variant of variants) {
-        const result = await runRealVariant(server, item, variant, options.keepWork);
+        const result = await runRealVariant(
+          server,
+          item,
+          variant,
+          options.arms,
+          options.keepWork,
+        );
         results.push(result);
         progress(result);
       }
@@ -126,12 +139,19 @@ async function main(argv: readonly string[]): Promise<number> {
     model: server.model,
     tier: cases.length === REAL_CASES.length ? "full" : "filtered",
     mode: "discover",
+    discoveryArms: options.arms,
   });
-  const output = reportPath(options);
-  mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-  process.stdout.write(formatReport(report));
-  process.stdout.write(`report: ${output}\n`);
+  const paths = resolveEvalOutputPaths({
+    evalNumber: options.evalNumber,
+    arm: options.arms,
+    reportPath: options.report,
+  });
+  const markdown = formatReport(report);
+  writeEvalReport(paths, report, markdown);
+  process.stdout.write(markdown);
+  process.stdout.write(
+    `eval: ${paths.evalNumber}\nreport: ${paths.reportPath}\nsummary: ${paths.summaryPath}\n`,
+  );
   return report.summary.failed === 0 ? 0 : 1;
 }
 

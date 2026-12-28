@@ -36,7 +36,7 @@ import {
 } from "../verifier/contracts.ts";
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
-import type { BrowserDetectors } from "../verifier/oracle.ts";
+import type { BrowserDetectors, HttpOracleResponse } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
@@ -51,6 +51,27 @@ const PLAYWRIGHT_BROWSERS: Readonly<Record<BrowserEngine, PlaywrightBrowserType>
   firefox: firefoxBrowser,
   webkit: webkitBrowser,
 };
+
+export async function closeSharedBrowsers(): Promise<void> {
+  const entries = [...sharedBrowsers.values()];
+  sharedBrowsers.clear();
+  for (const entry of entries) {
+    const pending = entry.launch;
+    const launched = pending === null ? null : await pending.catch(() => null);
+    const browser = entry.browser ?? launched;
+    entry.browser = null;
+    entry.launch = null;
+    if (browser !== null) {
+      try {
+        await browser.close();
+      } catch {
+        void browser;
+      }
+    }
+  }
+  assert(sharedBrowsers.size === 0, "shared browser cache must be empty after close");
+  assert(entries.length <= 3, "shared browser close stays bounded by engine count");
+}
 
 async function requireEngineInstalled(engine: BrowserEngine): Promise<void> {
   assertBrowserEngine(engine);
@@ -144,8 +165,15 @@ const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
 const ACTION_WAIT_MS = 250;
-const CLICK_TIMEOUT_MS = 5_000;
+const CLICK_TIMEOUT_MS = 12_000;
+const SEMANTIC_WAIT_MS = 1_500;
 const NAV_TIMEOUT_MS = 15_000;
+const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
+
+export function isBrowserResourceLoadError(text: string): boolean {
+  assert(typeof text === "string", "console text must be a string");
+  return RESOURCE_ERROR_PATTERN.test(text);
+}
 const MAX_SCROLL_PX = 2_000;
 const KEY_NAMES = [
   "Enter",
@@ -286,9 +314,17 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     const ref = "e" + index++;
     node.setAttribute("data-replay-ref", ref);
     let role = node.getAttribute("role") || tag;
+    let inputButton = false;
     if (tag === "input") {
       const type = (node.getAttribute("type") || "text").toLowerCase();
-      role = type === "checkbox" || type === "radio" ? type : "textbox";
+      if (type === "checkbox" || type === "radio") {
+        role = type;
+      } else if (type === "submit" || type === "button" || type === "reset" || type === "image") {
+        role = "button";
+        inputButton = true;
+      } else {
+        role = "textbox";
+      }
     } else if (tag === "select") {
       role = "combobox";
     } else if (tag === "textarea") {
@@ -298,9 +334,13 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     } else if (tag === "button" || tag === "summary") {
       role = "button";
     }
+    const inputLabel = inputButton
+      ? (node.getAttribute("value") || (inputButton ? "Submit" : ""))
+      : "";
     const labelSource = node.getAttribute("aria-label") || node.getAttribute("title") ||
-      node.innerText || node.getAttribute("placeholder") || node.getAttribute("name") ||
-      node.getAttribute("alt") || (tag === "canvas" ? "[canvas]" : "");
+      inputLabel || node.innerText || node.getAttribute("placeholder") ||
+      node.getAttribute("name") || node.getAttribute("alt") ||
+      (tag === "canvas" ? "[canvas]" : "");
     const label = norm(labelSource).slice(0, 140);
     const detail = [];
     if (tag === "input" || tag === "textarea") {
@@ -614,14 +654,15 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private attachListeners(page: Page): void {
     page.on("console", (message) => {
       const level = message.type();
-      if (level === "error") {
+      const text = message.text();
+      if (level === "error" && !isBrowserResourceLoadError(text)) {
         this.consoleErrors += 1;
-        this.remember(this.consoleErrorDetails, truncate(message.text(), 400));
+        this.remember(this.consoleErrorDetails, truncate(text, 400));
       }
       if (level === "error" || level === "warning") {
         this.emitLog("console", {
           level,
-          text: truncate(message.text(), 800),
+          text: truncate(text, 800),
           location: truncate(message.location().url, 200),
         });
       }
@@ -753,10 +794,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     };
   }
 
-  private async pointTo(page: Page, ref: string): Promise<Locator> {
-    assert(ref.length > 0, "cursor target needs a ref");
+  private async pointToLocator(page: Page, locator: Locator): Promise<void> {
     assert(!page.isClosed(), "cursor target page must be open");
-    const locator = page.locator(`[data-replay-ref="${ref}"]`).first();
     try {
       const box = await locator.boundingBox({ timeout: 1_000 });
       if (box !== null) {
@@ -764,9 +803,76 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         await page.waitForTimeout(120);
       }
     } catch {
-      return locator;
+      return;
     }
+  }
+
+  private async pointTo(page: Page, ref: string): Promise<Locator> {
+    assert(ref.length > 0, "cursor target needs a ref");
+    assert(!page.isClosed(), "cursor target page must be open");
+    const locator = page.locator(`[data-replay-ref="${ref}"]`).first();
+    await this.pointToLocator(page, locator);
     return locator;
+  }
+
+  private semanticLocators(page: Page, role: string, label: string): Locator[] {
+    assert(role.length > 0 && label.length > 0, "semantic locator needs role and label");
+    const locators: Locator[] = [];
+    try {
+      locators.push(page.getByRole(role as never, { name: label, exact: true }).first());
+    } catch {
+      void 0;
+    }
+    try {
+      locators.push(page.getByLabel(label, { exact: false }).first());
+      locators.push(page.getByPlaceholder(label, { exact: false }).first());
+    } catch {
+      void 0;
+    }
+    assert(locators.length <= 3, "semantic locator candidates must stay bounded");
+    return locators;
+  }
+
+  private async resolveTarget(
+    page: Page,
+    args: Record<string, unknown>,
+  ): Promise<{ readonly locator: Locator; readonly ref: string }> {
+    const ref = this.readRef(args);
+    const role = this.optionalStringArg(args, "targetRole", 40);
+    const label = this.optionalStringArg(args, "targetLabel", 160);
+    if (role !== null && label !== null) {
+      for (const candidate of this.semanticLocators(page, role, label)) {
+        try {
+          await candidate.waitFor({ state: "visible", timeout: SEMANTIC_WAIT_MS });
+          await this.pointToLocator(page, candidate);
+          return { locator: candidate, ref };
+        } catch {
+          continue;
+        }
+      }
+    }
+    const locator = await this.pointTo(page, ref);
+    return { locator, ref };
+  }
+
+  private optionalStringArg(
+    args: Record<string, unknown>,
+    key: string,
+    max: number,
+  ): string | null {
+    const value = args[key];
+    if (value === undefined) return null;
+    assert(typeof value === "string" && value.length <= max, "optional arg must be bounded string");
+    return value.length > 0 ? value : null;
+  }
+
+  private async settleAfterAction(page: Page): Promise<void> {
+    try {
+      await page.waitForLoadState("domcontentloaded", { timeout: 5_000 });
+    } catch {
+      void 0;
+    }
+    await page.waitForTimeout(ACTION_WAIT_MS);
   }
 
   private async perform(name: string, args: Record<string, unknown>): Promise<string> {
@@ -775,23 +881,21 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       return "Captured page snapshot";
     }
     if (name === "click") {
-      const ref = this.readRef(args);
-      const element = this.lastRefs.get(ref);
+      const target = await this.resolveTarget(page, args);
+      const element = this.lastRefs.get(target.ref);
       const label = element ? ` (${element.role} "${element.label}")` : "";
-      const locator = await this.pointTo(page, ref);
-      await locator.click({ timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Clicked [${ref}]${label}`;
+      await target.locator.click({ timeout: CLICK_TIMEOUT_MS });
+      await this.settleAfterAction(page);
+      return `Clicked [${target.ref}]${label}`;
     }
     if (name === "type") {
-      const ref = this.readRef(args);
       const text = this.readTextArg(args, "text", 2_000);
-      const element = this.lastRefs.get(ref);
+      const target = await this.resolveTarget(page, args);
+      const element = this.lastRefs.get(target.ref);
       const label = element ? ` (${element.role} "${element.label}")` : "";
-      const locator = await this.pointTo(page, ref);
-      await locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Typed into [${ref}]${label}: ${truncate(text, 80)}`;
+      await target.locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
+      await this.settleAfterAction(page);
+      return `Typed into [${target.ref}]${label}: ${truncate(text, 80)}`;
     }
     if (name === "press") {
       const key = this.readStringArg(args, "key", 40);
@@ -972,5 +1076,27 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       httpErrors: [...this.httpErrorDetails],
       requestFailures: [...this.requestFailureDetails],
     };
+  }
+
+  async probeHttp(path: string): Promise<HttpOracleResponse | null> {
+    assert(path.startsWith("/"), "HTTP probe path must be absolute");
+    if (this.page === null || this.page.isClosed()) {
+      return null;
+    }
+    let resolved: URL;
+    try {
+      resolved = new URL(path, this.targetUrl);
+    } catch {
+      return null;
+    }
+    if (resolved.origin !== this.origin) return null;
+    try {
+      const response = await this.page.request.get(resolved.toString(), { timeout: 5_000 });
+      const body = (await response.text()).slice(0, 20_000);
+      assert(body.length <= 20_000, "HTTP probe body must stay bounded");
+      return { status: response.status(), body };
+    } catch {
+      return null;
+    }
   }
 }

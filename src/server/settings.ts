@@ -11,7 +11,14 @@ import { defaultDataRoot } from "../layout.ts";
 import { assert } from "../manifest.ts";
 import type { CatalogSnapshot, ProviderOption } from "./providers.ts";
 
-export const PROVIDER_IDS = ["openai", "anthropic", "google", "openrouter", "zai"] as const;
+export const PROVIDER_IDS = [
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "zai",
+  "opencode",
+] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 export type ModelSource = "settings" | "env" | "default";
 export type KeySource = "settings" | "env" | "missing";
@@ -48,6 +55,7 @@ const ENV_KEYS: Record<ProviderId, readonly string[]> = {
   google: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
   openrouter: ["OPENROUTER_API_KEY"],
   zai: ["ZAI_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
 };
 
 let cache: StoredSettings | null = null;
@@ -72,7 +80,14 @@ function defaultSettingsFile(): string {
 }
 
 function emptyKeys(): Record<ProviderId, string | null> {
-  const keys = { openai: null, anthropic: null, google: null, openrouter: null, zai: null };
+  const keys = {
+    openai: null,
+    anthropic: null,
+    google: null,
+    openrouter: null,
+    zai: null,
+    opencode: null,
+  };
   assert(Object.keys(keys).length === PROVIDER_IDS.length, "every provider needs a key slot");
   return keys;
 }

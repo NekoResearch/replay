@@ -85,6 +85,7 @@ export interface RefereeOptions {
   readonly shellBackend?: ShellBackend;
   readonly faultPlan?: string | null;
   readonly proxyUrl?: string | null;
+  readonly timeoutMs?: number;
   readonly signal: AbortSignal;
 }
 
@@ -110,6 +111,9 @@ interface ScenarioRun {
 }
 
 const REFEREE_TIMEOUT_MS = 300_000;
+const REFEREE_TIMEOUT_MIN_MS = 1_000;
+const REFEREE_TIMEOUT_MAX_MS = 3_600_000;
+const MAX_REGRESSION_SCENARIOS = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
 const MAX_REPRO_ATTEMPTS = 2;
 const MAX_EVIDENCE_LINKS = 32;
 const MAX_EVIDENCE_BYTES = 10_000_000;
@@ -901,6 +905,7 @@ interface CandidateTask {
 }
 
 const SHRINK_ATTEMPTS_MAX = 6;
+const SHRINK_RESERVE_MS = 20_000;
 
 async function shrinkScenario(
   options: RefereeOptions,
@@ -908,7 +913,6 @@ async function shrinkScenario(
   profile: VerificationProfile | null,
   task: CandidateTask,
   deadline: number,
-  budget: { exhausted: boolean },
 ): Promise<{ readonly steps: readonly ScenarioStep[]; readonly attempts: number }> {
   let current = [...task.steps];
   let attempts = 0;
@@ -922,8 +926,7 @@ async function shrinkScenario(
       if (options.signal.aborted) {
         return { steps: current, attempts };
       }
-      if (performance.now() > deadline) {
-        budget.exhausted = true;
+      if (deadline - performance.now() < SHRINK_RESERVE_MS) {
         return { steps: current, attempts };
       }
       const candidate = [...current.slice(0, index), ...current.slice(index + 1)];
@@ -969,17 +972,6 @@ async function evaluateCandidate(
   const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
   if (context === null) {
     return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
-  }
-  if (options.scenarioOverflow && !task.regression) {
-    return quarantined(
-      base,
-      stepsText,
-      evidencePaths,
-      options,
-      0,
-      0,
-      "scenario exceeded 80 steps and cannot be replayed",
-    );
   }
   let attempts = 0;
   let reproduced = 0;
@@ -1031,7 +1023,7 @@ async function evaluateCandidate(
   const hashed = hashEvidence(options.artifactsDir, allEvidence);
   if (classification.outcome === "confirmed") {
     const shrunk = task.steps.length > 1 && context !== null
-      ? await shrinkScenario(options, context, profile, task, deadline, budget)
+      ? await shrinkScenario(options, context, profile, task, deadline)
       : { steps, attempts: 0 };
     const reproduction = {
       attempts,
@@ -1278,7 +1270,7 @@ function buildCandidateTasks(
     regression: false,
   }));
   const regressions = options.regressionScenarios ?? [];
-  const maxTasks = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
+  const maxTasks = MAX_REGRESSION_SCENARIOS;
   for (const regression of regressions) {
     if (tasks.length >= maxTasks) {
       break;
@@ -1355,33 +1347,85 @@ function findingList(
   return findings;
 }
 
+interface RefereeCoverage {
+  readonly requiredClaimsTotal: number;
+  readonly requiredClaimsPassed: number;
+  readonly requiredClaimsFailed: number;
+  readonly requiredClaimsBlocked: number;
+  readonly requiredRegressionsTotal: number;
+  readonly requiredRegressionsPassed: number;
+  readonly coverageMet: boolean;
+}
+
+function computeRefereeCoverage(
+  options: RefereeOptions,
+  claimOutcomes: readonly ClaimOutcome[],
+  candidateEvaluations: readonly CandidateEvaluation[],
+): RefereeCoverage {
+  const requiredClaims = claimOutcomes.filter((claim) => claim.required);
+  const requiredClaimsPassed =
+    requiredClaims.filter((claim) => claim.outcome === "passed").length;
+  const requiredClaimsFailed =
+    requiredClaims.filter((claim) => claim.outcome === "failed").length;
+  const requiredClaimsBlocked =
+    requiredClaims.filter((claim) => claim.outcome === "blocked").length;
+  const regressionIds = new Set(
+    (options.regressionScenarios ?? []).map((scenario) => scenario.id),
+  );
+  const regressionOutcomes = candidateEvaluations
+    .map((evaluation) => evaluation.outcome)
+    .filter((outcome) => regressionIds.has(outcome.candidateId));
+  assert(
+    regressionOutcomes.length === regressionIds.size,
+    "every regression scenario must have one outcome",
+  );
+  const requiredRegressionsTotal = regressionOutcomes.length;
+  const requiredRegressionsPassed = regressionOutcomes.filter(
+    (outcome) => outcome.outcome === "passed",
+  ).length;
+  const claimsCovered = requiredClaims.every((claim) => claim.outcome === "passed");
+  const regressionsCovered = regressionOutcomes.every(
+    (outcome) => outcome.outcome === "passed",
+  );
+  const coverageMet =
+    (requiredClaims.length > 0 || requiredRegressionsTotal > 0) &&
+    claimsCovered &&
+    regressionsCovered;
+  assert(requiredClaimsPassed <= requiredClaims.length, "claim coverage must be bounded");
+  assert(
+    requiredRegressionsPassed <= requiredRegressionsTotal,
+    "regression coverage must be bounded",
+  );
+  return {
+    requiredClaimsTotal: requiredClaims.length,
+    requiredClaimsPassed,
+    requiredClaimsFailed,
+    requiredClaimsBlocked,
+    requiredRegressionsTotal,
+    requiredRegressionsPassed,
+    coverageMet,
+  };
+}
+
 function assembleReferee(assembly: RefereeAssembly): RefereeResult {
-  const { options, runtimeBlocked, deadline, budget, claimOutcomes, candidateEvaluations } =
-    assembly;
+  const { options, runtimeBlocked, budget, claimOutcomes, candidateEvaluations } = assembly;
   const confirmed = findingList(candidateEvaluations, "confirmed");
   const quarantinedFindings = findingList(candidateEvaluations, "quarantined");
   const legacyOutcomes = mergeLegacyFindings(options, candidateEvaluations, quarantinedFindings);
-  const requiredClaims = claimOutcomes.filter((claim) => claim.required);
-  const requiredPassed = requiredClaims.filter((claim) => claim.outcome === "passed").length;
-  const requiredFailed = requiredClaims.filter((claim) => claim.outcome === "failed").length;
-  const requiredBlocked = requiredClaims.filter((claim) => claim.outcome === "blocked").length;
-  const coverageMet =
-    requiredClaims.length > 0 &&
-    requiredClaims.every((claim) => claim.outcome === "passed");
-  if (performance.now() > deadline) {
-    budget.exhausted = true;
-  }
+  const coverage = computeRefereeCoverage(options, claimOutcomes, candidateEvaluations);
   const detectorIssues = detectorIssueCount(options.detectors);
   const verdict = deriveVerdict({
     mode: options.mode,
-    requiredClaimsTotal: requiredClaims.length,
-    requiredClaimsPassed: requiredPassed,
-    requiredClaimsFailed: requiredFailed,
-    requiredClaimsBlocked: requiredBlocked,
+    requiredClaimsTotal: coverage.requiredClaimsTotal,
+    requiredClaimsPassed: coverage.requiredClaimsPassed,
+    requiredClaimsFailed: coverage.requiredClaimsFailed,
+    requiredClaimsBlocked: coverage.requiredClaimsBlocked,
+    requiredRegressionsTotal: coverage.requiredRegressionsTotal,
+    requiredRegressionsPassed: coverage.requiredRegressionsPassed,
     confirmedFindings: confirmed.length,
     quarantinedFindings: quarantinedFindings.length,
     detectorIssues,
-    coverageMet,
+    coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
     runtimeBlocked,
   });
@@ -1392,8 +1436,10 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
   assert(candidateOutcomes.length <= MAX_CANDIDATE_FINDINGS * 2, "report bounded");
   const summary = refereeSummary(
     verdict,
-    requiredClaims.length,
-    requiredPassed,
+    coverage.requiredClaimsTotal,
+    coverage.requiredClaimsPassed,
+    coverage.requiredRegressionsTotal,
+    coverage.requiredRegressionsPassed,
     confirmed.length,
     quarantinedFindings.length,
     detectorIssues,
@@ -1408,7 +1454,7 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
     confirmedFindings: confirmed.length,
     quarantinedFindings: quarantinedFindings.length,
     detectorIssues,
-    coverageMet,
+    coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
     runtimeBlocked,
   };
@@ -1423,7 +1469,18 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
   assert(options.artifactsDir.length > 0, "referee needs an artifact directory");
   assert(options.scenario.length <= SCENARIO_STEPS_MAX, "referee scenario must stay bounded");
   assert(options.candidates.length <= MAX_CANDIDATE_FINDINGS, "referee candidates bounded");
-  const deadline = performance.now() + REFEREE_TIMEOUT_MS;
+  assert(
+    (options.regressionScenarios ?? []).length <= MAX_REGRESSION_SCENARIOS,
+    "referee regressions must stay bounded",
+  );
+  const timeoutMs = options.timeoutMs ?? REFEREE_TIMEOUT_MS;
+  assert(
+    Number.isInteger(timeoutMs) &&
+      timeoutMs >= REFEREE_TIMEOUT_MIN_MS &&
+      timeoutMs <= REFEREE_TIMEOUT_MAX_MS,
+    "referee timeout must be bounded",
+  );
+  const deadline = performance.now() + timeoutMs;
   const budget = { exhausted: options.budgetExhausted };
   const loaded = loadTargetContext(options.target);
   const runtimeBlocked = options.target !== null && loaded.error !== null;
@@ -1458,14 +1515,18 @@ function refereeSummary(
   verdict: Verdict,
   requiredTotal: number,
   requiredPassed: number,
+  regressionTotal: number,
+  regressionPassed: number,
   confirmed: number,
   quarantined: number,
   detectorIssues: number,
 ): string {
   assert(requiredPassed <= requiredTotal, "passed claims cannot exceed required total");
+  assert(regressionPassed <= regressionTotal, "passed regressions cannot exceed total");
   assert(confirmed >= 0 && quarantined >= 0, "finding counts must be non-negative");
   const text =
     `Referee verdict ${verdict}: ${requiredPassed}/${requiredTotal} required claims passed, ` +
+    `${regressionPassed}/${regressionTotal} regressions passed, ` +
     `${confirmed} confirmed findings, ${quarantined} quarantined, ` +
     `${detectorIssues} detector issues.`;
   assert(text.length > 0 && text.length <= 500, "referee summary must stay bounded");

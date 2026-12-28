@@ -9,6 +9,8 @@ export interface VerdictInput {
   readonly requiredClaimsPassed: number;
   readonly requiredClaimsFailed: number;
   readonly requiredClaimsBlocked: number;
+  readonly requiredRegressionsTotal: number;
+  readonly requiredRegressionsPassed: number;
   readonly confirmedFindings: number;
   readonly quarantinedFindings: number;
   readonly detectorIssues: number;
@@ -93,6 +95,12 @@ export function assertVerdictInput(input: VerdictInput): void {
   assertCount(input.requiredClaimsPassed, "claims passed", 200);
   assertCount(input.requiredClaimsFailed, "claims failed", 200);
   assertCount(input.requiredClaimsBlocked, "claims blocked", 200);
+  assertCount(input.requiredRegressionsTotal, "regressions total", 200);
+  assertCount(input.requiredRegressionsPassed, "regressions passed", 200);
+  assert(
+    input.requiredRegressionsPassed <= input.requiredRegressionsTotal,
+    "passed regressions cannot exceed total regressions",
+  );
   assertCount(input.confirmedFindings, "confirmed findings", 30);
   assertCount(input.quarantinedFindings, "quarantined findings", 30);
   assertCount(input.detectorIssues, "detector issues", 200);
@@ -120,8 +128,9 @@ export function deriveVerdict(input: VerdictInput): Verdict {
     assertVerdictInput(input);
     return "inconclusive";
   }
-  if (input.requiredClaimsTotal === 0) {
-    assert(input.requiredClaimsFailed === 0, "no claims means no failed claims");
+  const requiredChecksTotal = input.requiredClaimsTotal + input.requiredRegressionsTotal;
+  if (requiredChecksTotal === 0) {
+    assert(input.requiredClaimsFailed === 0, "no checks means no failed claims");
     return "inconclusive";
   }
   if (input.budgetExhausted) {
@@ -140,7 +149,9 @@ export function deriveVerdict(input: VerdictInput): Verdict {
     assertVerdictInput(input);
     return "inconclusive";
   }
-  if (input.requiredClaimsPassed !== input.requiredClaimsTotal) {
+  const requiredChecksPassed =
+    input.requiredClaimsPassed + input.requiredRegressionsPassed;
+  if (requiredChecksPassed !== requiredChecksTotal) {
     assertVerdictInput(input);
     return "inconclusive";
   }

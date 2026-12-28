@@ -22,6 +22,8 @@ import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 
 import { apiPost, artifactUrl, fetchSessionDetail } from "@/api";
+import { ArmBadge } from "@/components/arm-badge";
+import { SessionDirectionCard } from "@/components/SessionDirectionCard";
 import { getCached, setCached } from "@/cache";
 import { EvidenceImage } from "@/components/evidence-image";
 import { ProviderIcon } from "@/components/ProviderIcon";
@@ -55,6 +57,7 @@ import type {
   BrowserSnapshot,
   Finding,
   RefereeReport,
+  SessionArtifacts,
   SessionDetail,
   SessionEvent,
   SessionRecord,
@@ -636,6 +639,16 @@ function SessionMetaContent({
         label="coverage.json"
       />
       <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.discovery ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="discovery.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.directions ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="directions.json"
+      />
+      <ArtifactLink
         href={artifactUrl(session.id, session.artifacts.telemetry)}
         icon={<FileJson className="size-3.5" />}
         label="telemetry.json"
@@ -866,6 +879,7 @@ function SessionHeader({
           {statusBadge(session.status)}
           {session.verdict !== "unknown" ? verdictBadge(session.verdict) : null}
           {session.direction ? <Badge variant="secondary">{session.direction}</Badge> : null}
+          {session.arm ? <ArmBadge arm={session.arm} /> : null}
           {session.source ? <SourceBadge source={session.source} /> : null}
           {session.verification ? (
             <Badge variant="secondary">{session.verification.kind}</Badge>
@@ -877,7 +891,7 @@ function SessionHeader({
           className="line-clamp-2 break-words text-sm text-foreground"
           title={session.instruction}
         >
-          {session.instruction}
+          {session.label ?? session.instruction}
         </CardDescription>
         <SessionActionButtons
           onStop={onStop}
@@ -1531,6 +1545,37 @@ function usageFromEvent(event: SessionEvent): SessionRecord["usage"] | null {
   };
 }
 
+const ARTIFACT_KEYS: readonly (keyof SessionArtifacts)[] = [
+  "video",
+  "trace",
+  "telemetry",
+  "scenario",
+  "plan",
+  "report",
+  "states",
+  "coverage",
+  "discovery",
+  "directions",
+  "playwrightExport",
+  "pytestExport",
+];
+
+function artifactsFromEvent(event: SessionEvent): Partial<SessionArtifacts> | null {
+  if (event.type !== "artifacts") {
+    return null;
+  }
+  const patch: Record<string, string | null> = {};
+  let count = 0;
+  for (const key of ARTIFACT_KEYS) {
+    const value = event.data[key];
+    if (typeof value === "string" || value === null) {
+      patch[key] = value;
+      count += 1;
+    }
+  }
+  return count > 0 ? (patch as Partial<SessionArtifacts>) : null;
+}
+
 function applyStreamEvent(
   previous: SessionDetail | null,
   event: SessionEvent,
@@ -1541,10 +1586,14 @@ function applyStreamEvent(
   const nextStatus =
     event.type === "session.status" ? String(event.data["status"] ?? "") : "";
   const usage = usageFromEvent(event);
+  const artifacts = artifactsFromEvent(event);
   const session: SessionRecord = {
     ...previous.session,
     ...(nextStatus ? { status: nextStatus as SessionRecord["status"] } : {}),
     ...(usage !== null ? { usage } : {}),
+    ...(artifacts !== null
+      ? { artifacts: { ...previous.session.artifacts, ...artifacts } }
+      : {}),
   };
   return { ...previous, session, events: [...previous.events, event] };
 }
@@ -2057,6 +2106,7 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
       {running && paused ? <TakeoverPanel sessionId={session.id} /> : null}
       {video !== null ? <VideoCard src={video} /> : null}
       <SummaryCard session={session} />
+      <SessionDirectionCard events={events} session={session} />
       <RefereeCard session={session} />
       {session.source ? <SourceCard source={session.source} /> : null}
       <div

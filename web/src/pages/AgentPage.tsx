@@ -1,10 +1,28 @@
-import { Bot, CircleAlert, Clock, Folder, Globe, Loader2, Play } from "lucide-react";
+import {
+  Bot,
+  CircleAlert,
+  Clock,
+  Folder,
+  Globe,
+  ListChecks,
+  Loader2,
+  Play,
+} from "lucide-react";
 import { useState } from "react";
 
-import { apiPost, fetchHealth, fetchModels, fetchSessions, fetchSettings } from "@/api";
+import {
+  apiPost,
+  fetchHealth,
+  fetchModels,
+  fetchSessions,
+  fetchSettings,
+  previewPlan,
+} from "@/api";
 import { useCachedQuery } from "@/cache";
 import { useTargetsQuery } from "@/targets";
+import { ArmBadge } from "@/components/arm-badge";
 import { CompareGrid } from "@/components/CompareGrid";
+import { PlanPreviewCard } from "@/components/DirectionBoard";
 import { ModelPicker } from "@/components/ModelPicker";
 import { ResourceSwitcher } from "@/components/resource-switcher";
 import { SessionView } from "@/components/SessionView";
@@ -20,10 +38,20 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDate, formatDuration, truncate } from "@/format";
-import type { Target, Health, ModelsResponse, PublicSettings, SessionRecord } from "@/types";
+import type {
+  Target,
+  Health,
+  ModelsResponse,
+  PlanPreviewResponse,
+  PublicSettings,
+  SessionRecord,
+} from "@/types";
 
 const DEFAULT_INSTRUCTION = "Verify the invariants for the feature branch.";
-const DIRECTION_OPTIONS = ["auto", "1", "2", "3", "4", "5", "6", "7", "8"] as const;
+const DIRECTION_OPTIONS = [
+  "auto", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+] as const;
+const DISCOVERY_ARM_OPTIONS = ["auto", "black-box", "white-box", "both"] as const;
 const BROWSER_ENGINE_OPTIONS = ["chromium", "firefox", "webkit"] as const;
 const SHELL_CHOICES = ["default", "target-exec", "remote-http", "off"] as const;
 const TEXTAREA_CLASS =
@@ -137,8 +165,8 @@ function TargetContextFields({
           value={targetRoot}
         />
         <p className="text-[11px] leading-snug text-muted-foreground">
-          Same source context as the CLI: when set, the backend agent receives branch, diff,
-          changed files and read_file access. Required for fresh bootstrap/commit/PR runs.
+          Same source context as the CLI. White-box arms receive branch, diff, changed files and
+          bounded read_file access; black-box arms never receive source context.
         </p>
       </div>
       {showInstance ? (
@@ -230,6 +258,10 @@ const BROWSER_SELECT_OPTIONS = BROWSER_ENGINE_OPTIONS.map((engine) => ({
   value: engine,
   label: engine,
 }));
+const ARM_SELECT_OPTIONS = DISCOVERY_ARM_OPTIONS.map((option) => ({
+  value: option,
+  label: option === "auto" ? "Auto (by verification mode)" : option,
+}));
 const SHELL_SELECT_OPTIONS = SHELL_CHOICES.map((choice) => ({
   value: choice,
   label: choice === "default"
@@ -248,6 +280,13 @@ function VerificationOptionsFields({ form }: { readonly form: RunFormState }) {
         onChange={form.setDirections}
         options={DIRECTION_SELECT_OPTIONS}
         value={form.directions}
+      />
+      <OptionsSelect
+        id="run-arms"
+        label="Discovery arms"
+        onChange={form.setDiscoveryArms}
+        options={ARM_SELECT_OPTIONS}
+        value={form.discoveryArms}
       />
       <OptionsSelect
         id="run-browser-engine"
@@ -308,6 +347,8 @@ interface RunFormState {
   readonly setVerificationKind: (value: "explore" | "bootstrap" | "commit" | "pr") => void;
   readonly directions: string;
   readonly setDirections: (value: string) => void;
+  readonly discoveryArms: string;
+  readonly setDiscoveryArms: (value: string) => void;
   readonly browserEngine: string;
   readonly setBrowserEngine: (value: string) => void;
   readonly shellChoice: string;
@@ -321,8 +362,11 @@ interface RunFormState {
   readonly faultPlan: string;
   readonly setFaultPlan: (value: string) => void;
   readonly busy: boolean;
+  readonly previewing: boolean;
+  readonly previewError: string | null;
   readonly error: string | null;
   readonly submit: () => Promise<void>;
+  readonly preview: () => Promise<void>;
 }
 
 function buildDriverConfig(form: VerificationFormValues): Record<string, unknown> {
@@ -343,6 +387,7 @@ function buildDriverConfig(form: VerificationFormValues): Record<string, unknown
 
 interface VerificationFormValues {
   readonly verificationKind: string;
+  readonly discoveryArms: string;
   readonly browserEngine: string;
   readonly shellChoice: string;
   readonly mode: string;
@@ -358,6 +403,7 @@ function buildVerificationRequest(
   const hasDriverConfig = Object.keys(driverConfig).length > 0;
   const hasExtras =
     form.verificationKind !== "explore" ||
+    form.discoveryArms !== "auto" ||
     form.mode.trim().length > 0 ||
     form.revision.trim().length > 0 ||
     form.base.trim().length > 0 ||
@@ -371,14 +417,83 @@ function buildVerificationRequest(
     mode: form.mode.trim() || null,
     revision: form.revision.trim() || null,
     base: form.base.trim() || null,
+    discoveryArms: form.discoveryArms === "auto"
+      ? undefined
+      : form.discoveryArms === "both"
+        ? ["black-box", "white-box"]
+        : [form.discoveryArms],
     driverConfig: hasDriverConfig ? driverConfig : undefined,
   };
+}
+
+function validationMessage(targetId: string | null, model: string): string | null {
+  if (targetId === null) {
+    return "Select a target";
+  }
+  if (model.length === 0) {
+    return "Select a model";
+  }
+  return null;
+}
+
+function useRunActions(
+  selectedTargetId: string | null,
+  model: string,
+  buildRequest: () => Record<string, unknown>,
+  onStarted: (sessions: SessionRecord[]) => void,
+  onPreview: (preview: PlanPreviewResponse) => void,
+): {
+  readonly busy: boolean;
+  readonly previewing: boolean;
+  readonly error: string | null;
+  readonly previewError: string | null;
+  readonly submit: () => Promise<void>;
+  readonly preview: () => Promise<void>;
+} {
+  const [busy, setBusy] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const validation = validationMessage(selectedTargetId, model);
+  const submit = async (): Promise<void> => {
+    setError(null);
+    if (validation !== null) {
+      setError(`${validation} before starting a run.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", buildRequest());
+      onStarted(result.sessions);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const preview = async (): Promise<void> => {
+    setPreviewError(null);
+    if (validation !== null) {
+      setPreviewError(`${validation} before previewing a plan.`);
+      return;
+    }
+    setPreviewing(true);
+    try {
+      onPreview(await previewPlan(buildRequest()));
+    } catch (caught) {
+      setPreviewError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setPreviewing(false);
+    }
+  };
+  return { busy, previewing, error, previewError, submit, preview };
 }
 
 function useRunForm(
   selectedTargetId: string | null,
   model: string,
   onStarted: (sessions: SessionRecord[]) => void,
+  onPreview: (preview: PlanPreviewResponse) => void,
 ): RunFormState {
   const [instruction, setInstruction] = useState(DEFAULT_INSTRUCTION);
   const [fast, setFast] = useState(false);
@@ -388,58 +503,45 @@ function useRunForm(
     "explore" | "bootstrap" | "commit" | "pr"
   >("explore");
   const [directions, setDirections] = useState("auto");
+  const [discoveryArms, setDiscoveryArms] = useState("auto");
   const [browserEngine, setBrowserEngine] = useState("chromium");
   const [shellChoice, setShellChoice] = useState("default");
   const [mode, setMode] = useState("");
   const [revision, setRevision] = useState("");
   const [base, setBase] = useState("");
   const [faultPlan, setFaultPlan] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async (): Promise<void> => {
-    setError(null);
-    if (selectedTargetId === null) {
-      setError("Select a target before starting a run.");
-      return;
-    }
-    if (model.length === 0) {
-      setError("Select a model before starting a run.");
-      return;
-    }
-    setBusy(true);
-    try {
-      const verification = buildVerificationRequest({
-        verificationKind,
-        browserEngine,
-        shellChoice,
-        mode,
-        revision,
-        base,
-        faultPlan,
-      });
-      const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", {
-        instruction: instruction.trim(),
-        targetId: selectedTargetId,
-        model,
-        directions: directions === "auto" ? "auto" : Number(directions),
-        recording: fast ? "fast" : "full",
-        targetRoot: targetRoot.trim() || null,
-        targetInstance: verification === undefined ? targetInstance.trim() || null : null,
-        verification,
-      });
-      onStarted(result.sessions);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
-    }
+  const buildRequest = (): Record<string, unknown> => {
+    const verification = buildVerificationRequest({
+      verificationKind,
+      discoveryArms,
+      browserEngine,
+      shellChoice,
+      mode,
+      revision,
+      base,
+      faultPlan,
+    });
+    return {
+      instruction: instruction.trim(),
+      targetId: selectedTargetId,
+      model,
+      directions: directions === "auto" ? "auto" : Number(directions),
+      recording: fast ? "fast" : "full",
+      targetRoot: targetRoot.trim() || null,
+      targetInstance: verification === undefined ? targetInstance.trim() || null : null,
+      verification,
+    };
   };
+  const actions = useRunActions(selectedTargetId, model, buildRequest, onStarted, onPreview);
   return {
     instruction, setInstruction, fast, setFast, targetRoot, setTargetRoot,
     targetInstance, setTargetInstance, verificationKind, setVerificationKind,
-    directions, setDirections, browserEngine, setBrowserEngine,
+    directions, setDirections, discoveryArms, setDiscoveryArms,
+    browserEngine, setBrowserEngine,
     shellChoice, setShellChoice, mode, setMode, revision, setRevision,
-    base, setBase, faultPlan, setFaultPlan, busy, error, submit,
+    base, setBase, faultPlan, setFaultPlan,
+    busy: actions.busy, previewing: actions.previewing, previewError: actions.previewError,
+    error: actions.error, submit: actions.submit, preview: actions.preview,
   };
 }
 function TargetField({
@@ -562,10 +664,25 @@ function SubmitRow({
   return (
     <>
       {form.error !== null ? <p className="text-xs text-destructive">{form.error}</p> : null}
-      <Button className="w-full" disabled={form.busy} size="lg" type="submit">
-        {form.busy ? <Loader2 className="animate-spin" /> : <Play />}
-        {form.busy ? "Starting session" : "Start agent"}
-      </Button>
+      {form.previewError !== null ? (
+        <p className="text-xs text-destructive">{form.previewError}</p>
+      ) : null}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <Button
+          disabled={form.busy || form.previewing}
+          onClick={() => void form.preview()}
+          size="lg"
+          type="button"
+          variant="outline"
+        >
+          {form.previewing ? <Loader2 className="animate-spin" /> : <ListChecks />}
+          {form.previewing ? "Planning…" : "Preview plan"}
+        </Button>
+        <Button className="w-full" disabled={form.busy || form.previewing} size="lg" type="submit">
+          {form.busy ? <Loader2 className="animate-spin" /> : <Play />}
+          {form.busy ? "Starting session" : "Start agent"}
+        </Button>
+      </div>
       {health !== null && !health.modelConfigured ? (
         <p className="text-xs text-destructive">
           {health.error ?? "Set up a model provider in Settings to enable the agent."}
@@ -646,6 +763,26 @@ function RunFormFields({
   );
 }
 
+function chooseModel(
+  models: ModelsResponse["models"],
+  providers: ModelsResponse["providers"],
+  id: string,
+  navigate: (path: string) => void,
+  onSelect: (id: string) => void,
+): void {
+  const selected = models.find((item) => item.id === id);
+  if (selected === undefined) {
+    return;
+  }
+  const provider = providers.find((item) => item.id === selected.providerId);
+  if (provider?.configured !== true) {
+    const back = encodeURIComponent(window.location.pathname + window.location.search);
+    navigate(`/settings/providers?add=${encodeURIComponent(selected.providerId)}&return=${back}`);
+    return;
+  }
+  onSelect(id);
+}
+
 function NewRunForm({
   health,
   targets,
@@ -658,6 +795,7 @@ function NewRunForm({
   modelError,
   navigate,
   onStarted,
+  onPreview,
 }: {
   readonly health: Health | null;
   readonly targets: readonly Target[];
@@ -670,22 +808,13 @@ function NewRunForm({
   readonly modelError: string | null;
   readonly navigate: (path: string) => void;
   readonly onStarted: (sessions: SessionRecord[]) => void;
+  readonly onPreview: (preview: PlanPreviewResponse) => void;
 }) {
   const [modelOverride, setModelOverride] = useState<string | null>(null);
   const model = modelOverride ?? defaultModel ?? "";
-  const form = useRunForm(selectedTargetId, model, onStarted);
+  const form = useRunForm(selectedTargetId, model, onStarted, onPreview);
   const selectModel = (id: string): void => {
-    const selected = models.find((item) => item.id === id);
-    if (selected === undefined) {
-      return;
-    }
-    const provider = providers.find((item) => item.id === selected.providerId);
-    if (provider?.configured !== true) {
-      const back = encodeURIComponent(window.location.pathname + window.location.search);
-      navigate(`/settings/providers?add=${encodeURIComponent(selected.providerId)}&return=${back}`);
-      return;
-    }
-    setModelOverride(id);
+    chooseModel(models, providers, id, navigate, setModelOverride);
   };
   return (
     <Card>
@@ -747,7 +876,10 @@ function RecentSessionsCard({
                   <span className="truncate text-xs font-medium text-foreground">
                     {truncate(session.instruction, 70)}
                   </span>
-                  <Badge variant="outline">{session.status}</Badge>
+                  <span className="flex items-center gap-1">
+                    {session.arm ? <ArmBadge arm={session.arm} /> : null}
+                    <Badge variant="outline">{session.status}</Badge>
+                  </span>
                 </div>
                 <div className="mt-1 flex items-center gap-3 text-[11px] text-muted-foreground">
                   <span>{formatDate(session.startedAt)}</span>
@@ -923,12 +1055,14 @@ export function AgentPage({
   const [activeRuns, setActiveRuns] = useState<ActiveRun[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<"single" | "compare">("single");
+  const [planPreview, setPlanPreview] = useState<PlanPreviewResponse | null>(null);
   const targets = targetsQuery.data?.targets ?? [];
   const onStarted = (records: SessionRecord[]): void => {
     const runs = records.map((record) => ({
       id: record.id,
-      label: record.direction ?? "Run",
+      label: record.direction ?? record.arm ?? "Run",
     }));
+    setPlanPreview(null);
     setActiveRuns(runs);
     setSelectedId(runs[0]?.id ?? null);
     setView(runs.length > 1 ? "compare" : "single");
@@ -948,12 +1082,16 @@ export function AgentPage({
             navigate={navigate}
             onSelectTargetId={onSelectTargetId}
             onStarted={onStarted}
+            onPreview={setPlanPreview}
             providers={catalog.providers}
             selectedTargetId={selectedTargetId}
           />
           <RecentSessionsCard navigate={navigate} sessions={sessions} />
         </div>
         <div className="min-w-0 h-full">
+          {planPreview !== null ? (
+            <PlanPreviewCard onClose={() => setPlanPreview(null)} preview={planPreview} />
+          ) : null}
           {activeRuns.length > 1 ? (
             <RunViewToggle setView={setView} view={view} />
           ) : null}

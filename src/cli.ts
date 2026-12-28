@@ -11,6 +11,9 @@ import {
 import { TargetError, UsageError } from "./errors.ts";
 import { assert, ManifestError } from "./manifest.ts";
 import { targetPaths, readManifest } from "./state.ts";
+import { closeSharedBrowsers } from "./server/browser.ts";
+import { checkExitCode, runCheck as runDeterministicCheck } from "./verifier/check.ts";
+import { assertBrowserEngine, type ShellBackend } from "./verifier/contracts.ts";
 import {
   parseSinceMs,
   readTelemetry,
@@ -49,6 +52,7 @@ Target commands:
   down    Destroy an instance (or --all)
   exec    Run a command inside the instance: exec -- <cmd...>
   verify  Build, boot, probe, reset, probe, destroy and report timings
+  check   Run deterministic claims and regressions from fresh state, without an agent
 
 Flags:
   --root <dir>      Project root containing .replay/target.json (default: cwd)
@@ -63,6 +67,16 @@ Flags:
   --limit <n>       Telemetry events returned, 1 to 5000 (default: 200)
   --since <time>    Telemetry lower bound, epoch ms or ISO time
   --json            Machine-readable output
+
+Check flags:
+  --claim <ids>      Comma-separated claim ids (default all)
+  --regression <ids> Comma-separated regression ids (default all)
+  --base <ref>       Base Git ref for differential_json checks
+  --artifacts <dir>  Artifact directory (default .replay/.state/verify/checks/<id>)
+  --timeout-ms <n>   Check time limit in ms (default 900000, range 1000..3600000)
+  --browser-engine <engine>  chromium, firefox or webkit (default chromium)
+  --shell-driver <driver>    target-exec or remote-http (default target-exec)
+  --fault-plan <name>        Fault plan from the verification profile
 `;
 
 function assertArgvBounded(argv: readonly string[]): void {
@@ -421,6 +435,128 @@ async function runVerify(flags: Flags, rest: string[]): Promise<void> {
   }
 }
 
+function idListFlag(flags: Flags, key: string): string[] | null {
+  assert(key.length > 0, "id list flag needs a key");
+  const raw = optionalStringFlag(flags, key);
+  if (raw === null) {
+    return null;
+  }
+  const ids = raw.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
+  if (ids.length === 0) {
+    throw new UsageError(`--${key} needs at least one id`);
+  }
+  if (ids.length > 200) {
+    throw new UsageError(`--${key} must contain at most 200 ids`);
+  }
+  assert(ids.length >= 1 && ids.length <= 200, "id list flag must stay bounded");
+  return ids;
+}
+
+function clip(text: string, max: number): string {
+  assert(max > 0, "clip limit must be positive");
+  assert(typeof text === "string", "clip input must be a string");
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): string[] {
+  assert(result.checkId.length > 0, "check result needs an id");
+  const claimsPassed = result.claims.filter((claim) => claim.outcome === "passed").length;
+  const regressionsPassed =
+    result.regressions.filter((regression) => regression.outcome === "passed").length;
+  const lines = [
+    `check ${result.targetId} mode=${result.mode} rev=${result.revision}: ` +
+      result.verdict.toUpperCase(),
+    `  claims ${claimsPassed}/${result.claims.length} passed`,
+    `  regressions ${regressionsPassed}/${result.regressions.length} passed`,
+    `  findings ${result.findings.length} confirmed, ` +
+      `${result.quarantinedFindings.length} quarantined`,
+    `  duration ${formatMs(result.durationMs)} artifacts ${result.artifactsDir}`,
+  ];
+  for (const claim of result.claims) {
+    if (claim.outcome !== "passed") {
+      lines.push(`  claim ${claim.claimId}: ${claim.outcome} ${clip(claim.reason, 160)}`);
+    }
+  }
+  for (const regression of result.regressions) {
+    if (regression.outcome !== "passed") {
+      lines.push(
+        `  regression ${regression.candidateId}: ${regression.outcome} ` +
+          `${clip(regression.reason, 160)}`,
+      );
+    }
+  }
+  if (result.cleanup.error !== null) {
+    lines.push(`  cleanup error: ${clip(result.cleanup.error, 200)}`);
+  }
+  if (!result.cleanup.removed) {
+    lines.push("  cleanup: target instance was not removed");
+  }
+  assert(lines.length >= 5, "check output must include the summary lines");
+  return lines;
+}
+
+function checkShellBackend(flags: Flags): ShellBackend | undefined {
+  const raw = optionalStringFlag(flags, "shell-driver");
+  if (raw === null) {
+    return undefined;
+  }
+  assert(raw.length > 0, "shell driver flag must not be empty");
+  if (raw !== "target-exec" && raw !== "remote-http") {
+    throw new UsageError("--shell-driver must be target-exec or remote-http");
+  }
+  assert(raw === "target-exec" || raw === "remote-http", "shell driver flag must be valid");
+  return raw;
+}
+
+function checkBrowserEngine(flags: Flags): ReturnType<typeof assertBrowserEngine> | undefined {
+  const raw = optionalStringFlag(flags, "browser-engine");
+  if (raw === null) {
+    return undefined;
+  }
+  assert(raw.length > 0, "browser engine flag must not be empty");
+  try {
+    const engine = assertBrowserEngine(raw);
+    assert(engine.length > 0, "browser engine must not be empty");
+    return engine;
+  } catch {
+    throw new UsageError("--browser-engine must be chromium, firefox or webkit");
+  }
+}
+
+async function runCheck(flags: Flags, rest: string[]): Promise<void> {
+  assert(flags !== undefined, "check flags required");
+  assert(rest.length === 0, "check takes no positional args");
+  const timeoutMs = optionalNumberFlag(flags, "timeout-ms");
+  if (timeoutMs !== null && (timeoutMs < 1_000 || timeoutMs > 3_600_000)) {
+    throw new UsageError("--timeout-ms must be in [1000, 3600000]");
+  }
+  let result: Awaited<ReturnType<typeof runDeterministicCheck>>;
+  try {
+    result = await runDeterministicCheck({
+      root: stringFlag(flags, "root", process.cwd()),
+      mode: optionalStringFlag(flags, "mode"),
+      base: optionalStringFlag(flags, "base"),
+      claimIds: idListFlag(flags, "claim"),
+      regressionIds: idListFlag(flags, "regression"),
+      browserEngine: checkBrowserEngine(flags),
+      shellBackend: checkShellBackend(flags),
+      faultPlan: optionalStringFlag(flags, "fault-plan"),
+      artifactsDir: optionalStringFlag(flags, "artifacts"),
+      timeoutMs: timeoutMs ?? undefined,
+    });
+  } finally {
+    await closeSharedBrowsers();
+  }
+  if (boolFlag(flags, "json")) {
+    printJson(result);
+  } else {
+    for (const line of checkLines(result)) {
+      printLine(line);
+    }
+  }
+  process.exitCode = checkExitCode(result);
+}
+
 const COMMANDS: Record<string, CommandSpec> = {
   build: { flags: { ...COMMON_FLAGS }, handler: runBuild },
   up: {
@@ -450,6 +586,22 @@ const COMMANDS: Record<string, CommandSpec> = {
     handler: runExec,
   },
   verify: { flags: { ...COMMON_FLAGS, mode: "string" }, handler: runVerify },
+  check: {
+    flags: {
+      root: "string",
+      json: "boolean",
+      mode: "string",
+      base: "string",
+      claim: "string",
+      regression: "string",
+      artifacts: "string",
+      "timeout-ms": "number",
+      "browser-engine": "string",
+      "shell-driver": "string",
+      "fault-plan": "string",
+    },
+    handler: runCheck,
+  },
 };
 
 export function isTargetCommand(command: string): boolean {

@@ -11,6 +11,18 @@ import { TargetShellDriver } from "../verifier/shell-driver.ts";
 import { RemoteShellDriver } from "../verifier/remote-shell.ts";
 import type { ShellCapability } from "../verifier/contracts.ts";
 import {
+  armPolicy,
+  ArmPolicyError,
+  defaultDiscoveryArms,
+  resolveDiscoveryArms,
+  type DiscoveryArm,
+} from "../core/arms.ts";
+import {
+  MAX_RISK_DIRECTIONS,
+  type DirectionBudget,
+  type PlannedDirection as CorePlannedDirection,
+} from "../core/directions.ts";
+import {
   faultRulesFor,
   readVerificationProfile,
   type VerificationProfile,
@@ -69,6 +81,7 @@ import {
 import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
 import { collectSourceContext, SourceContextError } from "./source.ts";
 import { activeModelSelection, parseModelParts } from "./settings.ts";
+import { planRiskDirections, type RiskPlanner, type RiskPlanResult } from "./risk-planner.ts";
 import type {
   BrowserSnapshot,
   Finding,
@@ -98,6 +111,11 @@ const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
 const MAX_TAKEOVER_ACTIONS = 100;
 const TAKEOVER_STEP_BASE = 9_000;
+const MAX_PENDING_SESSIONS = 64;
+function discoveryRedesignEnabled(): boolean {
+  return process.env["REPLAY_DISCOVERY_REDESIGN"] !== "0";
+}
+
 function maxActiveSessions(): number {
   const raw = process.env["REPLAY_WEB_MAX_ACTIVE"];
   if (raw === undefined || raw.length === 0) {
@@ -200,9 +218,13 @@ export interface SessionManagerOptions {
   readonly targets?: TargetStore;
   readonly catalog?: ModelCatalog;
   readonly freshOrchestrator?: FreshTargetProvisioner;
+  readonly riskPlanner?: RiskPlanner;
 }
 
+const MAX_LABEL_CHARS = 200;
+
 interface NormalizedStart {
+  readonly label: string | null;
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
@@ -385,7 +407,29 @@ function normalizeExecution(raw: Partial<StartSessionRequest>): {
   return { requestedDirections, recording };
 }
 
+function normalizeLabel(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new SessionInputError("label must be a string");
+  }
+  const label = raw.trim();
+  if (label.length === 0) {
+    return null;
+  }
+  if (label.length > MAX_LABEL_CHARS) {
+    throw new SessionInputError(`label must be at most ${MAX_LABEL_CHARS} characters`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(label)) {
+    throw new SessionInputError("label must not contain control characters");
+  }
+  assert(label.length <= MAX_LABEL_CHARS, "normalized label must stay bounded");
+  return label;
+}
+
 function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
+  const label = normalizeLabel(raw.label);
   const instruction = typeof raw.instruction === "string" ? raw.instruction.trim() : "";
   if (instruction.length === 0 || instruction.length > MAX_INSTRUCTION_CHARS) {
     throw new SessionInputError(`instruction must be 1 to ${MAX_INSTRUCTION_CHARS} characters`);
@@ -407,6 +451,7 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
   assert(instruction.length > 0, "instruction must survive normalization");
   assert(targetUrl.length === 0 || targetUrl.length <= MAX_URL_CHARS, "target URL bounded");
   return {
+    label,
     instruction,
     targetUrl,
     maxSteps,
@@ -426,6 +471,7 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
 function normalizeVerificationRecord(
   parsed: ParsedVerificationRequest,
   freshContext: FreshVerificationContext | null,
+  discoveryArms: readonly DiscoveryArm[],
 ): NormalizedVerification | null {
   if (!parsed.provided && !parsed.freshTargets) {
     return null;
@@ -445,6 +491,7 @@ function normalizeVerificationRecord(
     freshTargets: parsed.freshTargets,
     resetPolicy: parsed.resetPolicy,
     mode,
+    discoveryArms: [...discoveryArms],
     driverConfig: {
       browser: { driver: "playwright", engine: parsed.browserEngine },
       shell: { driver: parsed.shellDriver, enabled: parsed.shellEnabled },
@@ -456,9 +503,28 @@ function normalizeVerificationRecord(
   return record;
 }
 
+function resolveArmsForInput(
+  input: NormalizedStart,
+  source: SourceContext | null,
+): DiscoveryArm[] {
+  try {
+    return resolveDiscoveryArms(
+      input.verification.discoveryArms,
+      input.verification.kind,
+      source !== null,
+    );
+  } catch (error) {
+    if (error instanceof ArmPolicyError) {
+      throw new SessionInputError(error.message);
+    }
+    throw error;
+  }
+}
+
 interface PreparedPlan {
   readonly plan: VerificationPlan;
   readonly direction: PlannedDirection;
+  readonly planning: RiskPlanResult | null;
 }
 
 function readProfileForStart(root: string | null): VerificationProfile | null {
@@ -497,10 +563,12 @@ interface StartPlanArgs {
   readonly profile: VerificationProfile | null;
   readonly regressions: readonly RegressionScenario[];
   readonly activeCount: number;
+  readonly arms: readonly DiscoveryArm[];
+  readonly riskDirections: readonly PlannedDirection[];
 }
 
 function buildStartPlan(args: StartPlanArgs): VerificationPlan {
-  const { input, storedVerification, freshContext, source, profile, regressions } = args;
+  const { input, storedVerification, freshContext, source, profile, regressions, arms } = args;
   const plan = buildVerificationPlan({
     profile,
     kind: input.verification.kind,
@@ -513,6 +581,9 @@ function buildStartPlan(args: StartPlanArgs): VerificationPlan {
     regressionScenarios: regressions,
     maxParallel: plannerMaxParallel(input.verification.freshTargets, args.activeCount),
     requestedDirections: input.requestedDirections,
+    arms,
+    riskDirections: args.riskDirections,
+    maxSteps: input.maxSteps,
   });
   assert(plan.directions.length >= 1, "start plan must contain a direction");
   return plan;
@@ -524,9 +595,10 @@ function buildPlanForRun(
   freshCtx: FreshVerificationContext | undefined,
 ): VerificationPlan {
   const regressions = record.targetRoot === null ? [] : loadRegressions(record.targetRoot);
+  const kind = record.verification?.kind ?? "explore";
   const plan = buildVerificationPlan({
     profile,
-    kind: record.verification?.kind ?? "explore",
+    kind,
     revision: record.verification?.revision ?? null,
     base: record.verification?.base ?? null,
     targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
@@ -536,6 +608,8 @@ function buildPlanForRun(
     regressionScenarios: regressions,
     maxParallel: Math.min(MAX_PLANNED_DIRECTIONS, maxFreshTargets()),
     requestedDirections: null,
+    arms: record.verification?.discoveryArms ?? defaultDiscoveryArms(kind),
+    maxSteps: record.maxSteps,
   });
   assert(plan.directions.length >= 1, "rebuilt plan must have a direction");
   return plan;
@@ -718,18 +792,21 @@ function createQueuedRecords(
     const id = newSessionId();
     const record: SessionRecord = {
       id,
+      label: input.label,
       instruction: branchInstruction(input.instruction, direction, plan.directions.length),
       targetUrl: input.targetUrl,
-      maxSteps: input.maxSteps,
+      maxSteps: Math.min(input.maxSteps, direction.budget.browserActions),
       targetRoot: input.targetRoot,
       targetInstance: input.targetInstance,
       targetId: input.targetId,
       targetName: input.targetName,
       targetDescription: input.targetDescription,
-      source,
+      source: armPolicy(direction.arm).allowSource ? source : null,
       groupId,
       direction: direction.label,
       directionId: direction.id,
+      arm: direction.arm,
+      directionBudget: direction.budget,
       recording: input.recording,
       verification: storedVerification,
       targetBinding: null,
@@ -752,6 +829,8 @@ function createQueuedRecords(
         report: null,
         states: null,
         coverage: null,
+        discovery: null,
+        directions: null,
         playwrightExport: null,
         pytestExport: null,
       },
@@ -762,6 +841,54 @@ function createQueuedRecords(
   assert(sessions.length === plan.directions.length, "queued sessions must match plan");
   assert(sessions.length <= MAX_DIRECTIONS, "queued sessions must stay bounded");
   return sessions;
+}
+
+function writeDiscoveryArtifacts(artifactsDir: string, result: AgentResult): string | null {
+  assert(artifactsDir.length > 0, "discovery artifacts need a directory");
+  if (result.discoveryPrepass === null && result.discoveryPlan === null) {
+    return null;
+  }
+  const payload = `${JSON.stringify({
+    version: 1,
+    prepass: result.discoveryPrepass,
+    plan: result.discoveryPlan,
+  }, null, 2)}\n`;
+  assert(payload.length > 0, "discovery artifact must not be empty");
+  assert(payload.length <= MAX_REPORT_ARTIFACT_CHARS, "discovery artifact must stay bounded");
+  writeFileSync(join(artifactsDir, "discovery.json"), payload);
+  if (result.discoveryPlan !== null) {
+    const planText = `${JSON.stringify(result.discoveryPlan, null, 2)}\n`;
+    assert(planText.length <= MAX_REPORT_ARTIFACT_CHARS, "discovery plan artifact bounded");
+    writeFileSync(join(artifactsDir, "discovery-plan.json"), planText);
+  }
+  return "discovery.json";
+}
+
+function writeDirectionsArtifact(
+  artifactsDir: string,
+  plan: VerificationPlan,
+  direction: PlannedDirection,
+  planning: RiskPlanResult | null,
+): string {
+  assert(artifactsDir.length > 0, "directions artifact needs an artifacts dir");
+  assert(direction.arm.length > 0, "directions artifact needs an arm");
+  const payload = {
+    version: 1,
+    arms: plan.arms,
+    selectedDirection: direction,
+    directions: plan.directions,
+    riskPlan: planning,
+    dropped: planning?.dropped ?? [],
+    plannerError: planning?.error ?? null,
+  };
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  assert(
+    text.length > 0 && text.length <= MAX_REPORT_ARTIFACT_CHARS,
+    "directions artifact bounded",
+  );
+  writeFileSync(join(artifactsDir, "directions.json"), text);
+  assert(existsSync(join(artifactsDir, "directions.json")), "directions artifact written");
+  return "directions.json";
 }
 
 function persistConfirmedRegressions(
@@ -811,7 +938,10 @@ export class SessionManager {
   private readonly targets: TargetStore;
   private readonly catalog: ModelCatalog;
   private readonly orchestrator: FreshTargetProvisioner;
+  private readonly riskPlanner: RiskPlanner;
   private readonly active = new Map<string, ActiveSession>();
+  private readonly queued = new Map<string, SessionRecord>();
+  private readonly queuedOrder: string[] = [];
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readonly freshContexts = new Map<string, FreshVerificationContext>();
   private readonly preparedPlans = new Map<string, PreparedPlan>();
@@ -825,6 +955,7 @@ export class SessionManager {
       ? new RemoteFreshTargetOrchestrator({ endpoint: runnerUrl })
       : null;
     this.orchestrator = options.freshOrchestrator ?? remote ?? new FreshTargetOrchestrator();
+    this.riskPlanner = options.riskPlanner ?? planRiskDirections;
   }
 
   subscribe(id: string, afterSeq: number, listener: EventListener): () => void {
@@ -891,12 +1022,83 @@ export class SessionManager {
     };
   }
 
+  private async planRiskFor(
+    input: NormalizedStart,
+    source: SourceContext | null,
+    profile: VerificationProfile | null,
+    regressions: readonly RegressionScenario[],
+    storedVerification: NormalizedVerification | null,
+    freshContext: FreshVerificationContext | null,
+    arms: readonly DiscoveryArm[],
+    model: string,
+  ): Promise<RiskPlanResult | null> {
+    if (!arms.includes("white-box") || source === null || source.changedFiles.length === 0) {
+      return null;
+    }
+    if (profile !== null && profile.claims.length > 0) {
+      return null;
+    }
+    if (regressions.length > 0) {
+      return null;
+    }
+    const requested = input.requestedDirections;
+    const blackCount = arms.includes("black-box") ? 1 : 0;
+    const defaultCap = arms.length > 1 ? 3 : 4;
+    const maxDirections = Math.min(
+      MAX_RISK_DIRECTIONS,
+      Math.max(1, requested === null ? defaultCap : requested - blackCount),
+    );
+    assert(maxDirections >= 1 && maxDirections <= MAX_RISK_DIRECTIONS, "risk direction cap");
+    const startedAt = performance.now();
+    try {
+      const result = await this.riskPlanner({
+        model,
+        sessionId: newSessionId(),
+        kind: input.verification.kind,
+        revision: storedVerification?.revision ?? freshContext?.expectedRevision ?? null,
+        base: storedVerification?.base ?? input.verification.base,
+        targetName: input.targetName,
+        targetDescription: input.targetDescription,
+        targetUrl: input.targetUrl,
+        source,
+        profile,
+        manifestGaps: freshContext?.manifest.gaps ?? [],
+        maxDirections,
+        maxSteps: input.maxSteps,
+      });
+      assert(result.version === 1, "risk plan result version must be one");
+      assert(result.directions.length <= maxDirections, "risk result respects cap");
+      return result;
+    } catch (error) {
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+      return {
+        version: 1,
+        arm: "white-box",
+        model,
+        kind: input.verification.kind,
+        revision: storedVerification?.revision ?? freshContext?.expectedRevision ?? null,
+        base: storedVerification?.base ?? input.verification.base,
+        changedFiles: [...source.changedFiles],
+        allowedFilesCount: 0,
+        maxDirections,
+        durationMs,
+        promptChars: 0,
+        rawText: null,
+        directions: [],
+        dropped: [],
+        error: `risk planner failed: ${messageOf(error)}`,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: null, estimated: false },
+      };
+    }
+  }
+
   async plan(raw: Partial<StartSessionRequest>): Promise<{
     readonly plan: VerificationPlan;
     readonly source: SourceContext | null;
     readonly verification: NormalizedVerification | null;
     readonly targetRoot: string | null;
     readonly targetInstance: string | null;
+    readonly planning: RiskPlanResult | null;
   }> {
     assert(raw !== null && typeof raw === "object", "plan request must be an object");
     const planRaw = raw.instruction === undefined || raw.instruction === null
@@ -904,10 +1106,31 @@ export class SessionManager {
       : raw;
     const input = normalizeInput(planRaw, this.targets);
     const freshContext = await resolveStartFreshContext(input);
-    const storedVerification = normalizeVerificationRecord(input.verification, freshContext);
     const source = await loadSourceContext(input.repoRoot);
     const profile = readProfileForStart(input.targetRoot);
     const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
+    const arms = resolveArmsForInput(input, source);
+    const storedVerification = normalizeVerificationRecord(
+      input.verification,
+      freshContext,
+      arms,
+    );
+    let planning: RiskPlanResult | null = null;
+    try {
+      const resolved = await resolveRunModel(this.catalog, input.requestedModel);
+      planning = await this.planRiskFor(
+        input,
+        source,
+        profile,
+        regressions,
+        storedVerification,
+        freshContext,
+        arms,
+        resolved.model,
+      );
+    } catch {
+      planning = null;
+    }
     const plan = buildStartPlan({
       input,
       storedVerification,
@@ -915,7 +1138,9 @@ export class SessionManager {
       source,
       profile,
       regressions,
-      activeCount: this.active.size,
+      activeCount: this.active.size + this.queued.size,
+      arms,
+      riskDirections: planning?.directions ?? [],
     });
     assert(plan.directions.length >= 1, "plan preview needs at least one direction");
     return {
@@ -924,6 +1149,7 @@ export class SessionManager {
       verification: storedVerification,
       targetRoot: input.targetRoot,
       targetInstance: input.targetInstance,
+      planning,
     };
   }
 
@@ -949,7 +1175,6 @@ export class SessionManager {
     assert(this.active.size <= maxActiveSessions(), "active session count must stay bounded");
     const input = normalizeInput(raw, this.targets);
     const resolved = await resolveRunModel(this.catalog, input.requestedModel);
-    const limit = maxActiveSessions();
     const chromium = chromiumStatus();
     if (input.verification.browserEngine === "chromium" && !chromium.installed) {
       throw new SessionInputError(
@@ -958,15 +1183,25 @@ export class SessionManager {
       );
     }
     const freshContext = await resolveStartFreshContext(input);
+    const source = await loadSourceContext(input.repoRoot);
+    const profile = readProfileForStart(input.targetRoot);
+    const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
+    const arms = resolveArmsForInput(input, source);
     const storedVerification = normalizeVerificationRecord(
       input.verification,
       freshContext,
+      arms,
     );
-    const source = await loadSourceContext(input.repoRoot);
-    const profile = readProfileForStart(input.targetRoot);
-    const regressions = input.targetRoot === null
-      ? []
-      : loadRegressions(input.targetRoot);
+    const planning = await this.planRiskFor(
+      input,
+      source,
+      profile,
+      regressions,
+      storedVerification,
+      freshContext,
+      arms,
+      resolved.model,
+    );
     const plan = buildStartPlan({
       input,
       storedVerification,
@@ -974,11 +1209,14 @@ export class SessionManager {
       source,
       profile,
       regressions,
-      activeCount: this.active.size,
+      activeCount: this.active.size + this.queued.size,
+      arms,
+      riskDirections: planning?.directions ?? [],
     });
-    if (this.active.size + plan.directions.length > limit) {
+    const pending = this.active.size + this.queued.size + plan.directions.length;
+    if (pending > MAX_PENDING_SESSIONS) {
       throw new SessionInputError(
-        `too many active sessions (limit ${limit}); wait for one to finish`,
+        `too many pending sessions (limit ${MAX_PENDING_SESSIONS}); wait for sessions to finish`,
       );
     }
     const groupId = plan.directions.length > 1
@@ -1000,28 +1238,82 @@ export class SessionManager {
       if (freshContext !== null) {
         this.freshContexts.set(record.id, freshContext);
       }
-      this.preparedPlans.set(record.id, { plan, direction });
+      this.preparedPlans.set(record.id, { plan, direction, planning });
+      this.queued.set(record.id, record);
+      this.queuedOrder.push(record.id);
+    }
+    this.drainQueue();
+    assert(sessions.length === plan.directions.length, "created sessions match plan");
+    assert(sessions.length <= MAX_DIRECTIONS, "created sessions must stay bounded");
+    return { sessions, groupId };
+  }
+
+  private drainQueue(): void {
+    const limit = maxActiveSessions();
+    while (this.active.size < limit && this.queuedOrder.length > 0) {
+      const id = this.queuedOrder.shift();
+      assert(id !== undefined, "queued session id must exist");
+      const record = this.queued.get(id);
+      this.queued.delete(id);
+      if (record === undefined || this.active.has(id)) {
+        continue;
+      }
+      assert(record.id === id, "queued record id must match queue id");
+      assert(!this.active.has(id), "session cannot be active and queued");
       const controller = new AbortController();
-      this.active.set(record.id, {
+      this.active.set(id, {
         controller,
         gate: new PauseGate(),
         browser: null,
         takeoverSeq: 0,
       });
-      void this.run(record.id, record, controller);
+      void this.run(id, record, controller);
     }
-    assert(sessions.length === plan.directions.length, "started session count matches plan");
-    assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
-    return { sessions, groupId };
+    assert(this.active.size <= limit, "active sessions must stay bounded after drain");
+    assert(this.queued.size <= MAX_PENDING_SESSIONS, "queued sessions must stay bounded");
   }
 
   stop(id: string): boolean {
     assert(id.length > 0, "stop needs a session id");
     const active = this.active.get(id);
-    if (active === undefined) {
+    if (active !== undefined) {
+      active.controller.abort();
+      return true;
+    }
+    const queued = this.queued.get(id);
+    if (queued === undefined) {
       return false;
     }
-    active.controller.abort();
+    this.queued.delete(id);
+    const index = this.queuedOrder.indexOf(id);
+    if (index >= 0) {
+      this.queuedOrder.splice(index, 1);
+    }
+    this.preparedPlans.delete(id);
+    this.freshContexts.delete(id);
+    const finishedAt = Date.now();
+    const record: SessionRecord = {
+      ...queued,
+      status: "stopped",
+      verdict: "unknown",
+      error: "Stopped by user",
+      finishedAt,
+      durationMs: Math.max(0, finishedAt - queued.startedAt),
+    };
+    this.store.writeMeta(record);
+    this.emitSystemEvent(id, "session.status", {
+      status: "stopped",
+      verdict: "unknown",
+      durationMs: record.durationMs,
+      error: record.error,
+    });
+    this.emitSystemEvent(id, "session.done", {
+      status: "stopped",
+      verdict: "unknown",
+      durationMs: record.durationMs,
+      error: record.error,
+    });
+    assert(!this.queued.has(id), "stopped queued session must leave queue");
     return true;
   }
 
@@ -1128,39 +1420,24 @@ export class SessionManager {
         session.finishedAt === null &&
         (session.status === "queued" || session.status === "running"),
     );
-    let started = 0;
+    const recovered: string[] = [];
     for (const session of sessions.slice(0, MAX_SESSIONS_RECOVERED)) {
-      if (this.active.has(session.id)) {
+      if (this.active.has(session.id) || this.queued.has(session.id)) {
         continue;
       }
-      if (this.active.size >= maxActiveSessions()) {
-        this.markRecoveryFailed(session);
-        continue;
+      if (recovered.length >= MAX_PENDING_SESSIONS) {
+        break;
       }
-      const controller = new AbortController();
-      this.active.set(session.id, {
-        controller,
-        gate: new PauseGate(),
-        browser: null,
-        takeoverSeq: 0,
-      });
-      void this.run(session.id, session, controller);
-      started += 1;
+      const record: SessionRecord = { ...session, status: "queued" };
+      this.store.writeMeta(record);
+      this.queued.set(record.id, record);
+      this.queuedOrder.push(record.id);
+      recovered.push(record.id);
     }
-    assert(started <= MAX_SESSIONS_RECOVERED, "recovered sessions must stay bounded");
-    return started;
-  }
-
-  private markRecoveryFailed(session: SessionRecord): void {
-    assert(session.id.length > 0, "failed recovery needs a session id");
-    const now = Date.now();
-    this.store.writeMeta({
-      ...session,
-      status: "failed",
-      error: "Too many unfinished sessions to recover",
-      finishedAt: now,
-      durationMs: Math.max(0, now - session.startedAt),
-    });
+    this.drainQueue();
+    assert(recovered.length <= MAX_SESSIONS_RECOVERED, "recovered sessions must stay bounded");
+    assert(recovered.every((id) => this.queued.has(id) || this.active.has(id)), "recovered");
+    return recovered.length;
   }
 
   private async launchBrowser(
@@ -1368,6 +1645,7 @@ export class SessionManager {
       durationMs,
       error: state.error,
     });
+    this.drainQueue();
   }
 
   private createEmitter(
@@ -1567,15 +1845,32 @@ export class SessionManager {
       this.preparedPlans.delete(id);
       const plan = prepared?.plan ?? buildPlanForRun(record, profile, freshCtx);
       const direction = prepared?.direction ?? selectDirection(plan, record);
+      const planning = direction.arm === "white-box" ? (prepared?.planning ?? null) : null;
       const selectedRegressions = regressions.filter((scenario) =>
         plan.selectedRegressionIds.includes(scenario.id) &&
         direction.regressionIds.includes(scenario.id)
       );
       const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
       state.artifacts = { ...state.artifacts, plan: planArtifact };
+      const directionsArtifact = writeDirectionsArtifact(
+        this.store.artifactsDir(id),
+        plan,
+        direction,
+        planning,
+      );
+      state.artifacts = { ...state.artifacts, directions: directionsArtifact };
       emit("plan", { plan });
+      emit("directions", {
+        directionId: direction.id,
+        arm: direction.arm,
+        source: direction.source,
+        riskHypotheses: direction.riskHypotheses.length,
+        plannerError: planning?.error ?? null,
+      });
       const launchedShell = await this.launchShell(id, record, profile, emit);
       shell = launchedShell?.driver ?? null;
+      const discoveryEnabled = discoveryRedesignEnabled() &&
+        (profile === null || profile.claims.length === 0);
       const result = await runAgent({
         sessionId: id,
         instruction: record.instruction,
@@ -1591,6 +1886,9 @@ export class SessionManager {
         shellServices: launchedShell?.services ?? [],
         control: this.active.get(id)?.gate ?? null,
         initialSnapshot: launched.snapshot,
+        discoveryEnabled,
+        arm: direction.arm,
+        direction,
         state: {
           load: () => this.store.readAgentState(id),
           save: (checkpoint: AgentCheckpoint) => this.store.writeAgentState(id, checkpoint),
@@ -1601,6 +1899,10 @@ export class SessionManager {
       assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
       state.artifacts = { ...state.artifacts, states: "states.json" };
+      const discoveryArtifact = writeDiscoveryArtifacts(this.store.artifactsDir(id), result);
+      if (discoveryArtifact !== null) {
+        state.artifacts = { ...state.artifacts, discovery: discoveryArtifact };
+      }
       emit("state_graph", {
         nodes: result.stateGraph.nodes.length,
         edges: result.stateGraph.edges.length,
@@ -1730,6 +2032,10 @@ export class SessionManager {
       }, null, 2)}\n`;
       assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
+      const selectedRegressionSet = new Set(plan.selectedRegressionIds);
+      const regressionOutcomes = referee.report.candidates.filter((candidate) =>
+        selectedRegressionSet.has(candidate.candidateId)
+      );
       const coverage = buildCoverageReport({
         sessionId: id,
         states: {
@@ -1741,6 +2047,7 @@ export class SessionManager {
         selectedClaims: direction.claimIds,
         selectedRegressionIds: plan.selectedRegressionIds,
         claims: referee.report.claims,
+        regressions: regressionOutcomes,
         detectorIssues: referee.report.detectorIssues,
         gaps: plan.gaps,
       });

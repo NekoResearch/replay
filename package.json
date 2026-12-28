@@ -25,6 +25,7 @@
     "docs/architecture.md",
     "docs/technical-reference.md",
     "docs/design/verifier-v2.md",
+    "docs/design/check-runner.md",
     "README.md",
     "LICENSE",
     "evals"
@@ -46,6 +47,9 @@
     "evals": "bun run evals/cli.ts",
     "evals:check": "bun run evals/check.ts",
     "evals:real": "bun run evals/real/cli.ts",
+    "evals:real:persist": "bun run evals/real/persist.ts",
+    "evals:real:compare": "bun run evals/real/compare.ts",
+    "evals:self": "bun run evals/self/run.ts",
     "evals:audit": "bun run evals/audit.ts"
   },
   "dependencies": {

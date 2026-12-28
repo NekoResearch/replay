@@ -1,5 +1,6 @@
 import { assert } from "../src/manifest.ts";
 import type {
+  EvalDiscoveryArm,
   EvalReport,
   EvalRunMode,
   EvalSummary,
@@ -51,6 +52,7 @@ export function buildReport(
     readonly model: string | null;
     readonly tier: EvalReport["tier"];
     readonly mode: EvalRunMode;
+    readonly discoveryArms?: EvalDiscoveryArm;
   },
 ): EvalReport {
   assert(results.length >= 0, "eval results must be bounded");
@@ -61,6 +63,7 @@ export function buildReport(
     model: meta.model,
     tier: meta.tier,
     mode: meta.mode,
+    ...(meta.discoveryArms === undefined ? {} : { discoveryArms: meta.discoveryArms }),
     results,
     summary: summarize(results),
     byCategory: byGroup(results, (result) => result.category),
