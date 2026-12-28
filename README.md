@@ -152,6 +152,7 @@ The repository includes a 70-case verifier benchmark under `evals/` spanning bac
 
 ```sh
 bun run evals:check
+bun run evals:audit
 bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json
 bun run evals -- --mode discover --tier full --category fullstack,combined --variant both
 ```

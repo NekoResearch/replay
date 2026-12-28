@@ -146,7 +146,8 @@ function instructionFor(item: EvalCase, mode: EvalRunMode): string {
       "If you find a violation, call propose_finding with a deterministic typed oracle based on " +
         "the steps you performed, then call finish. If no violation exists, call finish without " +
         "proposing a finding.",
-      "Do not read source files; the application implementation is not attached to this repository.",
+      "Do not read source files; the application implementation is not attached to " +
+        "this repository.",
     ];
     if (item.roleEnv === true) {
       lines.push("Admin login credentials: username ada, password pw.");
@@ -466,7 +467,7 @@ async function executeVariant(
       state.repoRoot = materializeCase(item, variant, server.workDir, { mode });
     }
     const target = await evalApi(server, "POST", "/api/targets", {
-      name: item.id,
+      name: "Evaluation target",
       url: "http://127.0.0.1:1/",
       description: "Evaluation target",
       repoRoot: state.repoRoot,

@@ -12,6 +12,7 @@ import {
   materializeRealCase,
   realInstruction,
   realTargetDescription,
+  realTargetName,
 } from "./fixtures.ts";
 
 interface RefereeClaim {
@@ -296,7 +297,7 @@ async function executeRealVariant(
   try {
     state.repoRoot = materializeRealCase(item, variant, server.workDir);
     const target = await evalApi(server, "POST", "/api/targets", {
-      name: item.id,
+      name: realTargetName(item),
       url: "http://127.0.0.1:1/",
       description: realTargetDescription(item),
       repoRoot: state.repoRoot,

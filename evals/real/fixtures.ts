@@ -160,7 +160,7 @@ export function materializeRealCase(
   assert(item.id.length > 0 && workDir.length > 0, "real materialize needs case and work dir");
   assert(variant === "clean" || variant === "bug", "real variant must be clean or bug");
   const source = join(realReposRoot(), item.repo);
-  const root = join(workDir, `${item.id}-${variant}`);
+  const root = join(workDir, `eval-${crypto.randomUUID().slice(0, 12)}`);
   if (existsSync(root)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -174,6 +174,10 @@ export function materializeRealCase(
   assert(statSync(join(root, ".replay", "target.json")).size > 0, "real target manifest written");
   assert(existsSync(join(root, ".replay", "target")), "real target directory present");
   return root;
+}
+
+export function realTargetName(item: RealCase): string {
+  return item.repo === "linkding" ? "Linkding" : "PocketBase";
 }
 
 export function realTargetDescription(item: RealCase): string {

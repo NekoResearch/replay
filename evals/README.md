@@ -70,6 +70,7 @@ For local development, fixtures can be kept with `--keep-work`.
 
 ```sh
 bun run evals:check
+bun run evals:audit
 
 # Smoke tier: 14 dev cases x clean+bug = 28 e2e runs
 bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json

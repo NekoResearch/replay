@@ -121,11 +121,16 @@ export function buildProfile(
   return profile;
 }
 
+function anonymizedManifestId(item: EvalCase): string {
+  const digest = createHash("sha256").update(item.id).digest("hex").slice(0, 10);
+  return `eval-${digest}`;
+}
+
 export function manifestRaw(item: EvalCase): Record<string, unknown> {
   const raw: Record<string, unknown> = {
     version: 1,
-    id: `eval-${item.id}`,
-    name: `Eval ${item.id}`,
+    id: anonymizedManifestId(item),
+    name: "Evaluation target",
     build: item.compose === true
       ? { kind: "compose", file: ".replay/target/compose.yaml" }
       : { kind: "dockerfile", dockerfile: ".replay/target/Dockerfile", context: "." },
@@ -297,7 +302,7 @@ export function materializeCase(
 ): string {
   assert(item.id.length > 0 && workDir.length > 0, "eval materialize needs case and work dir");
   const mode = options.mode ?? "verify";
-  const root = join(workDir, `${item.id}-${variant}`);
+  const root = join(workDir, `eval-${crypto.randomUUID().slice(0, 12)}`);
   if (existsSync(root)) {
     rmSync(root, { recursive: true, force: true });
   }

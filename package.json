@@ -45,7 +45,8 @@
     "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json",
     "evals": "bun run evals/cli.ts",
     "evals:check": "bun run evals/check.ts",
-    "evals:real": "bun run evals/real/cli.ts"
+    "evals:real": "bun run evals/real/cli.ts",
+    "evals:audit": "bun run evals/audit.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",
