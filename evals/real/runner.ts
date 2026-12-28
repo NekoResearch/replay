@@ -317,7 +317,7 @@ async function executeRealVariant(
       throw new Error(`real session start failed: ${started.status}`);
     }
     state.ids = (started.body["sessions"] as unknown[]).map((raw) => asSession(raw).id);
-    const timeout = item.timeoutMs ?? (item.repo === "linkding" ? 360_000 : 480_000);
+    const timeout = item.timeoutMs ?? (item.repo === "linkding" ? 420_000 : 600_000);
     state.sessions = await waitForTerminal(server, state.ids, timeout);
     state.checks.push(...verdictChecks(variant, state.sessions));
     state.checks.push(noAssistanceCheck(state.sessions));

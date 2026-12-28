@@ -190,10 +190,10 @@ export function realTargetDescription(item: RealCase): string {
 export function realInstruction(): string {
   const text =
     "Explore the running application as an autonomous QA agent. Exercise its main user flows " +
-    "through the browser or shell. Do not inspect source files; confirm behavior in the " +
-    "running application. If you find a reproducible defect, call propose_finding with a " +
-    "deterministic typed oracle based on the steps you performed, then call finish. " +
-    "If you find no reproducible defect, call finish without proposing a finding.";
+    "through the browser or shell, and inspect the attached repository when useful. If you find " +
+    "a reproducible defect, call propose_finding with a deterministic typed oracle based on the " +
+    "steps you performed, then call finish. If you find no reproducible defect, call finish " +
+    "without proposing a finding.";
   assert(text.length > 0 && text.length <= 4_000, "real instruction must be bounded");
   return text;
 }

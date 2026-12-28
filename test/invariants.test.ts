@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, parseManifest } from "../src/manifest.ts";
 import {
+  agentStepLimit,
   compactModelMessages,
   parseAgentCheckpoint,
 } from "../src/server/agent.ts";
@@ -2040,6 +2041,21 @@ describe("INV-API-1 HTTP orchestration surface", () => {
       expect(allowed.status).toBe(200);
     } finally {
       delete process.env["REPLAY_API_TOKEN"];
+    }
+  });
+});
+
+describe("INV-BUDGET-3 agent step cap includes non-browser actions", () => {
+  test("non-browser shell, source and proposal turns do not exhaust the agent loop early", () => {
+    const forTwo = agentStepLimit(2);
+    const forTwenty = agentStepLimit(20);
+    const forMax = agentStepLimit(60);
+    expect(forTwo).toBeGreaterThan(2 + 30);
+    expect(forTwenty).toBeGreaterThan(20 + 12 + 30);
+    expect(forMax).toBeGreaterThanOrEqual(60 + 30);
+    expect(forMax).toBeLessThanOrEqual(160);
+    for (const steps of [0, 61, 1.5]) {
+      expect(() => agentStepLimit(steps)).toThrow();
     }
   });
 });

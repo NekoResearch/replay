@@ -124,7 +124,8 @@ const MAX_MODEL_TEXT_EXCERPT_CHARS = 1_800;
 const RUN_TIMEOUT_MS = 15 * 60_000;
 const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
-const MAX_ACTIONS_PER_STEP = 8;
+const MAX_NON_BROWSER_STEPS = 16;
+const MAX_AGENT_STEP_LIMIT = 160;
 const BROWSER_TOOLS = [
   "snapshot",
   "click",
@@ -1340,6 +1341,19 @@ function initialMessages(
   ];
 }
 
+export function agentStepLimit(maxSteps: number): number {
+  assert(
+    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= 60,
+    "agent max steps out of range",
+  );
+  const nonBrowser = MAX_SOURCE_READS + SHELL_CALLS_MAX + MAX_CANDIDATE_FINDINGS +
+    MAX_NON_BROWSER_STEPS;
+  const limit = Math.min(MAX_AGENT_STEP_LIMIT, maxSteps + nonBrowser);
+  assert(limit > maxSteps && limit <= MAX_AGENT_STEP_LIMIT, "agent step limit must be bounded");
+  assert(limit >= maxSteps + SHELL_CALLS_MAX, "agent step limit must cover shell actions");
+  return limit;
+}
+
 async function generateWithAgent(
   ctx: AgentContext,
   state: RunState,
@@ -1377,7 +1391,7 @@ async function generateWithAgent(
       messages: compactModelMessages(stepMessages),
     }),
     stopWhen: [
-      stepCountIs(ctx.maxSteps + MAX_ACTIONS_PER_STEP),
+      stepCountIs(agentStepLimit(ctx.maxSteps)),
       () => state.finish !== null,
     ],
     onStepFinish: (step) => {
@@ -1391,7 +1405,7 @@ async function generateWithAgent(
     },
   });
   assert(result !== null, "model generation must return a result");
-  assert(MAX_ACTIONS_PER_STEP > 0, "step action budget must be positive");
+  assert(agentStepLimit(ctx.maxSteps) <= MAX_AGENT_STEP_LIMIT, "agent step cap bounded");
   return result.text || finalText;
 }
 
