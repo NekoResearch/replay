@@ -44,6 +44,7 @@ import {
   type Role,
   type SoftwareModel,
   type State,
+  type SymbolObservation,
   type Transition,
   type View,
   type WhiteBoxEvidence,
@@ -1656,4 +1657,33 @@ export function profileExtractors(
   }
   assert(Object.keys(merged).length <= 128, "profile extractors bounded");
   return merged;
+}
+
+
+export interface TraceDerivationInput {
+  readonly model: SoftwareModel;
+  readonly arm: DiscoveryArm;
+  readonly profile: InvariantProfile;
+  readonly profileHash: string | null;
+  readonly observations: readonly SymbolObservation[];
+  readonly templates?: ReadonlyMap<string, InvariantTemplate>;
+}
+
+export function deriveTraceInvariants(input: TraceDerivationInput): Invariant[] {
+  assert(input.model.version === 1, "trace derivation needs a model");
+  assert(input.observations.length <= MAX_OBSERVATIONS, "trace derivation observations bounded");
+  const candidates = traceInvariants({
+    model: input.model,
+    arm: input.arm,
+    brief: "",
+    instruction: "",
+    profile: input.profile,
+    profileHash: input.profileHash,
+    observations: input.observations,
+    templates: input.templates,
+  });
+  const visible = filterInvariantsForArm(candidates, input.arm);
+  assert(visible.length <= MAX_TRACE_REGULARITIES, "trace invariant result bounded");
+  assert(visible.every((invariant) => invariant.provenance === "trace"), "trace provenance");
+  return visible;
 }

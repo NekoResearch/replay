@@ -29,9 +29,17 @@ import {
 import {
   renderBoundaryGuidance,
   renderInvariantTasks,
+  renderOnlineEvaluationNotice,
+  renderProbePlan,
 } from "../core/invariants/render.ts";
 import type { Invariant } from "../core/invariants/invariant.ts";
-import type { SoftwareModel } from "../core/invariants/model.ts";
+import type { SoftwareModel, SymbolObservation } from "../core/invariants/model.ts";
+import type { ProbeTask } from "../core/invariants/probe.ts";
+import {
+  evaluateInvariants,
+  evaluationSymbolSummary,
+  type InvariantEvaluationResult,
+} from "../core/invariants/eval.ts";
 import {
   directionPromptLines,
   type DirectionBudget,
@@ -106,6 +114,8 @@ export interface AgentResult extends AgentFinish {
   readonly stateGraph: StateGraphSnapshot;
   readonly discoveryPrepass: DiscoveryPrepass | null;
   readonly discoveryPlan: DiscoveryPlan | null;
+  readonly observations: readonly SymbolObservation[];
+  readonly invariantEvaluations: readonly InvariantEvaluationResult[];
 }
 
 export interface AgentCheckpoint {
@@ -151,6 +161,7 @@ export interface AgentContext {
   readonly invariantProfileHash?: string | null;
   readonly targetModel?: SoftwareModel;
   readonly targetInvariants?: readonly Invariant[];
+  readonly targetProbes?: readonly ProbeTask[];
   readonly arm?: DiscoveryArm;
   readonly direction?: PlannedDirection | null;
   readonly state: AgentStateStore;
@@ -175,6 +186,7 @@ const MAX_NON_BROWSER_STEPS = 16;
 const STUCK_WARNING_THRESHOLD = 2;
 const FINISH_RESERVE_ACTIONS = 2;
 const MAX_AGENT_TURNS = 4;
+const MAX_ONLINE_OBSERVATIONS = 500;
 const CONTINUE_PROMPT =
   "Continue testing with a tool call now. Do not reply with plain text only; " +
   "call finish when the session is done.";
@@ -394,6 +406,8 @@ function systemPrompt(
     "- Users may give only a high-level goal; you own the verification.",
     "- Use the target-derived invariants shown in the prompt and test each applicable flow.",
     "- Call propose_finding with a deterministic oracle matching the failure after fresh replay.",
+    "- Browser tool results include automatic ONLINE INVARIANT CHECK notices; treat FALSIFIED " +
+      "invariants as failure signals and verify or propose them.",
     "- The oracle must check observed state, shell stdout/exit, HTTP status or a browser " +
       "detector; do not use subjective prose as the oracle.",
     "- Finish status is advisory. The referee reproduces candidates from fresh state and " +
@@ -469,6 +483,9 @@ function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass |
         }),
         ...renderBoundaryGuidance(ctx.targetInvariants),
       ];
+  const probeLines = ctx.targetProbes === undefined || ctx.targetProbes.length === 0
+    ? []
+    : ["", ...renderProbePlan(ctx.targetProbes)];
   const targetLines: string[] = [];
   if (ctx.targetName !== null && ctx.targetName.length > 0) {
     targetLines.push(`Target: ${ctx.targetName}`);
@@ -498,6 +515,7 @@ function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass |
     "",
     "Instruction:",
     ctx.instruction,
+    ...probeLines,
     ...discoveryLines,
     ...targetInvariantLines,
     "",
@@ -546,6 +564,9 @@ function buildResumePrompt(
     "",
     `Budget used: ${actions}/${ctx.maxSteps}. Remaining actions: ${remaining}.`,
     ...shellLine,
+    ...(ctx.targetProbes === undefined || ctx.targetProbes.length === 0
+      ? []
+      : ["", ...renderProbePlan(ctx.targetProbes).slice(0, 14)]),
     "Call finish when done or blocked.",
   ].join("\n");
   assert(prompt.length > 0, "resume prompt must not be empty");
@@ -983,6 +1004,10 @@ interface RunState {
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
   readonly discoveryPrepass: DiscoveryPrepass | null;
+  readonly targetInvariants: readonly Invariant[];
+  readonly targetProbes: readonly ProbeTask[];
+  readonly observations: SymbolObservation[];
+  readonly onlineEvaluations: Map<string, InvariantEvaluationResult>;
   discoveryPlan: DiscoveryPlan | null;
   lastSnapshot: BrowserSnapshot | null;
   stuckCount: number;
@@ -1226,6 +1251,82 @@ function updateBrowserProgress(
   }
 }
 
+function detectorKindsFor(browser: BrowserCapability): string[] {
+  assert(browser !== null && typeof browser === "object", "browser capability required");
+  const detectors = browser.detectors();
+  const kinds: string[] = [];
+  if (detectors.pageErrors.length > 0) kinds.push("page_error");
+  if (detectors.consoleErrors.length > 0) kinds.push("console_error");
+  if (detectors.httpErrors.length > 0) kinds.push("http_5xx");
+  if (detectors.requestFailures.length > 0) kinds.push("request_failure");
+  assert(kinds.length <= 4, "detector kind list must stay bounded");
+  return kinds;
+}
+
+function observationForSnapshot(
+  state: RunState,
+  snapshot: BrowserSnapshot,
+): SymbolObservation {
+  assert(snapshot.url.length > 0, "observed snapshot needs URL");
+  const symbols = { ...(snapshot.symbols ?? {}) };
+  assert(Object.keys(symbols).length <= 500, "observed symbols must stay bounded");
+  const observation: SymbolObservation = {
+    url: snapshot.url,
+    title: snapshot.title,
+    viewport: snapshot.viewport ?? null,
+    stateId: state.graph.currentStateId,
+    roleId: null,
+    symbols,
+    layoutWarnings: [...(snapshot.layout ?? [])].slice(0, 24),
+    detectorKinds: detectorKindsFor(state.ctx.browser),
+  };
+  return observation;
+}
+
+function evaluatedProbeCount(state: RunState): number {
+  assert(state.targetProbes.length <= 128, "target probe list bounded");
+  const count = state.targetProbes.filter((task) =>
+    state.onlineEvaluations.has(task.invariantId)
+  ).length;
+  assert(count <= state.targetProbes.length, "evaluated probes cannot exceed plan");
+  return count;
+}
+
+function evaluateOnlineInvariants(
+  state: RunState,
+  snapshot: BrowserSnapshot | null,
+): readonly InvariantEvaluationResult[] {
+  if (state.targetInvariants.length === 0) return [];
+  const source = snapshot ?? state.lastSnapshot;
+  if (source === null) return [];
+  state.observations.push(observationForSnapshot(state, source));
+  if (state.observations.length > MAX_ONLINE_OBSERVATIONS) state.observations.shift();
+  const evaluations = evaluateInvariants(state.targetInvariants, {
+    observations: state.observations,
+  });
+  const changed: InvariantEvaluationResult[] = [];
+  for (const result of evaluations) {
+    const previous = state.onlineEvaluations.get(result.invariantId);
+    if (previous?.status !== result.status) changed.push(result);
+    state.onlineEvaluations.set(result.invariantId, result);
+  }
+  if (changed.length > 0) {
+    state.ctx.onEvent("invariant_evaluation", {
+      summary: evaluationSymbolSummary(evaluations),
+      changed: changed.slice(0, 12).map((result) => ({
+        invariantId: result.invariantId,
+        status: result.status,
+        reason: result.reason.slice(0, 160),
+      })),
+      observations: state.observations.length,
+      probesTotal: state.targetProbes.length,
+      probesEvaluated: evaluatedProbeCount(state),
+    });
+  }
+  assert(state.observations.length <= MAX_ONLINE_OBSERVATIONS, "observation trace bounded");
+  return evaluations;
+}
+
 function createBrowserTool(
   state: RunState,
   name: (typeof BROWSER_TOOLS)[number],
@@ -1278,11 +1379,15 @@ function createBrowserTool(
         outcome.screenshot === null ? [] : [outcome.screenshot],
         outcome.ok,
       );
+      const onlineEvaluations = evaluateOnlineInvariants(state, state.lastSnapshot);
       saveCheckpoint(state);
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
-      const tail = `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]` +
+      const onlineNotice = renderOnlineEvaluationNotice(onlineEvaluations).join("\n");
+      const onlineText = onlineNotice.length === 0 ? "" : `\n\n${onlineNotice}`;
+      const tail = onlineText +
+        `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]` +
         finishReserveNotice(state) + loopNotice(state);
-      assert(tail.length <= 2_000, "browser tool notices must stay bounded");
+      assert(tail.length <= 3_600, "browser tool notices must stay bounded");
       const body = truncate(
         formatCompactObservation(outcome, state),
         MAX_TOOL_OUTPUT_CHARS - tail.length,
@@ -1946,6 +2051,14 @@ function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult 
     stateGraph,
     discoveryPrepass: state.discoveryPrepass,
     discoveryPlan: state.discoveryPlan,
+    observations: state.observations.map((observation) => ({
+      ...observation,
+      symbols: { ...observation.symbols },
+      layoutWarnings: [...observation.layoutWarnings],
+      detectorKinds: [...observation.detectorKinds],
+    })),
+    invariantEvaluations: [...state.onlineEvaluations.values()]
+      .sort((left, right) => left.invariantId.localeCompare(right.invariantId)),
   };
 }
 
@@ -1974,6 +2087,8 @@ function resumedAgentResult(
     stateGraph: graph,
     discoveryPrepass,
     discoveryPlan: checkpoint.discoveryPlan,
+    observations: [],
+    invariantEvaluations: [],
   };
 }
 
@@ -2014,6 +2129,10 @@ function buildRunState(
     messages,
     ctx,
     discoveryPrepass,
+    targetInvariants: ctx.targetInvariants ?? discoveryPrepass?.invariants ?? [],
+    targetProbes: ctx.targetProbes ?? [],
+    observations: [],
+    onlineEvaluations: new Map(),
     discoveryPlan: checkpoint?.discoveryPlan ?? null,
     lastSnapshot: ctx.initialSnapshot,
     stuckCount: checkpoint?.stuckCount ?? 0,
@@ -2075,6 +2194,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   }
   const messages = initialMessages(checkpoint, ctx, discoveryPrepass);
   const runState = buildRunState(checkpoint, messages, ctx, discoveryPrepass);
+  evaluateOnlineInvariants(runState, runState.lastSnapshot);
   const tools = createTools(runState);
   const model = ctx.languageModel ?? createLanguageModel(ctx.model, ctx.sessionId);
   const controller = new AbortController();

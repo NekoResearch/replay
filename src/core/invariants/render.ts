@@ -5,6 +5,8 @@ import {
   type InvariantProfile,
 } from "./profile.ts";
 import type { Invariant } from "./invariant.ts";
+import type { ProbeTask } from "./probe.ts";
+import type { InvariantEvaluationResult } from "./eval.ts";
 import { isSourceDerived } from "./policy.ts";
 import type { DiscoveryArm } from "../arms.ts";
 
@@ -174,4 +176,68 @@ export function renderInvariantCoverageSummary(invariants: readonly Invariant[])
     `quarantined=${counts.quarantined}`;
   assert(text.length <= 300, "coverage summary must be bounded");
   return text;
+}
+
+
+const PROBE_RENDER_MAX = 12;
+const PROBE_RENDER_CHARS_MAX = 4_000;
+
+function probeTaskLines(task: ProbeTask): string[] {
+  assert(task.id.length > 0 && task.invariantId.length > 0, "probe task needs identity");
+  const probe = task.probe;
+  const navigate = probe.navigate === null ? "" : ` Navigate: ${probe.navigate}.`;
+  const actions = probe.actions.slice(0, 6).map((action) => action.kind).join(", ");
+  const actionText = actions.length > 0 ? ` Actions: ${actions}.` : "";
+  const lines = [
+    `- [${task.id}] ${task.title} (invariant ${task.invariantId}, ${task.kind}, ` +
+      `priority ${task.priority})`,
+    `  Probe: ${probe.strategy}${navigate}${actionText}`,
+  ];
+  assert(lines.join("\n").length <= 600, "probe task render must be bounded");
+  return lines;
+}
+
+export function renderProbePlan(probes: readonly ProbeTask[]): string[] {
+  assert(Array.isArray(probes), "probe render needs an array");
+  assert(probes.length <= 128, "probe render input must be bounded");
+  const lines = [
+    "Probe plan (execute high-priority probes first; check online invariant results after " +
+      "every action):",
+  ];
+  let chars = lines[0]?.length ?? 0;
+  let rendered = 0;
+  const ordered = [...probes].sort((left, right) =>
+    right.priority - left.priority || left.id.localeCompare(right.id)
+  );
+  for (const task of ordered) {
+    if (rendered >= PROBE_RENDER_MAX) break;
+    const block = probeTaskLines(task);
+    const size = block.reduce((sum, line) => sum + line.length + 1, 0);
+    if (chars + size > PROBE_RENDER_CHARS_MAX) break;
+    lines.push(...block);
+    chars += size;
+    rendered += 1;
+  }
+  assert(rendered <= PROBE_RENDER_MAX, "rendered probe tasks bounded");
+  assert(lines.join("\n").length <= PROBE_RENDER_CHARS_MAX, "probe plan text bounded");
+  return lines;
+}
+
+export function renderOnlineEvaluationNotice(
+  evaluations: readonly InvariantEvaluationResult[],
+): string[] {
+  assert(evaluations.length <= 256, "online evaluation set must be bounded");
+  const falsified = evaluations.filter((result) => result.status === "falsified")
+    .slice(0, 6);
+  if (falsified.length === 0) return [];
+  const held = evaluations.filter((result) => result.status === "held").length;
+  const lines = [
+    `ONLINE INVARIANT CHECK: ${held} held, ${falsified.length} falsified.`,
+  ];
+  for (const result of falsified) {
+    lines.push(`- FALSIFIED [${result.invariantId}]: ${result.reason.slice(0, 180)}`);
+  }
+  const text = lines.join("\n");
+  assert(text.length > 0 && text.length <= 1_600, "online notice must stay bounded");
+  return lines;
 }

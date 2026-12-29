@@ -50,7 +50,7 @@ export interface ProbePlanOptions {
 
 function statusCovers(status: InvariantValidationStatus): boolean {
   assert(status.length > 0, "coverage status must exist");
-  return status === "held";
+  return status === "held" || status === "falsified";
 }
 
 function cellFor(

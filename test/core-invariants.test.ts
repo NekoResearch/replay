@@ -45,6 +45,7 @@ import {
   provenancePolicy,
 } from "../src/core/invariants/policy.ts";
 import { validateInvariants } from "../src/core/invariants/validation.ts";
+import type { ProbeTask } from "../src/core/invariants/probe.ts";
 import { buildCoverageMatrix, planProbes } from "../src/core/invariants/probe.ts";
 import {
   evaluateInvariant,
@@ -54,6 +55,8 @@ import {
 import {
   renderBoundaryGuidance,
   renderInvariantTasks,
+  renderOnlineEvaluationNotice,
+  renderProbePlan,
   renderResponsivePromptLinesForViewports,
 } from "../src/core/invariants/render.ts";
 import {
@@ -86,7 +89,9 @@ import { SessionStore } from "../src/server/store.ts";
 import { StateGraph } from "../src/verifier/state-graph.ts";
 import { modelWithStateGraph } from "../src/verifier/state-graph-model.ts";
 import {
+  applyRuntimeInvariants,
   buildSessionInvariants,
+  finalizeInvariants,
   profileStamp,
   writeInvariantArtifacts,
 } from "../src/server/invariant-session.ts";
@@ -641,6 +646,125 @@ describe("validation, probes, evaluation and rendering", () => {
   });
 });
 
+describe("online invariant feedback and probe rendering", () => {
+  test("allows falsified invariants to confirm and counts them as covered", () => {
+    const falsified = manualInvariant({
+      id: "contract.falsified",
+      validationStatus: "falsified",
+      appliesWhen: {
+        allCapabilities: ["domain.entity.cart"],
+        anyCapabilities: [],
+        noneCapabilities: [],
+        requiredSymbols: [],
+        responsive: null,
+      },
+    });
+    const decision = findingPolicyForInvariant(falsified, "black-box");
+    expect(decision.allowed).toBe(true);
+    expect(decision.requiresFreshConfirmation).toBe(true);
+    const result = deriveFor();
+    const matrix = buildCoverageMatrix(result.model, [falsified]);
+    const cell = matrix.cells.find((item) => item.key === "capability:domain.entity.cart");
+    expect(cell?.covered).toBe(true);
+    expect(matrix.coveredCount).toBeGreaterThan(0);
+  });
+
+  test("renders probe plans and online falsification notices within bounds", () => {
+    const result = deriveFor();
+    const probes = planProbes(result.model, result.validated.accepted, { maxProbes: 4 });
+    const plan = renderProbePlan(probes).join("\n");
+    expect(plan).toContain("Probe plan");
+    expect(plan).toContain(probes[0]?.id ?? "");
+    expect(plan.length).toBeLessThanOrEqual(4_000);
+    const notice = renderOnlineEvaluationNotice([{
+      invariantId: "contract.falsified",
+      status: "falsified",
+      reason: "cart.total did not equal rows",
+      failedIndex: null,
+      symbolsUsed: ["cart.total"],
+    }]).join("\n");
+    expect(notice).toContain("ONLINE INVARIANT CHECK");
+    expect(notice).toContain("contract.falsified");
+    expect(renderOnlineEvaluationNotice([{
+      invariantId: "contract.held",
+      status: "held",
+      reason: "expression evaluated to true",
+      failedIndex: null,
+      symbolsUsed: [],
+    }])).toEqual([]);
+  });
+
+  test("merges runtime evaluations, trace inference and confirmed findings", () => {
+    const profile = contractProfile();
+    const binding = {
+      id: profile.id,
+      revision: profile.revision,
+      hash: hashInvariantProfile(profile),
+      config: profile,
+      source: "file" as const,
+    };
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, {
+      id: profile.id,
+      revision: profile.revision,
+      hash: binding.hash,
+    });
+    const candidate = manualInvariant({
+      id: "contract.cart-total-matches-items",
+      validationStatus: "planned",
+    });
+    const observations = [
+      observationFromSymbols({ stable: 7, cart: { total: 10, rows: [] } }),
+      observationFromSymbols({ stable: 7, cart: { total: 11, rows: [] } }),
+      observationFromSymbols({ stable: 7, cart: { total: 12, rows: [] } }),
+    ];
+    const feedback = applyRuntimeInvariants({
+      model,
+      arm: "black-box",
+      binding,
+      invariants: [candidate],
+      evaluations: [{
+        invariantId: "contract.cart-total-matches-items",
+        status: "falsified",
+        reason: "expression evaluated to false",
+        failedIndex: null,
+        symbolsUsed: ["cart.total"],
+      }],
+      observations,
+    });
+    expect(feedback.appliedEvaluations).toBe(1);
+    expect(feedback.invariants[0]?.validationStatus).toBe("falsified");
+    expect(feedback.addedTrace).toBeGreaterThan(0);
+    expect(feedback.invariants.some((item) => item.provenance === "trace")).toBe(true);
+    const finalized = finalizeInvariants(feedback.invariants, [{
+      id: "cand-01",
+      invariantId: "contract.cart-total-matches-items",
+    }], {
+      version: 1,
+      mode: "ad-hoc",
+      verdict: "failed",
+      summary: "confirmed",
+      claims: [],
+      candidates: [{
+        candidateId: "cand-01",
+        title: "Cart mismatch",
+        severity: "major",
+        outcome: "confirmed",
+        attempts: 2,
+        reproduced: 2,
+        deterministic: true,
+        reason: "matched both replays",
+      }],
+      confirmedFindings: 1,
+      quarantinedFindings: 0,
+      detectorIssues: 0,
+      coverageMet: false,
+      budgetExhausted: false,
+      runtimeBlocked: false,
+    });
+    expect(finalized[0]?.validationStatus).toBe("falsified");
+  });
+});
+
 describe("observer extraction and custom oracle integration", () => {
   test("extracts network, JSON pointer and header symbols from cached responses", () => {
     const records: NetworkResponseRecord[] = [];
@@ -788,7 +912,16 @@ describe("observer extraction and custom oracle integration", () => {
     expect(profileStamp(binding)).toMatchObject({ id: "shop", revision: "r3" });
     const dir = join(tempRoot, "session-artifacts");
     mkdirSync(dir, { recursive: true });
-    writeInvariantArtifacts(dir, record, context, "black-box", context.invariants);
+    writeInvariantArtifacts(dir, record, context, "black-box", context.invariants, {
+      observations: 2,
+      evaluations: [{
+        invariantId: "contract.cart-total-matches-items",
+        status: "held",
+        reason: "expression evaluated to true",
+        failedIndex: null,
+        symbolsUsed: ["cart"],
+      }],
+    });
     const modelArtifact = JSON.parse(readFileSync(join(dir, "model.json"), "utf8"));
     const invariantArtifact = JSON.parse(readFileSync(join(dir, "invariants.json"), "utf8"));
     expect(modelArtifact.profile.hash).toBe(binding.hash);
@@ -796,6 +929,8 @@ describe("observer extraction and custom oracle integration", () => {
     expect(invariantArtifact.arm).toBe("black-box");
     expect(invariantArtifact.invariants.length).toBe(context.invariants.length);
     expect(invariantArtifact.probes.length).toBeGreaterThan(0);
+    expect(invariantArtifact.runtime.observations).toBe(2);
+    expect(invariantArtifact.runtime.evaluations.held).toBe(1);
     expect(invariantArtifact.invariants.every((item: { readonly provenance: string }) =>
       item.provenance !== "source" && item.provenance !== "diff"
     )).toBe(true);
@@ -918,9 +1053,15 @@ function liveCartModel(prompts: string[]): MockLanguageModelV4 {
       priority: 1,
     }] }),
   };
-  const findingCall = {
+  const snapshotCall = {
     type: "tool-call" as const,
     toolCallId: "call-2",
+    toolName: "snapshot",
+    input: "{}",
+  };
+  const findingCall = {
+    type: "tool-call" as const,
+    toolCallId: "call-3",
     toolName: "propose_finding",
     input: JSON.stringify({
       title: "Cart total does not match lines",
@@ -938,7 +1079,7 @@ function liveCartModel(prompts: string[]): MockLanguageModelV4 {
   };
   const finishCall = {
     type: "tool-call" as const,
-    toolCallId: "call-3",
+    toolCallId: "call-4",
     toolName: "finish",
     input: JSON.stringify({ status: "failed", summary: "Cart mismatch", findings: [] }),
   };
@@ -946,7 +1087,8 @@ function liveCartModel(prompts: string[]): MockLanguageModelV4 {
     doGenerate: async (options) => {
       prompts.push(JSON.stringify(options.prompt));
       const content = prompts.length === 1 ? [planCall] :
-        prompts.length === 2 ? [findingCall] : [finishCall];
+        prompts.length === 2 ? [snapshotCall] :
+          prompts.length === 3 ? [findingCall] : [finishCall];
       return {
         content,
         finishReason: { unified: "tool-calls" as const, raw: undefined },
@@ -975,7 +1117,19 @@ describe("live replay browser integration", () => {
       symbolExtractors: profileExtractors(profile),
       onLog: () => {},
     });
+    const probes: ProbeTask[] = [{
+      id: "probe.contract.cart-total-matches-items",
+      invariantId: "contract.cart-total-matches-items",
+      title: "Cart total matches rows",
+      kind: "contract",
+      priority: 10,
+      rationale: "user contract",
+      probe: makeProbe({ strategy: "Read the cart total and rows", navigate: "/cart" }),
+      cost: { actions: 2, tokens: 200 },
+      coverageKeys: [],
+    }];
     const prompts: string[] = [];
+    const events: Array<{ readonly type: string }> = [];
     try {
       const snapshot = await browser.launch();
       expect(snapshot.symbols?.["cart.total"]).toBe(999);
@@ -998,14 +1152,24 @@ describe("live replay browser integration", () => {
         arm: "black-box",
         invariantProfile: profile,
         invariantProfileHash: hashInvariantProfile(profile),
+        targetProbes: probes,
         state: { load: () => null, save: () => {} },
-        onEvent: () => {},
+        onEvent: (type) => events.push({ type }),
       });
       expect(result.candidates.length).toBe(1);
       expect(result.candidates[0]?.invariantId).toBe("contract.cart-total-matches-items");
       expect(result.candidates[0]?.oracle.kind).toBe("invariant_expression");
       expect(prompts[0]).toContain("contract.cart-total-matches-items");
       expect(prompts[0]).toContain("Target-derived invariants");
+      expect(prompts[0]).toContain("Probe plan");
+      expect(prompts[0]).toContain("probe.contract.cart-total-matches-items");
+      expect(prompts.some((prompt) => prompt.includes("ONLINE INVARIANT CHECK"))).toBe(true);
+      expect(events.some((event) => event.type === "invariant_evaluation")).toBe(true);
+      expect(result.observations.length).toBeGreaterThan(0);
+      expect(result.invariantEvaluations.some((evaluation) =>
+        evaluation.invariantId === "contract.cart-total-matches-items" &&
+        evaluation.status === "falsified"
+      )).toBe(true);
       expect(defaultProfile().id).toBe("default");
     } finally {
       await browser.close().catch(() => undefined);

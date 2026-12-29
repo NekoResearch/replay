@@ -79,6 +79,7 @@ import {
 } from "../core/invariants/probe.ts";
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import {
+  applyRuntimeInvariants,
   buildSessionInvariants,
   finalizeInvariants,
   profileStamp,
@@ -1979,6 +1980,7 @@ export class SessionManager {
         invariantProfileHash: invariantBinding.hash,
         targetModel: invariantContext.model,
         targetInvariants: invariantContext.invariants,
+        targetProbes: invariantContext.probes,
         direction,
         state: {
           load: () => this.store.readAgentState(id),
@@ -1990,6 +1992,20 @@ export class SessionManager {
         ...invariantContext,
         model: modelWithStateGraph(invariantContext.model, result.stateGraph),
       };
+      const runtimeFeedback = applyRuntimeInvariants({
+        model: finalInvariantContext.model,
+        arm: direction.arm,
+        binding: invariantBinding,
+        invariants: invariantContext.invariants,
+        evaluations: result.invariantEvaluations,
+        observations: result.observations,
+      });
+      emit("invariant_runtime", {
+        evaluations: result.invariantEvaluations.length,
+        observations: result.observations.length,
+        applied: runtimeFeedback.appliedEvaluations,
+        traceInvariants: runtimeFeedback.addedTrace,
+      });
       const statesText = `${JSON.stringify(result.stateGraph, null, 2)}\n`;
       assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
@@ -2052,7 +2068,7 @@ export class SessionManager {
           scenario: result.scenario,
           scenarioOverflow: result.scenarioOverflow,
           candidates: result.candidates,
-          invariants: invariantContext.invariants,
+          invariants: runtimeFeedback.invariants,
           arm: direction.arm,
           symbolExtractors,
           legacyFindings: result.findings,
@@ -2086,7 +2102,7 @@ export class SessionManager {
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
       const finalInvariants = finalizeInvariants(
-        invariantContext.invariants,
+        runtimeFeedback.invariants,
         result.candidates,
         referee.report,
       );
@@ -2096,6 +2112,10 @@ export class SessionManager {
         finalInvariantContext,
         direction.arm,
         finalInvariants,
+        {
+          observations: result.observations.length,
+          evaluations: result.invariantEvaluations,
+        },
       );
       if (record.targetRoot !== null && referee.findings.length > 0) {
         try {

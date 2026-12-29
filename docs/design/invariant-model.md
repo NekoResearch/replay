@@ -787,8 +787,17 @@ The design is implemented in the following modules and adapters.
 - `src/server/manager.ts` builds the per-session software model and invariants,
   records the profile id, revision and hash, writes `model.json` and
   `invariants.json`, extends `coverage.json` with the invariant coverage
-  matrix, and passes the same invariants and symbol extractors to the agent and
-  referee.
+  matrix, and passes the same invariants, probe plan and symbol extractors to
+  the agent and referee. After the agent run it applies online invariant
+  evaluations, infers trace hypotheses from real runtime observations, merges
+  state graph states and transitions, updates coverage from exercised and
+  falsified invariants, and records runtime evaluation summaries in
+  `invariants.json`.
+- The agent receives the prioritized probe plan, renders it in the initial and
+  resume prompts, evaluates all target invariants after every browser action
+  and at the initial state, emits bounded `invariant_evaluation` events,
+  includes falsified invariant notices in browser tool results, and returns
+  the bounded observation trace and latest evaluations to the session runner.
 - `src/verifier/oracle.ts` adds the typed `invariant_expression` oracle so
   custom profile contracts execute against extracted symbols during immediate
   checks and fresh referee replays.

@@ -6,15 +6,24 @@ import {
   buildBlackBoxModel,
   buildWhiteBoxModel,
   deriveInvariantCandidates,
+  deriveTraceInvariants,
   type SourceClaim,
 } from "../core/invariants/derivation.ts";
 import type { Invariant } from "../core/invariants/invariant.ts";
+import {
+  evaluationSymbolSummary,
+  type InvariantEvaluationResult,
+} from "../core/invariants/eval.ts";
 import {
   planProbesForProfile,
   type ProbeTask,
 } from "../core/invariants/probe.ts";
 import { validateInvariants } from "../core/invariants/validation.ts";
-import type { BlackBoxEvidence, SoftwareModel } from "../core/invariants/model.ts";
+import type {
+  BlackBoxEvidence,
+  SoftwareModel,
+  SymbolObservation,
+} from "../core/invariants/model.ts";
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import { renderInvariantCoverageSummary } from "../core/invariants/render.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
@@ -119,12 +128,76 @@ export function buildSessionInvariants(args: {
   return context;
 }
 
+export interface RuntimeInvariantFeedback {
+  readonly invariants: Invariant[];
+  readonly addedTrace: number;
+  readonly appliedEvaluations: number;
+}
+
+export function applyRuntimeInvariants(args: {
+  readonly model: SoftwareModel;
+  readonly arm: DiscoveryArm;
+  readonly binding: InvariantProfileBinding;
+  readonly invariants: readonly Invariant[];
+  readonly evaluations: readonly InvariantEvaluationResult[];
+  readonly observations: readonly SymbolObservation[];
+}): RuntimeInvariantFeedback {
+  assert(args.model.version === 1, "runtime feedback needs a model");
+  assert(args.invariants.length <= 256, "runtime feedback invariants bounded");
+  assert(args.evaluations.length <= 256, "runtime feedback evaluations bounded");
+  assert(args.observations.length <= 500, "runtime feedback observations bounded");
+  const evaluationById = new Map(args.evaluations.map((item) => [item.invariantId, item]));
+  let appliedEvaluations = 0;
+  const updated = args.invariants.map((invariant) => {
+    const evaluation = evaluationById.get(invariant.id);
+    if (evaluation === undefined) return invariant;
+    if (evaluation.status === "falsified" && invariant.validationStatus !== "falsified") {
+      appliedEvaluations += 1;
+      return { ...invariant, validationStatus: "falsified" as const };
+    }
+    if (evaluation.status === "held" && invariant.validationStatus !== "falsified" &&
+      invariant.validationStatus !== "held") {
+      appliedEvaluations += 1;
+      return { ...invariant, validationStatus: "held" as const };
+    }
+    return invariant;
+  });
+  const traceCandidates = deriveTraceInvariants({
+    model: args.model,
+    arm: args.arm,
+    profile: args.binding.config,
+    profileHash: args.binding.hash,
+    observations: args.observations,
+  });
+  const validatedTrace = traceCandidates.length === 0
+    ? []
+    : validateInvariants(traceCandidates, { model: args.model, arm: args.arm }).accepted;
+  const existing = new Set(updated.map((invariant) => invariant.id));
+  let addedTrace = 0;
+  for (const candidate of validatedTrace) {
+    if (updated.length >= 256) break;
+    if (existing.has(candidate.id)) continue;
+    updated.push({ ...candidate, validationStatus: "planned" });
+    existing.add(candidate.id);
+    addedTrace += 1;
+  }
+  assert(updated.length <= 256, "updated invariants must stay bounded");
+  assert(addedTrace <= traceCandidates.length, "trace additions cannot exceed candidates");
+  return { invariants: updated, addedTrace, appliedEvaluations };
+}
+
+export interface InvariantRuntimeArtifact {
+  readonly observations: number;
+  readonly evaluations: readonly InvariantEvaluationResult[];
+}
+
 export function writeInvariantArtifacts(
   artifactsDir: string,
   record: SessionRecord,
   context: SessionInvariantContext,
   arm: DiscoveryArm,
   invariants: readonly Invariant[],
+  runtime?: InvariantRuntimeArtifact,
 ): void {
   assert(artifactsDir.length > 0, "invariant artifacts need directory");
   const modelPayload = `${JSON.stringify({
@@ -144,6 +217,25 @@ export function writeInvariantArtifacts(
     skipped: context.skipped,
     probes: context.probes,
     coverageSummary: renderInvariantCoverageSummary(invariants),
+    runtime: runtime === undefined
+      ? null
+      : {
+        observations: runtime.observations,
+        evaluations: evaluationSymbolSummary(runtime.evaluations),
+        probes: {
+          total: context.probes.length,
+          evaluated: context.probes.filter((task) =>
+            runtime.evaluations.some((result) => result.invariantId === task.invariantId)
+          ).length,
+        },
+        falsified: runtime.evaluations
+          .filter((result) => result.status === "falsified")
+          .slice(0, 12)
+          .map((result) => ({
+            invariantId: result.invariantId,
+            reason: result.reason.slice(0, 200),
+          })),
+      },
   }, null, 2)}\n`;
   assert(modelPayload.length <= MAX_INVARIANT_ARTIFACT_CHARS, "model artifact bounded");
   assert(invariantsPayload.length <= MAX_INVARIANT_ARTIFACT_CHARS, "invariants artifact bounded");
@@ -170,10 +262,11 @@ export function finalizeInvariants(
   }
   return invariants.map((invariant) => {
     if (confirmedInvariantIds.has(invariant.id)) {
-      return { ...invariant, validationStatus: "held" };
+      return { ...invariant, validationStatus: "falsified" as const };
     }
-    if (quarantinedInvariantIds.has(invariant.id) && invariant.validationStatus !== "held") {
-      return { ...invariant, validationStatus: "quarantined" };
+    if (quarantinedInvariantIds.has(invariant.id) &&
+      invariant.validationStatus !== "held" && invariant.validationStatus !== "falsified") {
+      return { ...invariant, validationStatus: "quarantined" as const };
     }
     return invariant;
   });

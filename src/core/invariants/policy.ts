@@ -243,12 +243,18 @@ export function findingPolicyForInvariant(
       reason: `invariant ${invariant.id} provenance is not admissible for ${arm}`,
     };
   }
-  if (invariant.validationStatus === "falsified" ||
-    invariant.validationStatus === "quarantined") {
+  if (invariant.validationStatus === "quarantined") {
     return {
       allowed: false,
       requiresFreshConfirmation: false,
-      reason: `invariant ${invariant.id} is ${invariant.validationStatus}`,
+      reason: `invariant ${invariant.id} is quarantined`,
+    };
+  }
+  if (invariant.validationStatus === "falsified") {
+    return {
+      allowed: true,
+      requiresFreshConfirmation: true,
+      reason: "falsified invariant requires fresh confirmation",
     };
   }
   const policy = provenancePolicy(invariant.provenance);
