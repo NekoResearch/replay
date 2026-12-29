@@ -1880,6 +1880,14 @@ describe("observer extraction and custom oracle integration", () => {
       elements: [{ ref: "e1", role: "button", label: "Save", detail: "" }],
       text: "Ready",
     })).toEqual({ "page.ready": true, "page.loading": false, "page.content": true });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "status", label: "Saved", detail: "" }],
+      text: "",
+    })).toEqual({ "page.ready": true, "page.loading": false, "page.content": true });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "alert", label: "Loading...", detail: "" }],
+      text: "",
+    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": false });
   });
 
   test("extracts network, JSON pointer and header symbols from cached responses", () => {
@@ -2520,6 +2528,27 @@ async function runLiveCartAgent(
   });
 }
 
+function progressbarSnapshotBody(path: string): string {
+  const progressbars = Array.from({ length: 95 }, (_, index) =>
+    `<div role="progressbar" aria-label="Loading ${index}"></div>`
+  ).join("");
+  const nested = "<div>".repeat(12) +
+    "<div role=\"progressbar\" aria-label=\"Loading\"></div>" + "</div>".repeat(12);
+  if (path === "/hidden") {
+    return "<main>Ready content</main><div style=\"display:none\">" +
+      "<div role=\"progressbar\" aria-label=\"Loading\"></div></div>";
+  }
+  if (path === "/deep") {
+    return `<main>Ready content</main><div style="display:none">${nested}</div>`;
+  }
+  if (path === "/many") return progressbars + "<button>Save</button>";
+  if (path === "/buttons") {
+    return Array.from({ length: 85 }, (_, index) => `<button>B${index}</button>`).join("");
+  }
+  if (path === "/busy") return "<div aria-busy=\"true\">Fetching data...</div>";
+  return "<div role=\"progressbar\" aria-label=\"Loading\"></div>";
+}
+
 describe("live replay browser integration", () => {
   test.skipIf(!chromiumStatus().installed)(
     "extracts custom symbols, evaluates contracts and records expression oracles",
@@ -2591,18 +2620,7 @@ describe("live replay browser integration", () => {
         hostname: "127.0.0.1",
         fetch(request) {
           const path = new URL(request.url).pathname;
-          const progressbars = Array.from({ length: 95 }, (_, index) =>
-            `<div role="progressbar" aria-label="Loading ${index}"></div>`
-          ).join("");
-          const body = path === "/hidden"
-            ? "<main>Ready content</main><div style=\"display:none\">" +
-              "<div role=\"progressbar\" aria-label=\"Loading\"></div></div>"
-            : path === "/many"
-              ? progressbars + "<button>Save</button>"
-              : path === "/busy"
-                ? "<div aria-busy=\"true\">Fetching data...</div>"
-                : "<div role=\"progressbar\" aria-label=\"Loading\"></div>";
-          return new Response(`<html><body>${body}</body></html>`, {
+          return new Response(`<html><body>${progressbarSnapshotBody(path)}</body></html>`, {
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         },
@@ -2639,6 +2657,16 @@ describe("live replay browser integration", () => {
         }, 3);
         expect(busy.snapshot?.symbols?.["page.loading"]).toBe(true);
         expect(busy.snapshot?.symbols?.["page.ready"]).toBe(false);
+        const deep = await browser.execute("navigate", {
+          url: `http://127.0.0.1:${server.port}/deep`,
+        }, 4);
+        expect(deep.snapshot?.symbols?.["page.loading"]).toBe(false);
+        expect(deep.snapshot?.symbols?.["page.ready"]).toBe(true);
+        const buttons = await browser.execute("navigate", {
+          url: `http://127.0.0.1:${server.port}/buttons`,
+        }, 5);
+        expect(buttons.snapshot?.elements.length).toBe(85);
+        expect(buttons.snapshot?.elements.some((element) => element.label === "B84")).toBe(true);
       } finally {
         await browser.close().catch(() => undefined);
         server.stop(true);

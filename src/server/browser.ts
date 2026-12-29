@@ -212,7 +212,7 @@ function snapshotLoadingElement(element: BrowserSnapshot["elements"][number]): b
   assert(typeof element.role === "string" && typeof element.label === "string",
     "loading element role and label must be text");
   const ariaBusy = typeof element.detail === "string" && element.detail.includes("aria-busy=true");
-  return /^(loading|spinner|progressbar|status|alert)$/i.test(element.role) || ariaBusy ||
+  return /^(loading|spinner|progressbar)$/i.test(element.role) || ariaBusy ||
     /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(element.label.trim());
 }
 
@@ -372,15 +372,13 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
   const norm = (value) => (value || "").replace(/\s+/g, " ").trim();
   const ancestorHidden = (node) => {
     let ancestor = node.parentElement;
-    for (let depth = 0; depth < 12 && ancestor; depth += 1) {
+    for (let depth = 0; depth < 1024 && ancestor; depth += 1) {
       const style = getComputedStyle(ancestor);
       if (style.display === "none" || style.visibility === "hidden" ||
-          Number(style.opacity) === 0) {
-        return true;
-      }
+          Number(style.opacity) === 0) return true;
       ancestor = ancestor.parentElement;
     }
-    return false;
+    return ancestor !== null;
   };
   document.querySelectorAll("[data-replay-ref]").forEach((node) => {
     node.removeAttribute("data-replay-ref");
@@ -389,18 +387,16 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
   const seen = new Set();
   let index = 1;
   const captureNode = (node, forceLoading) => {
-    if (index > ${MAX_ELEMENTS}) return;
-    if (seen.has(node)) return;
+    if (index > ${MAX_ELEMENTS} || seen.has(node)) return;
     seen.add(node);
-    const rect = node.getBoundingClientRect();
-    const style = getComputedStyle(node);
+    const rect = node.getBoundingClientRect(); const style = getComputedStyle(node);
     const explicitRole = (node.getAttribute("role") || "").toLowerCase();
     const structuralLoading = explicitRole === "progressbar" ||
       node.getAttribute("aria-busy") === "true";
     const invisible = style.visibility === "hidden" || style.display === "none" ||
       Number(style.opacity) === 0 || ancestorHidden(node);
-    const zeroSize = rect.width <= 0 || rect.height <= 0;
-    if (invisible || (zeroSize && !structuralLoading && !forceLoading)) return;
+    if (invisible || ((rect.width <= 0 || rect.height <= 0) && !structuralLoading &&
+        !forceLoading)) return;
     const tag = node.tagName.toLowerCase();
     const ref = "e" + index++;
     node.setAttribute("data-replay-ref", ref);
@@ -408,26 +404,15 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     let inputButton = false;
     if (tag === "input") {
       const type = (node.getAttribute("type") || "text").toLowerCase();
-      if (type === "checkbox" || type === "radio") {
-        role = type;
-      } else if (type === "submit" || type === "button" || type === "reset" || type === "image") {
-        role = "button";
-        inputButton = true;
-      } else {
-        role = "textbox";
-      }
-    } else if (tag === "select") {
-      role = "combobox";
-    } else if (tag === "textarea") {
-      role = "textbox";
-    } else if (tag === "a") {
-      role = "link";
-    } else if (tag === "button" || tag === "summary") {
-      role = "button";
-    }
-    const inputLabel = inputButton
-      ? (node.getAttribute("value") || (inputButton ? "Submit" : ""))
-      : "";
+      if (type === "checkbox" || type === "radio") role = type;
+      else if (type === "submit" || type === "button" || type === "reset" || type === "image") {
+        role = "button"; inputButton = true;
+      } else role = "textbox";
+    } else if (tag === "select") role = "combobox";
+    else if (tag === "textarea") role = "textbox";
+    else if (tag === "a") role = "link";
+    else if (tag === "button" || tag === "summary") role = "button";
+    const inputLabel = inputButton ? (node.getAttribute("value") || "Submit") : "";
     const labelSource = node.getAttribute("aria-label") || node.getAttribute("title") ||
       inputLabel || node.innerText || node.getAttribute("placeholder") ||
       node.getAttribute("name") || node.getAttribute("alt") ||
@@ -438,34 +423,29 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     if (tag === "input" || tag === "textarea") {
       const placeholder = node.getAttribute("placeholder");
       const value = "value" in node ? String(node.value || "") : "";
-      if (placeholder) {
-        detail.push("placeholder=" + JSON.stringify(placeholder.slice(0, 60)));
-      }
-      if (value) {
-        detail.push("value=" + JSON.stringify(value.slice(0, 60)));
-      }
-      if (node.checked) {
-        detail.push("checked");
-      }
+      if (placeholder) detail.push("placeholder=" + JSON.stringify(placeholder.slice(0, 60)));
+      if (value) detail.push("value=" + JSON.stringify(value.slice(0, 60)));
+      if (node.checked) detail.push("checked");
     }
     if (tag === "a") {
       const href = node.getAttribute("href");
-      if (href) {
-        detail.push("href=" + JSON.stringify(href.slice(0, 100)));
-      }
+      if (href) detail.push("href=" + JSON.stringify(href.slice(0, 100)));
     }
-    if (node.disabled === true) {
-      detail.push("disabled");
-    }
+    if (node.disabled === true) detail.push("disabled");
     elements.push({ ref, role, label, detail: detail.join(" ") });
   };
+  let inspected = 0;
   for (const node of document.querySelectorAll(SELECTOR)) {
-    if (index > ${MAX_ELEMENTS - MAX_LOADING_ELEMENTS}) break;
+    if (inspected >= 4000 || index > ${MAX_ELEMENTS}) break;
+    inspected += 1;
     captureNode(node, false);
   }
   let loadingCaptured = 0;
+  let loadingInspected = 0;
   for (const node of document.querySelectorAll(LOADING_SELECTOR)) {
-    if (loadingCaptured >= ${MAX_LOADING_ELEMENTS} || index > ${MAX_ELEMENTS}) break;
+    if (loadingInspected >= 512 || loadingCaptured >= ${MAX_LOADING_ELEMENTS} ||
+        index > ${MAX_ELEMENTS}) break;
+    loadingInspected += 1;
     const before = elements.length;
     captureNode(node, true);
     if (elements.length > before) loadingCaptured += 1;
