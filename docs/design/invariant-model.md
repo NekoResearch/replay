@@ -1,6 +1,6 @@
 # Invariant model and shared core library
 
-Status: proposed design. This document is the final design for replacing the
+Status: implemented. This document is the final design for replacing the
 static black-box heuristic list with a per-target invariant model shared by
 black-box and white-box verification.
 
@@ -761,3 +761,64 @@ Observability artifacts:
 - Schemathesis. https://github.com/schemathesis/schemathesis
 - State objects and statecharts for web testing, Communications of the ACM 2015.
   https://cacm.acm.org/magazines/2015/8/189845-testing-web-applications-with-state-objects/fulltext
+
+
+## 15. Implementation map and settled decisions
+
+The design is implemented in the following modules and adapters.
+
+- `src/core/invariants/` contains the pure shared library: limits, expression
+  parser and evaluator, SHA-256 profile hashing, software model, invariant
+  records, provenance policy, profile layering, template registry, metamorphic
+  relations, derivation, validation, probe planning, coverage matrix,
+  evaluation and rendering.
+- `src/core/discovery.ts` is now a compatibility adapter that builds a
+  black-box model from the initial snapshot, derives validated invariants and
+  projects them into the bounded discovery checklist, oracle guide and prompt.
+- `src/server/observers.ts` extracts typed symbols for DOM, ARIA, URL,
+  storage, geometry, literal, network, JSON pointer and header extractors.
+  `BrowserSnapshot.symbols` carries those observations into the agent and
+  referee replay.
+- `src/server/invariant-profile.ts` loads `.replay/target/invariant-profile.json`,
+  validates and hashes it, and layers the per-session `invariantProfile`
+  override supplied through the session API.
+- `src/server/spec-extractor.ts` produces bounded spec-first source claims from
+  changed files for white-box derivation. Source claims remain white-box only.
+- `src/server/manager.ts` builds the per-session software model and invariants,
+  records the profile id, revision and hash, writes `model.json` and
+  `invariants.json`, extends `coverage.json` with the invariant coverage
+  matrix, and passes the same invariants and symbol extractors to the agent and
+  referee.
+- `src/verifier/oracle.ts` adds the typed `invariant_expression` oracle so
+  custom profile contracts execute against extracted symbols during immediate
+  checks and fresh referee replays.
+- `src/verifier/state-graph-model.ts` merges crawled states and transitions
+  into the software model with trace provenance.
+- `src/verifier/referee.ts` applies the invariant provenance policy before
+  confirming a candidate tied to an invariant id and quarantines inadmissible
+  or unsupported candidates.
+- `src/server/runtime-api.ts` exposes target invariant profile reads and writes
+  through `/api/targets/:id/invariant-profile`.
+- `web/src/components/SessionView.tsx` shows profile identity, invariant
+  provenance, confidence, validation status and coverage counts from the
+  session artifacts.
+
+Settled open decisions:
+
+- The shared namespace is `src/core/invariants/`.
+- Built-in template packs are pure TypeScript registry data. Projects can also
+  declare bounded custom template packs under `templatePacks[].templates` in
+  their invariant profile, with declarative predicates and probes.
+- Profiles live in `.replay/target/invariant-profile.json`; a session override
+  is layered above the file profile and the merged profile is recorded in the
+  session. Secrets remain environment variable references only.
+- The bounded temporal evaluator supports non-nested `always`, `eventually`,
+  `next`, `within` and `implies` over predicates. Nested temporal formulas are
+  reported as unverifiable rather than guessed.
+- The UI exposes a compact target invariant model card plus artifact links
+  instead of a dense full-matrix view.
+
+Verification is covered by `test/core-invariants.test.ts`, existing discovery,
+oracle and referee suites, and a live Chromium integration test that extracts
+custom DOM symbols, evaluates a custom expression contract, records an
+`invariant_expression` finding candidate and checks black-box prompt isolation.

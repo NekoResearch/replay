@@ -1,21 +1,48 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
 import type { BrowserSnapshot } from "./browser-snapshot.ts";
+import {
+  buildBlackBoxModel,
+  deriveInvariantCandidates,
+  profileExtractors,
+} from "./invariants/derivation.ts";
+import {
+  effectiveViewports,
+  defaultInvariantProfile,
+  type InvariantProfile,
+  type ProfileViewport,
+} from "./invariants/profile.ts";
+import {
+  BUILTIN_TEMPLATES,
+  legacyOracleTemplates,
+  type InvariantTemplate,
+} from "./invariants/templates.ts";
+import type { Invariant } from "./invariants/invariant.ts";
+import type { SoftwareModel } from "./invariants/model.ts";
+import type { DiscoveryArm } from "./arms.ts";
+import { validateInvariants } from "./invariants/validation.ts";
+import {
+  renderBoundaryGuidance,
+  renderInvariantTasks,
+  renderOracleTemplateLines,
+  renderResponsivePromptLinesForViewports,
+} from "./invariants/render.ts";
 
-export const DISCOVERY_ORACLE_TEMPLATES = [
-  "load_clean",
-  "created_record_appears",
-  "deleted_record_absent",
-  "reload_persists",
-  "validation_error",
-  "navigation_ok",
-  "auth_boundary",
-  "repeated_submit_no_duplicate",
-  "api_contract",
-  "responsive_layout",
-  "custom_observed",
-] as const;
-export type DiscoveryOracleTemplate = (typeof DISCOVERY_ORACLE_TEMPLATES)[number];
+export type DiscoveryOracleTemplate =
+  | "load_clean"
+  | "created_record_appears"
+  | "deleted_record_absent"
+  | "reload_persists"
+  | "validation_error"
+  | "navigation_ok"
+  | "auth_boundary"
+  | "repeated_submit_no_duplicate"
+  | "api_contract"
+  | "responsive_layout"
+  | "custom_observed";
+
+export const DISCOVERY_ORACLE_TEMPLATES: readonly DiscoveryOracleTemplate[] =
+  legacyOracleTemplates() as readonly DiscoveryOracleTemplate[];
 
 export interface OracleTemplateGuide {
   readonly id: DiscoveryOracleTemplate;
@@ -23,76 +50,46 @@ export interface OracleTemplateGuide {
   readonly description: string;
 }
 
-export const DISCOVERY_ORACLE_LIBRARY: readonly OracleTemplateGuide[] = [
-  {
-    id: "load_clean",
-    oracleKinds: "detector",
-    description: "Page loads without console, page, request-failure or 5xx errors.",
-  },
-  {
-    id: "created_record_appears",
-    oracleKinds: "text_present, http_json_equals, persists_after_reload",
-    description: "Newly created or submitted state appears in the UI or API.",
-  },
-  {
-    id: "deleted_record_absent",
-    oracleKinds: "text_absent, shell_stdout_absent",
-    description: "Deleted or removed state disappears from the UI or API.",
-  },
-  {
-    id: "reload_persists",
-    oracleKinds: "persists_after_reload",
-    description: "Changed state persists after a page reload.",
-  },
-  {
-    id: "validation_error",
-    oracleKinds: "text_present, text_absent",
-    description: "Invalid input shows a visible error and does not corrupt state.",
-  },
-  {
-    id: "navigation_ok",
-    oracleKinds: "url_contains, text_present",
-    description: "A navigation control reaches the expected URL and content.",
-  },
-  {
-    id: "auth_boundary",
-    oracleKinds: "url_contains, text_present, text_absent, http_status",
-    description: "Protected behavior requires login or rejects unauthorized access.",
-  },
-  {
-    id: "repeated_submit_no_duplicate",
-    oracleKinds: "shell_stdout_absent, shell_stdout_contains, http_json_equals",
-    description: "Repeated actions are idempotent or visibly rejected.",
-  },
-  {
-    id: "api_contract",
-    oracleKinds: "http_status, http_json_equals, shell_exit_zero, shell_stdout_contains",
-    description: "Observed API or backend state matches the UI contract.",
-  },
-  {
-    id: "responsive_layout",
-    oracleKinds: "layout_issue, detector, text_present, http_status",
-    description: "Widths around 1440, 768 and 390 render without clipping or overlap.",
-  },
-  {
-    id: "custom_observed",
-    oracleKinds: "any typed oracle kind",
-    description: "Observed behavior needs another typed oracle from the schema.",
-  },
-];
+function sortedUnique<T extends string>(items: readonly T[]): T[] {
+  assert(Array.isArray(items), "unique projection needs an array");
+  const output: T[] = [];
+  for (const item of items) if (!output.includes(item)) output.push(item);
+  assert(output.length <= items.length, "dedupe cannot grow list");
+  return output;
+}
 
-export const DISCOVERY_INVARIANTS: readonly string[] = [
-  "The entry page loads without console, page, request-failure or 5xx errors.",
-  "Forms reject invalid input with a visible error and do not corrupt state.",
-  "Create flows show the new record in the list immediately.",
-  "Created or updated records persist after reload.",
-  "Edit flows preserve the change and reflect it in the list or detail view.",
-  "Delete flows remove the record from the list and reject stale access.",
-  "Repeated submit is idempotent or visibly handled without duplicate records.",
-  "Navigation and back or refresh keep the current state understandable.",
-  "Protected routes and APIs require authentication and honor role boundaries.",
-  "API status or JSON contracts agree with what the UI shows.",
-];
+function oracleKindsFor(templates: readonly InvariantTemplate[]): string {
+  assert(templates.length >= 1, "oracle guide needs at least one template");
+  const kinds = sortedUnique(templates.map((template) => template.oracleKind));
+  if (kinds.includes("detector")) return "detector";
+  if (kinds.includes("layout_issue")) return "layout_issue, detector, text_present, http_status";
+  if (kinds.includes("temporal")) {
+    return "text_present, text_absent, http_status, http_json_equals, layout_issue, detector";
+  }
+  return "text_present, text_absent, url_contains, http_status, http_json_equals, " +
+    "shell_stdout_contains, persists_after_reload, detector";
+}
+
+function oracleGuideFor(id: DiscoveryOracleTemplate): OracleTemplateGuide {
+  assert(id.length > 0, "oracle guide needs id");
+  const related = BUILTIN_TEMPLATES.filter((template) => template.legacyOracleTemplate === id);
+  const descriptions = related.slice(0, 2).map((template) => template.statement
+    .replaceAll("{subject}", "target")
+    .slice(0, 100));
+  const description = descriptions.length > 0
+    ? descriptions.join(" ")
+    : "Observed behavior uses another typed oracle from the schema.";
+  const guide: OracleTemplateGuide = {
+    id,
+    oracleKinds: related.length > 0 ? oracleKindsFor(related) : "any typed oracle kind",
+    description,
+  };
+  assert(guide.description.length <= 240, "oracle guide description bounded");
+  return guide;
+}
+
+export const DISCOVERY_ORACLE_LIBRARY: readonly OracleTemplateGuide[] =
+  DISCOVERY_ORACLE_TEMPLATES.map(oracleGuideFor);
 
 export interface DiscoveryElement {
   readonly ref: string;
@@ -130,10 +127,14 @@ export interface DiscoveryPrepass {
   readonly title: string;
   readonly inventory: DiscoveryInventory;
   readonly checklist: readonly DiscoveryCheck[];
-  readonly invariants: readonly string[];
+  readonly invariants: readonly Invariant[];
+  readonly model: SoftwareModel;
   readonly oracleTemplates: readonly OracleTemplateGuide[];
   readonly shellAvailable: boolean;
   readonly responsive: boolean;
+  readonly profileHash: string | null;
+  readonly viewports: readonly ProfileViewport[];
+  readonly arm: DiscoveryArm;
 }
 
 export interface DiscoveryPrepassInput {
@@ -142,10 +143,15 @@ export interface DiscoveryPrepassInput {
   readonly snapshot: BrowserSnapshot;
   readonly hasShell: boolean;
   readonly instruction?: string;
+  readonly profile?: InvariantProfile;
+  readonly profileHash?: string | null;
+  readonly targetName?: string | null;
+  readonly model?: SoftwareModel;
+  readonly invariants?: readonly Invariant[];
+  readonly arm?: DiscoveryArm;
 }
 
 const RESPONSIVE_PATTERN = /\b(desktop|tablet|mobile|responsive|widths?|css pixels?)\b/i;
-
 const MAX_CHECKLIST_CHECKS = 5;
 const MAX_PLAN_CHECKS = 5;
 const MAX_PLAN_STEPS = 10;
@@ -162,7 +168,8 @@ const discoveryCheckSchema = z
   .object({
     id: z.string().min(1).max(MAX_ID_CHARS).regex(CHECK_ID_PATTERN),
     goal: z.string().min(1).max(MAX_GOAL_CHARS),
-    template: z.enum(DISCOVERY_ORACLE_TEMPLATES),
+    template: z.enum(DISCOVERY_ORACLE_TEMPLATES as [DiscoveryOracleTemplate,
+      ...DiscoveryOracleTemplate[]]),
     symbols: z.array(z.string().min(1).max(MAX_SYMBOL_CHARS)).max(MAX_PLAN_SYMBOLS),
     steps: z.array(z.string().min(1).max(MAX_STEP_CHARS)).min(1).max(MAX_PLAN_STEPS),
     priority: z.number().int().min(1).max(5),
@@ -178,7 +185,9 @@ export const discoveryPlanSchema = z
 function truncateText(value: string, limit: number): string {
   assert(limit > 0, "discovery truncate limit must be positive");
   const text = value.replace(/\s+/g, " ").trim();
-  return text.length > limit ? text.slice(0, limit) : text;
+  const result = text.length > limit ? text.slice(0, limit) : text;
+  assert(result.length <= limit, "truncated discovery text must stay bounded");
+  return result;
 }
 
 function isLinkRole(role: string): boolean {
@@ -246,6 +255,7 @@ function buildInventory(snapshot: BrowserSnapshot): DiscoveryInventory {
 }
 
 function symbolFor(snapshot: BrowserSnapshot, predicate: (role: string) => boolean): string[] {
+  assert(snapshot.elements.length <= MAX_PREPASS_ELEMENTS, "symbol scan needs bounded elements");
   const symbols: string[] = [];
   for (const element of snapshot.elements) {
     const role = element.role.toLowerCase();
@@ -255,209 +265,262 @@ function symbolFor(snapshot: BrowserSnapshot, predicate: (role: string) => boole
     symbols.push(symbol);
     if (symbols.length >= 4) break;
   }
+  assert(symbols.length <= 4, "control symbols must stay bounded");
   return symbols;
 }
 
-function pushCheck(
-  checks: DiscoveryCheck[],
-  input: Omit<DiscoveryCheck, "priority">,
-): void {
-  assert(checks.length <= MAX_CHECKLIST_CHECKS, "checklist must stay bounded");
-  if (checks.length >= MAX_CHECKLIST_CHECKS) {
-    return;
+function invariantForTemplate(
+  invariants: readonly Invariant[],
+  templateId: string,
+): Invariant | null {
+  assert(templateId.length > 0, "checklist lookup needs template id");
+  const found = invariants.find((invariant) => invariant.templateId === templateId);
+  assert(found === undefined || found.id.length > 0, "found invariant must have id");
+  return found ?? null;
+}
+
+function invariantForLegacy(
+  invariants: readonly Invariant[],
+  legacy: DiscoveryOracleTemplate,
+): Invariant | null {
+  assert(legacy.length > 0, "checklist lookup needs legacy template");
+  const found = invariants.find((invariant) => {
+    const template = BUILTIN_TEMPLATES.find((item) => item.id === invariant.templateId);
+    return template?.legacyOracleTemplate === legacy;
+  });
+  return found ?? null;
+}
+
+function symbolsForCheck(
+  snapshot: BrowserSnapshot,
+  template: DiscoveryOracleTemplate,
+  invariant: Invariant | null,
+): string[] {
+  assert(template.length > 0, "check symbols need template");
+  if (invariant !== null && invariant.symbols.length > 0) {
+    const symbols = invariant.symbols.slice(0, MAX_PLAN_SYMBOLS).map((symbol) =>
+      truncateText(symbol, MAX_SYMBOL_CHARS)
+    );
+    assert(symbols.length <= MAX_PLAN_SYMBOLS, "invariant symbols bounded");
+    return symbols;
   }
-  checks.push({ ...input, priority: checks.length + 1 });
+  if (template === "responsive_layout") {
+    return ["resize", "LAYOUT WARNINGS"];
+  }
+  if (template === "auth_boundary" || template === "validation_error") {
+    const inputs = symbolFor(snapshot, isInputRole);
+    return inputs.length > 0 ? inputs : [truncateText("Sign In", MAX_SYMBOL_CHARS)];
+  }
+  if (template === "created_record_appears") {
+    const merged = [
+      ...symbolFor(snapshot, isInputRole).slice(0, 2),
+      ...symbolFor(snapshot, isButtonRole).slice(0, 2),
+    ];
+    if (merged.length === 0) {
+      merged.push(truncateText(`page: ${snapshot.title || snapshot.url}`, MAX_SYMBOL_CHARS));
+    }
+    return merged.slice(0, MAX_PLAN_SYMBOLS);
+  }
+  if (template === "navigation_ok") {
+    const links = symbolFor(snapshot, isLinkRole);
+    return links.length > 0 ? links : ["navigation"];
+  }
+  if (template === "api_contract") {
+    return ["shell"];
+  }
+  return [truncateText(`page: ${snapshot.title || snapshot.url}`, MAX_SYMBOL_CHARS)];
+}
+
+function stepsForCheck(invariant: Invariant | null, template: DiscoveryOracleTemplate): string[] {
+  assert(template.length > 0, "check steps need template");
+  if (invariant === null) {
+    return ["Observe the relevant state and compare it with the expected invariant."];
+  }
+  const steps: string[] = [];
+  if (invariant.probe.navigate !== null) {
+    steps.push(truncateText(`Open ${invariant.probe.navigate}.`, MAX_STEP_CHARS));
+  }
+  for (const action of invariant.probe.actions.slice(0, 4)) {
+    const detail = action.target ?? action.value ?? "";
+    const text = detail.length > 0
+      ? `Perform ${action.kind} on ${detail}.`
+      : `Perform ${action.kind}.`;
+    steps.push(truncateText(text, MAX_STEP_CHARS));
+  }
+  if (steps.length === 0) {
+    steps.push(truncateText(`Check ${invariant.statement}`, MAX_STEP_CHARS));
+  }
+  if (steps.length < MAX_PLAN_STEPS) {
+    steps.push(truncateText(`Verify: ${invariant.statement}`, MAX_STEP_CHARS));
+  }
+  assert(steps.length >= 1 && steps.length <= MAX_PLAN_STEPS, "generated steps bounded");
+  return steps;
+}
+
+function makeCheck(
+  id: string,
+  template: DiscoveryOracleTemplate,
+  snapshot: BrowserSnapshot,
+  invariant: Invariant | null,
+  priority: number,
+  goalOverride?: string,
+): DiscoveryCheck {
+  assert(id.length > 0 && priority >= 1 && priority <= 5, "check identity must be bounded");
+  const goal = truncateText(
+    goalOverride ?? invariant?.statement ?? `Check ${template}.`,
+    MAX_GOAL_CHARS,
+  );
+  const check: DiscoveryCheck = {
+    id: truncateText(id, MAX_ID_CHARS),
+    goal,
+    template,
+    symbols: symbolsForCheck(snapshot, template, invariant),
+    steps: stepsForCheck(invariant, template),
+    priority,
+  };
+  assert(check.template === template, "check template must round-trip");
+  return check;
+}
+
+function pushCheck(checks: DiscoveryCheck[], check: DiscoveryCheck): void {
+  assert(checks.length <= MAX_CHECKLIST_CHECKS, "checklist must stay bounded");
+  if (checks.length >= MAX_CHECKLIST_CHECKS) return;
+  if (checks.some((existing) => existing.template === check.template)) return;
+  checks.push(check);
   assert(checks.length <= MAX_CHECKLIST_CHECKS, "pushed checklist check must fit");
 }
 
-function pushLoadCheck(checks: DiscoveryCheck[], snapshot: BrowserSnapshot): void {
-  const pageSymbol = truncateText(`page: ${snapshot.title || snapshot.url}`, MAX_SYMBOL_CHARS);
-  pushCheck(checks, {
-    id: "load-clean",
-    goal: "Confirm the entry page loads cleanly with no console, page, request or 5xx errors.",
-    template: "load_clean",
-    symbols: [pageSymbol],
-    steps: [
-      "Read the initial snapshot and current detector state.",
-      "Stop this check if any page, console, failed-request or 5xx error appears.",
-    ],
-  });
-}
-
-function pushPrimaryFlowCheck(checks: DiscoveryCheck[], snapshot: BrowserSnapshot): void {
-  pushCheck(checks, {
-    id: "primary-flow",
-    goal: "Exercise the primary create, edit or delete flow after any sign-in and verify state.",
-    template: "created_record_appears",
-    symbols: [
-      ...symbolFor(snapshot, isInputRole).slice(0, 2),
-      ...symbolFor(snapshot, isButtonRole).slice(0, 2),
-      truncateText(`page: ${snapshot.title || snapshot.url}`, MAX_SYMBOL_CHARS),
-    ],
-    steps: [
-      "If a sign-in form is shown, sign in with target notes credentials first.",
-      "Identify the main create, edit, delete or submit flow in the app.",
-      "Complete it with valid data and verify the resulting state is visible.",
-    ],
-  });
-}
-
-function pushValidationCheck(
-  checks: DiscoveryCheck[],
+function checklistFor(
   snapshot: BrowserSnapshot,
-  inventory: DiscoveryInventory,
-  loginLikelyPage: boolean,
-): void {
-  if (inventory.inputs === 0 && !loginLikelyPage) {
-    return;
-  }
-  const symbols = symbolFor(snapshot, isInputRole);
-  if (symbols.length === 0) {
-    symbols.push("Sign In");
-  }
-  pushCheck(checks, {
-    id: "invalid-input",
-    goal: "Submit empty or invalid form input and verify a visible error blocks bad state.",
-    template: "validation_error",
-    symbols,
-    steps: [
-      "Sign in if needed, then snapshot the main form and identify required inputs.",
-      "Submit invalid, duplicate, or whitespace-only input through the form.",
-      "Verify a visible validation error and no unintended state change.",
-    ],
-  });
-}
-
-function pushResponsiveCheck(checks: DiscoveryCheck[]): void {
-  pushCheck(checks, {
-    id: "responsive-layout",
-    goal: "Check desktop, tablet and mobile widths for clipping, overflow and overlap.",
-    template: "responsive_layout",
-    symbols: ["resize", "LAYOUT WARNINGS"],
-    steps: [
-      "Resize to 1440x900, 768x1024 and 390x844 and snapshot each width.",
-      "Inspect LAYOUT WARNINGS for clipped, truncated, overlapping or overflowing content.",
-      "Use oracle kind layout_issue with the warning substring when a layout defect appears.",
-    ],
-  });
-}
-
-function pushStateChecks(
-  checks: DiscoveryCheck[],
-  snapshot: BrowserSnapshot,
-  inventory: DiscoveryInventory,
-): void {
-  const pageSymbol = truncateText(`page: ${snapshot.title || snapshot.url}`, MAX_SYMBOL_CHARS);
-  if (inventory.inputs > 0 || inventory.buttons > 0 || inventory.links > 0) {
-    pushCheck(checks, {
-      id: "reload-state",
-      goal: "Reload after changing state and verify the change persists or is visibly handled.",
-      template: "reload_persists",
-      symbols: [pageSymbol],
-      steps: [
-        "Observe a changed or submitted state.",
-        "Reload the page.",
-        "Verify the state persisted or the page explains the reset.",
-      ],
-    });
-  }
-  if (inventory.links > 0) {
-    pushCheck(checks, {
-      id: "navigation",
-      goal: "Follow a visible link and verify the destination loads with expected content.",
-      template: "navigation_ok",
-      symbols: symbolFor(snapshot, isLinkRole),
-      steps: [
-        "Snapshot navigation controls.",
-        "Activate a visible link.",
-        "Verify the destination URL and page content.",
-      ],
-    });
-  }
-}
-
-function loginLikely(
-  snapshot: BrowserSnapshot,
-  description: string | null,
-): boolean {
-  if (description !== null && /login|sign in|password|credential/i.test(description)) {
-    return true;
-  }
-  return snapshot.elements.some((element) =>
-    /password|sign in|log in/i.test(`${element.label} ${element.role}`)
-  );
-}
-
-function pushAuthCheck(checks: DiscoveryCheck[], snapshot: BrowserSnapshot): void {
-  pushCheck(checks, {
-    id: "auth-boundary",
-    goal: "Sign in through the login form and verify protected pages stay gated without it.",
-    template: "auth_boundary",
-    symbols: symbolFor(snapshot, isInputRole),
-    steps: [
-      "Snapshot the login form and note whether it requires credentials.",
-      "Sign in with target notes credentials when available.",
-      "Verify the authenticated page appears and protected routes remain gated.",
-    ],
-  });
-}
-
-function pushShellCheck(checks: DiscoveryCheck[], hasShell: boolean): void {
-  if (!hasShell) {
-    return;
-  }
-  pushCheck(checks, {
-    id: "api-contract",
-    goal: "Verify one API or backend response through shell matches the visible UI state.",
-    template: "api_contract",
-    symbols: ["shell"],
-    steps: [
-      "Use shell to inspect a health or data endpoint or datastore.",
-      "Compare the backend state to the visible UI state.",
-      "Record any mismatch with a typed oracle.",
-    ],
-  });
-}
-
-function buildChecklist(
-  snapshot: BrowserSnapshot,
-  inventory: DiscoveryInventory,
-  description: string | null,
-  hasShell: boolean,
+  invariants: readonly Invariant[],
   responsive: boolean,
+  hasShell: boolean,
+  prepassProfile: InvariantProfile,
 ): DiscoveryCheck[] {
-  assert(inventory.total >= 0, "inventory total non-negative");
+  assert(invariants.length <= 256, "checklist invariants bounded");
   const checks: DiscoveryCheck[] = [];
-  pushLoadCheck(checks, snapshot);
-  const loginPage = loginLikely(snapshot, description);
-  if (loginPage) {
-    pushAuthCheck(checks, snapshot);
+  const load = invariantForTemplate(invariants, "implicit_runtime.page_error") ??
+    invariantForTemplate(invariants, "implicit_runtime.console_error") ??
+    invariantForLegacy(invariants, "load_clean");
+  pushCheck(checks, makeCheck("load-clean", "load_clean", snapshot, load, 1));
+  const auth = invariantForTemplate(invariants, "role_security.protected_route_auth") ??
+    invariantForLegacy(invariants, "auth_boundary");
+  if (auth !== null) {
+    pushCheck(checks, makeCheck("auth-boundary", "auth_boundary", snapshot, auth, 2));
   }
-  pushPrimaryFlowCheck(checks, snapshot);
-  pushValidationCheck(checks, snapshot, inventory, loginPage);
+  const primary = invariantForLegacy(invariants, "created_record_appears") ??
+    invariantForTemplate(invariants, "operation.create_appears") ??
+    invariantForTemplate(invariants, "operation.navigation_ok");
+  if (primary !== null) {
+    pushCheck(checks, makeCheck("primary-flow", "created_record_appears", snapshot, primary, 2));
+  }
+  const validation = invariantForLegacy(invariants, "validation_error") ??
+    invariantForTemplate(invariants, "field.required") ??
+    invariantForTemplate(invariants, "field.format");
+  if (validation !== null) {
+    pushCheck(checks, makeCheck("invalid-input", "validation_error", snapshot, validation, 3));
+  }
   if (responsive) {
-    pushResponsiveCheck(checks);
+    const layout = invariantForTemplate(invariants, "visual_layout.element_within_viewport") ??
+      invariantForLegacy(invariants, "responsive_layout");
+    pushCheck(checks, makeCheck("responsive-layout", "responsive_layout", snapshot, layout, 3));
   }
-  pushStateChecks(checks, snapshot, inventory);
-  pushShellCheck(checks, hasShell);
-  assert(checks.length >= 1 && checks.length <= MAX_CHECKLIST_CHECKS, "checklist bounded");
-  assert(checks[0]?.template === "load_clean", "checklist must start with load check");
-  return checks;
+  const reload = invariantForLegacy(invariants, "reload_persists");
+  if (reload !== null) {
+    pushCheck(checks, makeCheck("reload-state", "reload_persists", snapshot, reload, 4));
+  }
+  const navigation = invariantForTemplate(invariants, "operation.navigation_ok") ??
+    invariantForLegacy(invariants, "navigation_ok");
+  if (navigation !== null) {
+    pushCheck(checks, makeCheck("navigation", "navigation_ok", snapshot, navigation, 4));
+  }
+  if (hasShell) {
+    const api = invariantForTemplate(invariants, "differential.api_render") ??
+      invariantForTemplate(invariants, "metamorphic.api_ui_agreement") ??
+      invariantForLegacy(invariants, "api_contract");
+    pushCheck(checks, makeCheck("api-contract", "api_contract", snapshot, api, 4));
+  }
+  const deduped = checks.slice(0, MAX_CHECKLIST_CHECKS);
+  assert(deduped.length >= 1 && deduped.length <= MAX_CHECKLIST_CHECKS, "checklist bounded");
+  assert(deduped[0]?.template === "load_clean", "checklist must start with load check");
+  assert(prepassProfile.version === 1, "prepass profile must be valid");
+  return deduped;
+}
+
+function snapshotEvidence(
+  input: DiscoveryPrepassInput,
+  inventory: DiscoveryInventory,
+): {
+  readonly targetId: string;
+  readonly targetName: string;
+  readonly targetDescription: string | null;
+  readonly targetUrl: string;
+  readonly instruction: string;
+  readonly hasShell: boolean;
+  readonly snapshot: {
+    readonly url: string;
+    readonly title: string;
+    readonly elements: readonly { readonly ref: string; readonly role: string;
+      readonly label: string; readonly detail: string }[];
+    readonly text: string;
+    readonly viewport: { readonly width: number; readonly height: number } | null;
+    readonly layoutWarnings: readonly string[];
+    readonly symbols: Readonly<Record<string, import("./invariants/expression.ts").DataValue>>;
+  };
+} {
+  assert(inventory.total === input.snapshot.elements.length, "inventory must cover snapshot");
+  return {
+    targetId: truncateText(input.targetUrl, 80),
+    targetName: input.targetName ?? input.snapshot.title ?? "Target",
+    targetDescription: input.targetDescription,
+    targetUrl: input.targetUrl,
+    instruction: input.instruction ?? "",
+    hasShell: input.hasShell,
+    snapshot: {
+      url: input.snapshot.url,
+      title: input.snapshot.title,
+      elements: input.snapshot.elements.map((element) => ({
+        ref: element.ref,
+        role: element.role,
+        label: element.label,
+        detail: element.detail,
+      })),
+      text: input.snapshot.text,
+      viewport: input.snapshot.viewport ?? null,
+      layoutWarnings: [...(input.snapshot.layout ?? [])],
+      symbols: { ...(input.snapshot.symbols ?? {}) },
+    },
+  };
 }
 
 export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPrepass {
   assert(input.targetUrl.length > 0, "discovery prepass needs target URL");
   assert(input.snapshot.elements.length <= MAX_PREPASS_ELEMENTS, "prepass elements bounded");
   const inventory = buildInventory(input.snapshot);
-  const responsive = RESPONSIVE_PATTERN.test(
-    `${input.instruction ?? ""}\n${input.targetDescription ?? ""}`,
-  );
-  const checklist = buildChecklist(
+  const profile = input.profile ?? defaultInvariantProfile();
+  const profileHash = input.profileHash ?? null;
+  const evidence = snapshotEvidence(input, inventory);
+  const stamp = { id: profile.id, revision: profile.revision, hash: profileHash };
+  const model = input.model ?? buildBlackBoxModel(evidence, profile, stamp);
+  const brief = `${input.targetDescription ?? ""}\n${input.instruction ?? ""}`;
+  const invariants = input.invariants === undefined
+    ? validateInvariants(deriveInvariantCandidates({
+      model,
+      arm: input.arm ?? "black-box",
+      brief,
+      instruction: input.instruction ?? "",
+      profile,
+      profileHash,
+    }), { model, arm: input.arm ?? "black-box" }).accepted
+    : input.invariants;
+  const responsive = model.capabilities.some((capability) => capability.id === "responsive") ||
+    RESPONSIVE_PATTERN.test(`${input.instruction ?? ""}\n${input.targetDescription ?? ""}`);
+  const checklist = checklistFor(
     input.snapshot,
-    inventory,
-    input.targetDescription,
-    input.hasShell,
+    invariants,
     responsive,
+    input.hasShell,
+    profile,
   );
   const prepass: DiscoveryPrepass = {
     version: 1,
@@ -465,14 +528,20 @@ export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPr
     title: truncateText(input.snapshot.title, 120),
     inventory,
     checklist,
-    invariants: [...DISCOVERY_INVARIANTS],
+    invariants,
+    model,
     oracleTemplates: [...DISCOVERY_ORACLE_LIBRARY],
     shellAvailable: input.hasShell,
     responsive,
+    profileHash,
+    viewports: effectiveViewports(profile),
+    arm: input.arm ?? "black-box",
   };
   assert(prepass.checklist.length >= 1 && prepass.checklist.length <= MAX_CHECKLIST_CHECKS,
     "prepass checklist bounded");
-  assert(prepass.invariants.length === DISCOVERY_INVARIANTS.length, "invariants preserved");
+  assert(prepass.invariants.length >= 1 && prepass.invariants.length <= 256,
+    "prepass invariants bounded");
+  assert(profileExtractors(profile) !== null, "prepass profile extractors must build");
   return prepass;
 }
 
@@ -508,21 +577,11 @@ export function parseDiscoveryPlan(raw: unknown): DiscoveryPlan {
 }
 
 export function parseDiscoveryPlanOrNull(raw: unknown): DiscoveryPlan | null {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
+  if (raw === null || raw === undefined) return null;
   try {
     return parseDiscoveryPlan(raw);
   } catch {
     return null;
-  }
-}
-
-function appendOracleLibrary(lines: string[]): void {
-  assert(lines.length >= 0, "prompt lines valid");
-  lines.push("Typed oracle templates (use the closest template when choosing an oracle):");
-  for (const template of DISCOVERY_ORACLE_LIBRARY) {
-    lines.push(`- ${template.id}: ${template.description} Oracle: ${template.oracleKinds}.`);
   }
 }
 
@@ -540,20 +599,14 @@ export function discoveryPromptLines(prepass: DiscoveryPrepass): string[] {
   for (const check of prepass.checklist) {
     lines.push(`- ${check.id} [${check.template}] ${check.goal}`);
   }
-  lines.push("Standard invariants:");
-  for (const invariant of prepass.invariants) {
-    lines.push(`- ${invariant}`);
-  }
-  appendOracleLibrary(lines);
+  lines.push(...renderInvariantTasks(prepass.invariants, {
+    maxTasks: 24,
+    maxChars: 6_000,
+    arm: prepass.arm,
+  }));
+  lines.push(...renderOracleTemplateLines(prepass.oracleTemplates));
   if (prepass.responsive) {
-    lines.push(
-      "Responsive testing:",
-      "- The instruction requests responsive coverage. Use resize(width, height) with " +
-        "1440x900, 768x1024 and 390x844, then snapshot each width.",
-      "- Re-check lists, menus, labels, sidebars and dialogs at mobile width; report any " +
-        "LAYOUT WARNINGS clipping, overlap, truncation or horizontal overflow.",
-      "- Confirm a layout defect with oracle kind layout_issue and a warning substring.",
-    );
+    lines.push(...renderResponsivePromptLinesForViewports(prepass.viewports));
   }
   if (!prepass.shellAvailable) {
     lines.push(
@@ -566,12 +619,11 @@ export function discoveryPromptLines(prepass: DiscoveryPrepass): string[] {
     "- First call submit_discovery_plan with 1 to 5 concrete checks derived from the prepass.",
     "- Do not call browser or shell tools until the plan is accepted.",
     "- Execute one planned check at a time and record the observed state transitions.",
-    "- Test boundary cases for each form and list after the happy path: duplicate or " +
-      "whitespace-only input, invalid formats, maximum lengths, special or wide characters, " +
-      "decimal or negative numbers, repeated submits, sort order and counts after mutation, " +
-      "stale or deleted records, direct URLs and reload persistence.",
+    ...renderBoundaryGuidance(prepass.invariants),
     "- If a check exposes a bug, call propose_finding with a typed oracle matching the " +
       "observed failure immediately, then continue or finish when the plan is covered.",
+    "- For a custom expression invariant, use oracle kind invariant_expression with its " +
+      "invariantId and an expression asserting the observed failure condition.",
     "- If a flow is not relevant after inspecting the app, say so in finish's summary.",
   );
   const text = lines.join("\n");

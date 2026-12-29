@@ -36,6 +36,13 @@ import {
 } from "../verifier/contracts.ts";
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
+import type { SymbolExtractor } from "../core/invariants/profile.ts";
+import {
+  extractBrowserSymbols,
+  pushResponseRecord,
+  truncateNetworkBody,
+  type NetworkResponseRecord,
+} from "./observers.ts";
 import {
   VIEWPORT_HEIGHT_MAX,
   VIEWPORT_HEIGHT_MIN,
@@ -161,6 +168,7 @@ export interface BrowserOptions {
   readonly engine?: BrowserEngine;
   readonly engineFactory?: (engine: BrowserEngine) => Promise<Browser>;
   readonly faults?: readonly FaultRule[];
+  readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
@@ -559,6 +567,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly httpErrorDetails: string[] = [];
   private readonly requestFailureDetails: string[] = [];
   private layoutIssueDetails: string[] = [];
+  private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
+  private readonly responseRecords: NetworkResponseRecord[] = [];
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -571,6 +581,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.engine = assertBrowserEngine(options.engine ?? "chromium");
     this.engineFactory = options.engineFactory;
     this.faults = options.faults ?? [];
+    this.symbolExtractors = options.symbolExtractors ?? {};
+    assert(Object.keys(this.symbolExtractors).length <= 128, "symbol extractors bounded");
     assert(this.faults.length <= 16, "browser fault rules must stay bounded");
     for (const rule of this.faults) {
       assert(!this.faultRemaining.has(rule.id), "browser fault rule ids must be unique");
@@ -811,11 +823,49 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     target.push(value);
   }
 
+  private async captureResponse(response: Response): Promise<void> {
+    assert(this.responseRecords.length <= 32, "response cache must be bounded");
+    try {
+      const headers = await response.allHeaders();
+      const contentType = headers["content-type"] ?? "";
+      let body = "";
+      if (contentType.includes("json") || contentType.includes("text")) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const timeout = new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve(""), 2_000);
+        });
+        try {
+          const text = await Promise.race([response.text(), timeout]);
+          body = truncateNetworkBody(text);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      }
+      const url = response.url();
+      let path = "/";
+      try {
+        path = new URL(url).pathname;
+      } catch {
+        path = url.slice(0, 200);
+      }
+      pushResponseRecord(this.responseRecords, {
+        url,
+        path,
+        status: response.status(),
+        headers,
+        body,
+      });
+    } catch {
+      return;
+    }
+  }
+
   private logResponse(response: Response): void {
     const type = response.request().resourceType();
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
     }
+    void this.captureResponse(response);
     if (response.status() >= 500) {
       this.remember(
         this.httpErrorDetails,
@@ -861,7 +911,18 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     for (const element of snapshot.elements) {
       this.lastRefs.set(element.ref, element);
     }
-    return snapshot;
+    const extractorCount = Object.keys(this.symbolExtractors).length;
+    const symbols = extractorCount === 0
+      ? {}
+      : await extractBrowserSymbols(
+        this.requirePage(),
+        this.symbolExtractors,
+        this.responseRecords,
+      );
+    assert(extractorCount <= 128, "snapshot extractor count bounded");
+    assert(Object.keys(symbols).length <= 128, "snapshot symbol count bounded");
+    assert(JSON.stringify(symbols).length <= 200_000, "snapshot symbols must stay bounded");
+    return { ...snapshot, symbols };
   }
 
   private async trySnapshot(): Promise<BrowserSnapshot | null> {

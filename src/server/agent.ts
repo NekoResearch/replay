@@ -21,6 +21,18 @@ import {
 import { formatSnapshot } from "./browser.ts";
 import { armAllowsReadFile, armPromptLines, type DiscoveryArm } from "../core/arms.ts";
 import {
+  defaultInvariantProfile,
+  effectiveViewports,
+  formatViewportPresets,
+  type InvariantProfile,
+} from "../core/invariants/profile.ts";
+import {
+  renderBoundaryGuidance,
+  renderInvariantTasks,
+} from "../core/invariants/render.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
+import type { SoftwareModel } from "../core/invariants/model.ts";
+import {
   directionPromptLines,
   type DirectionBudget,
   type PlannedDirection,
@@ -135,6 +147,10 @@ export interface AgentContext {
   readonly control?: AgentControl | null;
   readonly initialSnapshot: BrowserSnapshot;
   readonly discoveryEnabled?: boolean;
+  readonly invariantProfile?: InvariantProfile;
+  readonly invariantProfileHash?: string | null;
+  readonly targetModel?: SoftwareModel;
+  readonly targetInvariants?: readonly Invariant[];
   readonly arm?: DiscoveryArm;
   readonly direction?: PlannedDirection | null;
   readonly state: AgentStateStore;
@@ -254,6 +270,7 @@ const candidateSchema = z.object({
   severity: z.enum(["blocker", "major", "minor", "note"]),
   expected: z.string().max(600),
   actual: z.string().max(600),
+  invariantId: z.string().min(1).max(80).optional(),
   oracle: oracleSchema,
 });
 const finishSchema = z.object({
@@ -324,7 +341,7 @@ function sourcePromptLines(hasSource: boolean): string[] {
   return lines;
 }
 
-function discoveryModePromptLines(): string[] {
+function discoveryModePromptLines(invariants: readonly Invariant[]): string[] {
   assert(FINISH_RESERVE_ACTIONS >= 1, "discovery reserve must be positive");
   const lines = [
     "- Discovery mode: start by calling submit_discovery_plan with 1 to 5 bounded checks " +
@@ -335,19 +352,16 @@ function discoveryModePromptLines(): string[] {
       "the referee; fix the oracle or finish with what you actually observed.",
     "- The oracle must assert the observed failure condition (for example body code 500 " +
       "when the API reports 500), not the desired healthy behavior.",
-    "- Test boundary cases for every form and list after the happy path: duplicate or " +
-      "whitespace-only values, invalid formats, maximum lengths, wide or special characters, " +
-      "decimal or negative numbers, repeated submits, sort/count changes after mutations, " +
-      "stale or deleted records, direct URLs, reload persistence and responsive widths.",
+    ...renderBoundaryGuidance(invariants),
     "- After a layout anomaly appears in LAYOUT WARNINGS, snapshot the page and confirm it " +
       "with oracle kind layout_issue using a warning substring.",
     "- Call propose_finding immediately when you observe a defect; do not save findings for " +
-      "the end.",
+      "the end. Include invariantId when the finding maps to a rendered target invariant.",
     "- Do not finish after only the happy paths when planned checks or boundary cases remain.",
     `- Reserve the last ${FINISH_RESERVE_ACTIONS} browser actions for propose_finding and ` +
       "finish. Do not start a new flow when the reserve is active.",
   ];
-  assert(lines.length === 9, "discovery prompt lines must stay bounded");
+  assert(lines.length >= 10 && lines.length <= 18, "discovery prompt lines must stay bounded");
   return lines;
 }
 
@@ -358,12 +372,15 @@ function systemPrompt(
   shellServices: readonly string[],
   discoveryEnabled: boolean,
   arm: DiscoveryArm | undefined,
+  profile: InvariantProfile,
+  invariants: readonly Invariant[],
 ): string {
+  const viewportText = formatViewportPresets(effectiveViewports(profile));
   const lines = [
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
     `Use browser tools: ${BROWSER_TOOLS.join(", ")}.`,
-    "Use resize to test desktop (1440x900), tablet (768x1024) and mobile (390x844) widths.",
+    `Use resize with the configured viewport presets: ${viewportText}.`,
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
     "Every assistant turn must call at least one tool. Never reply with plain text only.",
@@ -375,7 +392,7 @@ function systemPrompt(
     "- Never invent behavior. Record only behavior you observed in the running application.",
     "- If target notes include test credentials, use them to sign in instead of guessing.",
     "- Users may give only a high-level goal; you own the verification.",
-    "- Define the invariants each relevant flow must preserve, then test every affected flow.",
+    "- Use the target-derived invariants shown in the prompt and test each applicable flow.",
     "- Call propose_finding with a deterministic oracle matching the failure after fresh replay.",
     "- The oracle must check observed state, shell stdout/exit, HTTP status or a browser " +
       "detector; do not use subjective prose as the oracle.",
@@ -393,7 +410,7 @@ function systemPrompt(
   }
   lines.push(...sourcePromptLines(hasSource));
   if (discoveryEnabled) {
-    lines.push(...discoveryModePromptLines());
+    lines.push(...discoveryModePromptLines(invariants));
   }
   const prompt = lines.join("\n");
   assert(prompt.length > 0, "system prompt must not be empty");
@@ -440,6 +457,18 @@ function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass |
   const discoveryLines = discoveryPrepass === null
     ? []
     : discoveryPromptLines(discoveryPrepass);
+  const targetInvariantLines = discoveryPrepass !== null ||
+    ctx.targetInvariants === undefined || ctx.targetInvariants.length === 0
+    ? []
+    : [
+        "",
+        ...renderInvariantTasks(ctx.targetInvariants, {
+          maxTasks: 24,
+          maxChars: 6_000,
+          arm: ctx.arm ?? "black-box",
+        }),
+        ...renderBoundaryGuidance(ctx.targetInvariants),
+      ];
   const targetLines: string[] = [];
   if (ctx.targetName !== null && ctx.targetName.length > 0) {
     targetLines.push(`Target: ${ctx.targetName}`);
@@ -470,6 +499,7 @@ function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass |
     "Instruction:",
     ctx.instruction,
     ...discoveryLines,
+    ...targetInvariantLines,
     "",
     "Initial page state:",
     initial,
@@ -1393,6 +1423,7 @@ const IMMEDIATE_ORACLE_KINDS = new Set<OracleSpec["kind"]>([
   "layout_issue",
   "http_status",
   "http_json_equals",
+  "invariant_expression",
 ]);
 
 function shellOracleUnavailable(state: RunState, oracle: OracleSpec): string | null {
@@ -1690,7 +1721,10 @@ function createBrowserActionTools(state: RunState) {
     resize: createBrowserTool(
       state,
       "resize",
-      "Set the viewport size in CSS pixels, for example 1440x900, 768x1024 or 390x844.",
+      `Set the viewport size in CSS pixels. Presets: ` +
+        formatViewportPresets(effectiveViewports(
+          state.ctx.invariantProfile ?? defaultInvariantProfile(),
+        )) + ".",
       resizeSchema,
     ),
     back: createBrowserTool(state, "back", "Go back in browser history.", emptyObjectSchema),
@@ -1812,6 +1846,8 @@ async function runModelTurn(
       ctx.shellServices ?? [],
       state.discoveryPrepass !== null,
       ctx.arm,
+      ctx.invariantProfile ?? defaultInvariantProfile(),
+      state.discoveryPrepass?.invariants ?? [],
     ),
     messages: [...messages],
     tools,
@@ -1998,6 +2034,25 @@ function buildRunState(
   return runState;
 }
 
+function discoveryPrepassFor(ctx: AgentContext): DiscoveryPrepass | null {
+  if (ctx.discoveryEnabled !== true) return null;
+  const prepass = buildDiscoveryPrepass({
+    targetUrl: ctx.targetUrl,
+    targetDescription: ctx.targetDescription,
+    snapshot: ctx.initialSnapshot,
+    hasShell: ctx.shell !== null,
+    instruction: ctx.instruction,
+    profile: ctx.invariantProfile ?? defaultInvariantProfile(),
+    profileHash: ctx.invariantProfileHash ?? null,
+    targetName: ctx.targetName,
+    model: ctx.targetModel,
+    invariants: ctx.targetInvariants,
+    arm: ctx.arm,
+  });
+  assert(prepass.invariants.length >= 1, "discovery prepass needs invariants");
+  return prepass;
+}
+
 export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   assert(ctx.instruction.length > 0, "agent needs an instruction");
   assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "agent max steps range");
@@ -2011,15 +2066,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   } catch {
     checkpoint = null;
   }
-  const discoveryPrepass = ctx.discoveryEnabled === true
-    ? buildDiscoveryPrepass({
-        targetUrl: ctx.targetUrl,
-        targetDescription: ctx.targetDescription,
-        snapshot: ctx.initialSnapshot,
-        hasShell: ctx.shell !== null,
-        instruction: ctx.instruction,
-      })
-    : null;
+  const discoveryPrepass = discoveryPrepassFor(ctx);
   if (checkpoint !== null) {
     const resumed = resumedAgentResult(checkpoint, discoveryPrepass);
     if (resumed !== null) {

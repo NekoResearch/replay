@@ -180,6 +180,8 @@ export interface SessionArtifacts {
   readonly coverage?: string | null;
   readonly discovery?: string | null;
   readonly directions?: string | null;
+  readonly model?: string | null;
+  readonly invariants?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
 }

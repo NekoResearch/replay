@@ -1,0 +1,1075 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  evaluateExpression,
+  evaluatePredicate,
+  evaluateTemporalFormula,
+  parseExpression,
+  temporalAlways,
+  temporalEventually,
+  temporalImplies,
+  temporalNext,
+  temporalPredicate,
+  temporalWithin,
+} from "../src/core/invariants/expression.ts";
+import { sha256Hex } from "../src/core/invariants/hash.ts";
+import {
+  defaultInvariantProfile,
+  hashInvariantProfile,
+  mergeProfileLayers,
+  parseInvariantProfile,
+} from "../src/core/invariants/profile.ts";
+import {
+  buildBlackBoxModel,
+  buildWhiteBoxModel,
+  deriveInvariantCandidates,
+  profileExtractors,
+  type SourceClaim,
+} from "../src/core/invariants/derivation.ts";
+import { makeInvariant, makeProbe, type Invariant } from "../src/core/invariants/invariant.ts";
+import {
+  armVisibilityFor,
+  filterInvariantsForArm,
+  findingPolicyForInvariant,
+  isProvenanceAdmissible,
+  provenancePolicy,
+} from "../src/core/invariants/policy.ts";
+import { validateInvariants } from "../src/core/invariants/validation.ts";
+import { buildCoverageMatrix, planProbes } from "../src/core/invariants/probe.ts";
+import {
+  evaluateInvariant,
+  evaluateInvariants,
+  observationFromSymbols,
+} from "../src/core/invariants/eval.ts";
+import {
+  renderBoundaryGuidance,
+  renderInvariantTasks,
+  renderResponsivePromptLinesForViewports,
+} from "../src/core/invariants/render.ts";
+import {
+  legacyOracleTemplates,
+  templateRegistry,
+  templatesByPack,
+} from "../src/core/invariants/templates.ts";
+import {
+  extractNetworkSymbols,
+  pushResponseRecord,
+  type NetworkResponseRecord,
+} from "../src/server/observers.ts";
+import {
+  invariantProfilePath,
+  readInvariantProfileFile,
+  resolveInvariantProfile,
+  writeInvariantProfileFile,
+} from "../src/server/invariant-profile.ts";
+import { parseOracle, evaluateOracle } from "../src/verifier/oracle.ts";
+import { runReferee } from "../src/verifier/referee.ts";
+import { extractSourceClaims } from "../src/server/spec-extractor.ts";
+import { MockLanguageModelV4 } from "ai/test";
+import { BrowserDriver } from "../src/server/browser.ts";
+import { chromiumStatus } from "../src/server/chromium.ts";
+import { runAgent } from "../src/server/agent.ts";
+import { defaultInvariantProfile as defaultProfile } from "../src/core/invariants/profile.ts";
+import { createHandler } from "../src/server/server.ts";
+import { TargetStore } from "../src/server/targets.ts";
+import { SessionStore } from "../src/server/store.ts";
+import { StateGraph } from "../src/verifier/state-graph.ts";
+import { modelWithStateGraph } from "../src/verifier/state-graph-model.ts";
+import {
+  buildSessionInvariants,
+  profileStamp,
+  writeInvariantArtifacts,
+} from "../src/server/invariant-session.ts";
+import type { SessionRecord } from "../src/server/types.ts";
+
+const tempRoot = mkdtempSync(join(tmpdir(), "replay-core-invariants-"));
+
+afterAll(() => {
+  rmSync(tempRoot, { recursive: true, force: true });
+});
+
+function contractProfile() {
+  return parseInvariantProfile({
+    version: 1,
+    id: "shop",
+    revision: "r3",
+    scope: { viewports: [{ label: "mobile", width: 390, height: 844 }] },
+    domainPriors: {
+      entities: [{ id: "cart", name: "Cart", fields: [{ name: "total", type: "money" }] }],
+    },
+    contracts: [
+      {
+        id: "cart-total-matches-items",
+        capability: "domain.entity.cart",
+        provenance: "user_contract",
+        symbols: {
+          cart: { from: "dom", selector: "[data-testid=cart]", type: "object" },
+        },
+        statement: "cart.total == sum(cart.rows, row => row.price * row.quantity)",
+        oracle: { kind: "expression", compare: "numeric_equals", tolerance: 0.01 },
+        probe: { navigate: "/cart", actions: [{ kind: "snapshot" }] },
+      },
+    ],
+  });
+}
+
+function snapshotEvidence() {
+  return {
+    targetId: "demo",
+    targetName: "Demo",
+    targetDescription: "Login credentials: admin / admin.",
+    targetUrl: "http://demo.test/",
+    instruction: "Test forms, filters and mobile widths",
+    hasShell: true,
+    snapshot: {
+      url: "http://demo.test/",
+      title: "Books",
+      elements: [
+        { ref: "e1", role: "textbox", label: "Title", detail: "" },
+        { ref: "e2", role: "button", label: "Save", detail: "" },
+        { ref: "e3", role: "link", label: "Next page", detail: "" },
+      ],
+      text: "Books Title Save Next page filter",
+      viewport: { width: 1440, height: 900 },
+      layoutWarnings: [],
+      symbols: { cart: { total: 26, rows: [{ price: 2, quantity: 3 }] } },
+    },
+  };
+}
+
+function deriveFor(profile = contractProfile()) {
+  const hash = hashInvariantProfile(profile);
+  const rawEvidence = snapshotEvidence();
+  const evidence = {
+    ...rawEvidence,
+    targetId: rawEvidence.targetId,
+    targetUrl: rawEvidence.targetUrl,
+    instruction: rawEvidence.instruction,
+    hasShell: rawEvidence.hasShell,
+    snapshot: rawEvidence.snapshot,
+  };
+  const model = buildBlackBoxModel(evidence, profile, {
+    id: profile.id,
+    revision: profile.revision,
+    hash,
+  });
+  const candidates = deriveInvariantCandidates({
+    model,
+    arm: "black-box",
+    brief: "Users must be able to save a book. Invalid input should show an error.",
+    instruction: evidence.instruction,
+    profile,
+    profileHash: hash,
+  });
+  const validated = validateInvariants(candidates, { model, arm: "black-box" });
+  return { profile, hash, model, candidates, validated };
+}
+
+function manualInvariant(overrides: Partial<Invariant> = {}): Invariant {
+  const invariant = makeInvariant({
+    id: "contract.manual",
+    title: "Manual contract",
+    kind: "contract",
+    scope: "global",
+    statement: "value == 1",
+    formula: parseExpression("value == 1"),
+    temporal: null,
+    appliesWhen: {},
+    provenance: "user_contract",
+    confidence: "confirmed",
+    validationStatus: "planned",
+    armVisibility: "both",
+    probe: makeProbe({ strategy: "Observe value" }),
+    oracle: { kind: "expression", tolerance: 0.01 },
+    cost: { actions: 2, tokens: 200 },
+    version: "1",
+    templateId: "contract.manual",
+    templatePack: "profile",
+    profileId: "default",
+    profileRevision: "1",
+    profileHash: null,
+    sourceRefs: [],
+    symbols: ["value"],
+    tags: [],
+    ...overrides,
+  });
+  return invariant;
+}
+
+describe("expression parser and evaluator", () => {
+  test("parses arithmetic, comparisons and lambda collection functions", () => {
+    const expression = parseExpression(
+      "sum(rows, r => r.price * r.quantity) == total && unique(rows, \"id\")",
+    );
+    const result = evaluatePredicate(expression, {
+      symbols: {
+        rows: [
+          { price: 2, quantity: 3, id: "a" },
+          { price: 4, quantity: 5, id: "b" },
+        ],
+        total: 26,
+      },
+    });
+    expect(result.status).toBe("true");
+    expect(evaluatePair("1 + 2 * 3 == 7")).toBe("true");
+    expect(evaluatePair("10 / 2 - 3 == 2")).toBe("true");
+    expect(evaluatePair("3 > 2 && 2 <= 2 && 1 != 2")).toBe("true");
+    expect(evaluatePair("(1 + 2) * 3 == 9 && not(false) && !false")).toBe("true");
+    const aggregate = evaluatePredicate(
+      parseExpression(
+        "all(rows, r => r.price > 0) && any(rows, r => r.price == 2) && " +
+          "count(rows, r => r.price > 0) == 2 && 3 not in ids",
+      ),
+      { symbols: { rows: [{ price: 2 }, { price: 3 }], ids: [1, 2] } },
+    );
+    expect(aggregate.status).toBe("true");
+  });
+
+  test("uses numeric tolerance and supports bounded helper functions", () => {
+    const tolerance = evaluatePredicate(parseExpression("value == 10.005"), {
+      symbols: { value: 10 },
+      tolerance: 0.01,
+    });
+    expect(tolerance.status).toBe("true");
+    expect(() => parseExpression("subset([], values)")).toThrow();
+    const simpler = evaluatePredicate(
+      parseExpression(
+        "within(round(1.234, 2), 1.23, 0.001) && contains(tags, \"a\") && " +
+          "sorted(values, \"n\") && matches(\"abc\", \"^a\")",
+      ),
+      { symbols: { tags: ["a", "b"], values: [{ n: 1 }, { n: 2 }] } },
+    );
+    expect(simpler.status).toBe("true");
+  });
+
+  test("reports missing symbols as unverifiable and rejects malformed input", () => {
+    expect(evaluatePredicate(parseExpression("missing == 1"), { symbols: {} }).status)
+      .toBe("unverifiable");
+    expect(evaluatePredicate(parseExpression("a == 1"), { symbols: { a: "x" } }).status)
+      .toBe("false");
+    for (const bad of ["", "1 +", "foo(", "a &&", "sum(1, )", "'unterminated"]) {
+      expect(() => parseExpression(bad)).toThrow();
+    }
+  });
+
+  test("evaluates bounded temporal operators over observed traces", () => {
+    const trace = [
+      observationFromSymbols({ ok: true }),
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: true }),
+    ];
+    const ok = temporalPredicate(parseExpression("ok == true"));
+    expect(evaluateTemporalFormula(temporalAlways(ok), trace).status).toBe("false");
+    expect(evaluateTemporalFormula(temporalEventually(ok), trace).status).toBe("true");
+    expect(evaluateTemporalFormula(temporalNext(ok), trace).status).toBe("false");
+    expect(evaluateTemporalFormula(temporalWithin(2, ok), trace).status).toBe("true");
+    expect(evaluateTemporalFormula(temporalImplies(ok, ok), trace).status).toBe("true");
+    expect(evaluateTemporalFormula(temporalAlways(ok), []).status).toBe("unverifiable");
+  });
+});
+
+function evaluatePair(source: string): string {
+  const values: Record<string, unknown> = {
+    rows: [{ price: 2, quantity: 3, id: "a" }],
+    total: 6,
+    tags: ["a"],
+    values: [{ n: 1 }],
+  };
+  const result = evaluatePredicate(parseExpression(source), {
+    symbols: values as never,
+  });
+  return result.status;
+}
+
+describe("profile schema, hash, layering and files", () => {
+  test("hashes canonical profiles with sha256 and layers layers in order", () => {
+    expect(sha256Hex("abc")).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    const first = parseInvariantProfile({
+      version: 1,
+      revision: "a",
+      scope: { entryPoints: ["/home"] },
+      contracts: [{ id: "first", statement: "value == 1" }],
+    });
+    const second = { revision: "b", roles: [{ id: "admin" }] };
+    const merged = mergeProfileLayers([{
+      version: 1,
+      revision: "a",
+      scope: { entryPoints: ["/home"] },
+      contracts: [{ id: "first", statement: "value == 1" }],
+    }, second]);
+    expect(merged.revision).toBe("b");
+    expect(merged.scope.entryPoints).toEqual(["/home"]);
+    expect(merged.contracts.length).toBe(1);
+    expect(merged.roles.length).toBe(1);
+    const equivalent = parseInvariantProfile({
+      version: 1,
+      revision: "a",
+      scope: { entryPoints: ["/home"] },
+      contracts: [{ id: "first", statement: "value == 1" }],
+    });
+    expect(hashInvariantProfile(first)).toBe(hashInvariantProfile(equivalent));
+    expect(hashInvariantProfile(first).length).toBe(64);
+  });
+
+  test("rejects secrets, unknown keys, invalid contracts and invalid temporal bounds", () => {
+    expect(() => parseInvariantProfile({ version: 1, secretToken: "x" })).toThrow();
+    expect(() => parseInvariantProfile({ version: 1, password: "x" })).toThrow();
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{ id: "bad", statement: "1 +" }],
+    })).toThrow(/statement/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{ id: "bad-temporal", statement: "a == 1", temporal: "within" }],
+    })).toThrow(/withinSteps/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{ id: "bad-extractor", symbols: { x: { from: "dom" } }, statement: "x == 1" }],
+    })).toThrow(/selector/);
+    expect(defaultInvariantProfile().id).toBe("default");
+  });
+
+  test("reads, writes and layers invariant profile files with session override", () => {
+    const root = join(tempRoot, "profile-project");
+    mkdirSync(join(root, ".replay", "target"), { recursive: true });
+    expect(readInvariantProfileFile(root)).toBeNull();
+    const binding = resolveInvariantProfile(root, null);
+    expect(binding.source).toBe("default");
+    expect(binding.hash.length).toBe(64);
+    writeInvariantProfileFile(root, {
+      version: 1,
+      id: "shop",
+      revision: "r1",
+      scope: { entryPoints: ["/shop"] },
+    });
+    expect(existsSync(invariantProfilePath(root))).toBe(true);
+    const file = readInvariantProfileFile(root);
+    expect(file?.id).toBe("shop");
+    const overridden = resolveInvariantProfile(root, {
+      version: 1,
+      revision: "r2",
+      scope: { entryPoints: ["/override"] },
+    });
+    expect(overridden.source).toBe("layered");
+    expect(overridden.revision).toBe("r2");
+    expect(overridden.config.scope.entryPoints).toEqual(["/override"]);
+    expect(overridden.config.id).toBe("shop");
+    expect(readFileSync(invariantProfilePath(root), "utf8")).toContain("\"shop\"");
+  });
+});
+
+describe("software model and invariant derivation", () => {
+  test("builds a black-box model from capabilities, form fields and profile domain", () => {
+    const profile = contractProfile();
+    const hash = hashInvariantProfile(profile);
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, {
+      id: profile.id,
+      revision: profile.revision,
+      hash,
+    });
+    const capabilityIds = model.capabilities.map((capability) => capability.id);
+    expect(capabilityIds).toContain("runtime");
+    expect(capabilityIds).toContain("form");
+    expect(capabilityIds).toContain("query");
+    expect(capabilityIds).toContain("responsive");
+    expect(capabilityIds).toContain("operation.create");
+    expect(capabilityIds).toContain("role.admin");
+    expect(model.entities.some((entity) => entity.id === "entity.cart")).toBe(true);
+    expect(model.symbols[0]?.name).toBe("cart");
+    expect(model.views[0]?.responsive).toBe(true);
+    expect(model.missingCapabilities).toEqual([]);
+  });
+
+  test("derives validated invariants with provenance and custom contracts", () => {
+    const result = deriveFor();
+    const ids = result.validated.accepted.map((invariant) => invariant.id);
+    expect(ids).toContain("contract.cart-total-matches-items");
+    expect(ids.some((id) => id.startsWith("brief.requirement."))).toBe(true);
+    expect(ids).toContain("operation.create_appears.created-record");
+    expect(result.candidates.every((invariant) =>
+      invariant.profileHash === result.hash
+    )).toBe(true);
+    expect(result.validated.accepted.every((invariant) =>
+      invariant.validationStatus === "planned" || invariant.validationStatus === "held"
+    )).toBe(true);
+    expect(templatesByPack("implicit_runtime").length).toBeGreaterThan(4);
+    expect(templateRegistry().get("collection.count_equals_rows")?.kind).toBe("collection");
+    expect(legacyOracleTemplates()).toContain("load_clean");
+  });
+
+  test("instantiates custom declarative template packs from a profile", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      id: "pack-project",
+      revision: "r1",
+      domainPriors: {
+        entities: [{ id: "cart", name: "Cart", fields: [{ name: "total", type: "money" }] }],
+      },
+      templatePacks: [{
+        id: "shop_pack",
+        version: "2",
+        templates: [{
+          id: "shop_pack.cart_total",
+          kind: "contract",
+          scope: "query",
+          title: "Cart total",
+          statement: "Cart total equals the line items.",
+          legacyOracleTemplate: "custom_observed",
+          oracleKind: "expression",
+          requiredCapabilities: ["domain.entity.cart"],
+          formula: "cart.total == sum(cart.rows, r => r.price * r.quantity)",
+        }],
+      }],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "Check the cart",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const custom = candidates.find((invariant) => invariant.templatePack === "shop_pack");
+    expect(custom).toBeDefined();
+    expect(custom?.formula?.kind).toBe("binary");
+    expect(custom?.oracle.kind).toBe("expression");
+    expect(() => parseInvariantProfile({
+      version: 1,
+      templatePacks: [{
+        id: "bad_pack",
+        templates: [{
+          id: "wrong_prefix.total",
+          kind: "contract",
+          scope: "global",
+          title: "Bad",
+          statement: "Bad template.",
+        }],
+      }],
+    })).toThrow(/pack id/);
+  });
+
+  test("keeps source invariants out of black-box derivations and uses them in white-box", () => {
+    const black = deriveFor();
+    const sourceClaims: SourceClaim[] = [{
+      id: "api-01",
+      kind: "api",
+      subject: "POST /bookmarks",
+      statement: "POST /bookmarks must keep its runtime contract.",
+      provenance: "source",
+      path: "app.ts",
+      roleId: null,
+      templateId: "differential.api_render",
+      formulaText: null,
+      confidence: "supported",
+    }];
+    const whiteModel = buildWhiteBoxModel({
+      blackBox: snapshotEvidence(),
+      changedFiles: ["app.ts"],
+      diff: "diff --git a/app.ts b/app.ts",
+      revision: "abc1234",
+      base: "main",
+      claims: sourceClaims,
+    }, contractProfile(), { id: "shop", revision: "r3", hash: "a".repeat(64) });
+    expect(whiteModel.capabilities.map((item) => item.id)).toContain("diff.changed");
+    const white = deriveInvariantCandidates({
+      model: whiteModel,
+      arm: "white-box",
+      brief: "Users must be able to save a book.",
+      instruction: "Test the API",
+      profile: contractProfile(),
+      profileHash: "a".repeat(64),
+      sourceClaims,
+    });
+    expect(white.some((invariant) => invariant.provenance === "source")).toBe(true);
+    const blackWithClaims = deriveInvariantCandidates({
+      model: black.model,
+      arm: "black-box",
+      brief: "Users must be able to save a book.",
+      instruction: "Test the API",
+      profile: black.profile,
+      profileHash: black.hash,
+      sourceClaims,
+    });
+    expect(blackWithClaims.every((invariant) => invariant.provenance !== "source")).toBe(true);
+    expect(blackWithClaims.every((invariant) =>
+      isProvenanceAdmissible(invariant.provenance, "black-box")
+    )).toBe(true);
+  });
+
+  test("trace regularities remain hypotheses until corroborated by an independent source", () => {
+    const observations = [
+      observationFromSymbols({ total: 26, other: 1 }),
+      observationFromSymbols({ total: 26, other: 2 }),
+      observationFromSymbols({ total: 26, other: 3 }),
+    ];
+    const profile = defaultInvariantProfile();
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const trace = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: null,
+      observations,
+    }).filter((invariant) => invariant.provenance === "trace");
+    expect(trace.length).toBeGreaterThan(0);
+    expect(trace.every((invariant) => invariant.confidence === "hypothesis")).toBe(true);
+    const tracePolicy = provenancePolicy("trace");
+    expect(tracePolicy.traceOnly).toBe(true);
+    expect(findingPolicyForInvariant(trace[0] as Invariant, "black-box")
+      .requiresFreshConfirmation).toBe(true);
+    const source = manualInvariant({ provenance: "source", armVisibility: "white-box" });
+    expect(isProvenanceAdmissible("source", "black-box")).toBe(false);
+    expect(isProvenanceAdmissible("source", "white-box")).toBe(true);
+    expect(armVisibilityFor("source")).toBe("white-box");
+    expect(filterInvariantsForArm([source, manualInvariant()], "black-box").length).toBe(1);
+    expect(findingPolicyForInvariant(source, "black-box").allowed).toBe(false);
+  });
+});
+
+describe("validation, probes, evaluation and rendering", () => {
+  test("skips invariants whose capabilities are absent and evaluates custom contracts", () => {
+    const result = deriveFor();
+    const custom = result.validated.accepted.find((invariant) =>
+      invariant.id === "contract.cart-total-matches-items"
+    );
+    expect(custom).toBeDefined();
+    if (custom === undefined) return;
+    expect(validateInvariants([
+      manualInvariant({
+        id: "contract.missing",
+        appliesWhen: {
+          allCapabilities: ["missing"],
+          anyCapabilities: [],
+          noneCapabilities: [],
+          requiredSymbols: [],
+          responsive: null,
+        },
+      }),
+    ], { model: result.model, arm: "black-box" }).skipped.length).toBe(1);
+    const good = observationFromSymbols({
+      cart: { total: 26, rows: [{ price: 2, quantity: 3 }, { price: 4, quantity: 5 }] },
+    });
+    expect(evaluateInvariant(custom, { observations: [good] }).status).toBe("held");
+    const bad = observationFromSymbols({
+      cart: { total: 27, rows: [{ price: 2, quantity: 3 }] },
+    });
+    expect(evaluateInvariant(custom, { observations: [bad] }).status).toBe("falsified");
+    const incomplete = observationFromSymbols({ cart: { total: 27 } });
+    expect(evaluateInvariant(custom, { observations: [incomplete] }).status)
+      .toBe("unverifiable");
+    expect(evaluateInvariant(custom, { observations: [observationFromSymbols({})] }).status)
+      .toBe("unverifiable");
+    expect(evaluateInvariant(custom, { observations: [], applicable: false }).status)
+      .toBe("skipped");
+  });
+
+  test("ranks probes and produces a bounded coverage matrix", () => {
+    const result = deriveFor();
+    const tasks = planProbes(result.model, result.validated.accepted, {
+      maxProbes: 5,
+      maxActions: 20,
+    });
+    expect(tasks.length).toBeLessThanOrEqual(5);
+    expect(tasks[0]?.invariantId).toBe("contract.cart-total-matches-items");
+    expect(tasks.every((task) => task.cost.actions >= 0)).toBe(true);
+    const matrix = buildCoverageMatrix(result.model, result.validated.accepted, {
+      sessionId: "s-test",
+    });
+    expect(matrix.cells.length).toBeGreaterThan(5);
+    expect(matrix.coveredCount + matrix.uncoveredCount).toBe(matrix.cells.length);
+    expect(matrix.cells.some((cell) => cell.dimension === "capability")).toBe(true);
+    expect(matrix.cells.some((cell) => cell.dimension === "invariant_kind")).toBe(true);
+  });
+
+  test("renders invariant tasks without leaking source details into black-box prompts", () => {
+    const result = deriveFor();
+    const lines = renderInvariantTasks(result.validated.accepted, {
+      maxTasks: 24,
+      maxChars: 8_000,
+      arm: "black-box",
+    });
+    expect(lines.join("\n")).toContain("contract.cart-total-matches-items");
+    expect(lines.length).toBeLessThanOrEqual(24 * 3 + 1);
+    const source = manualInvariant({
+      id: "source.secret",
+      provenance: "source",
+      armVisibility: "white-box",
+      statement: "src/private.ts must match runtime",
+    });
+    const blackRender = renderInvariantTasks([source], { arm: "black-box" }).join("\n");
+    expect(blackRender).not.toContain("source.secret");
+    expect(renderBoundaryGuidance(result.validated.accepted).join("\n")).toContain("form fields");
+    expect(renderResponsivePromptLinesForViewports([
+      { label: "mobile", width: 390, height: 844 },
+    ]).join("\n")).toContain("390x844");
+  });
+
+  test("evaluates detector and layout oracles with typed observations", () => {
+    const detector = manualInvariant({
+      id: "runtime.page_error",
+      provenance: "universal_runtime",
+      oracle: { kind: "detector", detector: "page_error", tolerance: null },
+      formula: null,
+    });
+    const layout = manualInvariant({
+      id: "layout.overlap",
+      oracle: { kind: "layout_issue", warning: "overlap", tolerance: null },
+      formula: null,
+    });
+    const clean = observationFromSymbols({});
+    expect(evaluateInvariant(detector, { observations: [clean] }).status).toBe("held");
+    const broken = observationFromSymbols({}, { detectorKinds: ["page_error"] });
+    expect(evaluateInvariant(detector, { observations: [broken] }).status).toBe("falsified");
+    const overlap = observationFromSymbols({}, { layoutWarnings: ["overlap a b"] });
+    expect(evaluateInvariant(layout, { observations: [overlap] }).status).toBe("falsified");
+    expect(evaluateInvariants([detector, layout], { observations: [clean] }).length).toBe(2);
+  });
+});
+
+describe("observer extraction and custom oracle integration", () => {
+  test("extracts network, JSON pointer and header symbols from cached responses", () => {
+    const records: NetworkResponseRecord[] = [];
+    pushResponseRecord(records, {
+      url: "http://demo.test/api/cart",
+      path: "/api/cart",
+      status: 200,
+      headers: { "content-type": "application/json", "x-cart-total": "26" },
+      body: JSON.stringify({ total: 26, rows: [{ price: 2 }] }),
+    });
+    const symbols = extractNetworkSymbols({
+      total: { from: "json", path: "/api/cart", jsonPointer: "/total", type: "number" },
+      rows: { from: "json", path: "/api/cart", jsonPointer: "/rows", type: "collection" },
+      headerTotal: { from: "header", path: "/api/cart", header: "x-cart-total", type: "number" },
+    }, records);
+    expect(symbols["total"]).toBe(26);
+    expect(symbols["rows"]).toEqual([{ price: 2 }]);
+    expect(symbols["headerTotal"]).toBe("26");
+    expect(extractNetworkSymbols({
+      missing: { from: "json", path: "/missing", jsonPointer: "/x", type: "string" },
+    }, records)["missing"]).toBeUndefined();
+  });
+
+  test("accepts invariant_expression oracles and rejects malformed expressions", async () => {
+    const oracle = parseOracle({
+      kind: "invariant_expression",
+      invariantId: "contract.cart-total-matches-items",
+      expression: "cart.total == 26",
+      tolerance: 0.01,
+    });
+    const snapshot = {
+      url: "http://demo.test/cart",
+      title: "Cart",
+      elements: [],
+      text: "Cart",
+      symbols: { cart: { total: 26 } },
+    };
+    const matched = await evaluateOracle(oracle, {
+      snapshot,
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+    });
+    expect(matched.passed).toBe(true);
+    expect(matched.blocked).toBe(false);
+    const missing = await evaluateOracle(oracle, {
+      snapshot: { ...snapshot, symbols: {} },
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+    });
+    expect(missing.blocked).toBe(true);
+    expect(() => parseOracle({
+      kind: "invariant_expression",
+      invariantId: "contract.x",
+      expression: "1 +",
+    })).toThrow();
+  });
+
+  test("referee quarantines a black-box candidate tied to a source-derived invariant", async () => {
+    const artifactsDir = join(tempRoot, "referee-policy");
+    mkdirSync(artifactsDir, { recursive: true });
+    const invariant = manualInvariant({
+      id: "source.only",
+      provenance: "source",
+      armVisibility: "white-box",
+    });
+    const result = await runReferee({
+      sessionId: "s-policy-12345678",
+      artifactsDir,
+      mode: "ad-hoc",
+      target: null,
+      profile: null,
+      scenario: [],
+      scenarioOverflow: false,
+      candidates: [{
+        id: "cand-01",
+        title: "Source-only finding",
+        severity: "major",
+        expected: "value",
+        actual: "missing",
+        oracle: { kind: "text_present", text: "value" },
+        stepCount: 0,
+        invariantId: invariant.id,
+      }],
+      invariants: [invariant],
+      arm: "black-box",
+      legacyFindings: [],
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+      budgetExhausted: false,
+      signal: new AbortController().signal,
+    });
+    expect(result.findings.length).toBe(0);
+    expect(result.quarantinedFindings.length).toBe(1);
+    expect(result.report.candidates[0]?.reason).toContain("not admissible");
+  });
+
+  test("merges crawled state graph nodes and edges into the software model", () => {
+    const profile = contractProfile();
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const graph = new StateGraph();
+    const first = graph.recordState({
+      url: "http://demo.test/books",
+      title: "Books",
+      elements: [],
+      text: "Books",
+    }, 1);
+    const second = graph.recordState({
+      url: "http://demo.test/books/new",
+      title: "New book",
+      elements: [],
+      text: "New book",
+    }, 2);
+    graph.addEdge(first.node.id, second.node.id, "click", "{\"ref\":\"e1\"}", 2, true);
+    const merged = modelWithStateGraph(model, graph.toSnapshot());
+    expect(merged.states.length).toBeGreaterThan(model.states.length);
+    expect(merged.transitions.some((item) => item.provenance === "trace")).toBe(true);
+    expect(merged.states.every((item) => item.route !== null)).toBe(true);
+  });
+
+  test("builds and writes session invariant artifacts with profile provenance", () => {
+    const profile = contractProfile();
+    const binding = {
+      id: profile.id,
+      revision: profile.revision,
+      hash: hashInvariantProfile(profile),
+      config: profile,
+      source: "file" as const,
+    };
+    const record = {
+      id: "s-artifacts-12345678",
+      targetId: "demo",
+      targetName: "Demo",
+      targetDescription: "Login credentials: admin / admin.",
+      instruction: "Test cart and forms",
+      targetUrl: "http://demo.test/",
+      source: null,
+    } as unknown as SessionRecord;
+    const snapshot = snapshotEvidence().snapshot;
+    const context = buildSessionInvariants({
+      record,
+      binding,
+      snapshot,
+      shellAvailable: true,
+      arm: "black-box",
+    });
+    expect(context.invariants.some((item) => item.templateId === "profile.contract")).toBe(true);
+    expect(context.model.profile?.hash).toBe(binding.hash);
+    expect(profileStamp(binding)).toMatchObject({ id: "shop", revision: "r3" });
+    const dir = join(tempRoot, "session-artifacts");
+    mkdirSync(dir, { recursive: true });
+    writeInvariantArtifacts(dir, record, context, "black-box", context.invariants);
+    const modelArtifact = JSON.parse(readFileSync(join(dir, "model.json"), "utf8"));
+    const invariantArtifact = JSON.parse(readFileSync(join(dir, "invariants.json"), "utf8"));
+    expect(modelArtifact.profile.hash).toBe(binding.hash);
+    expect(invariantArtifact.profile.hash).toBe(binding.hash);
+    expect(invariantArtifact.arm).toBe("black-box");
+    expect(invariantArtifact.invariants.length).toBe(context.invariants.length);
+    expect(invariantArtifact.probes.length).toBeGreaterThan(0);
+    expect(invariantArtifact.invariants.every((item: { readonly provenance: string }) =>
+      item.provenance !== "source" && item.provenance !== "diff"
+    )).toBe(true);
+  });
+
+  test("extracts spec-first source claims from changed files in white-box mode", () => {
+    const repo = join(tempRoot, "source-project");
+    mkdirSync(join(repo, ".replay", "target"), { recursive: true });
+    writeFileSync(
+      join(repo, "app.ts"),
+      "app.post('/api/items', handler)\nconst schema = { email: { required: true } }\n",
+    );
+    const claims = extractSourceClaims({
+      repoRoot: realpathSync(repo),
+      branch: "feature",
+      revision: "abc123",
+      baseBranch: "main",
+      changedFiles: ["app.ts"],
+      diffStat: " app.ts | 2 ++",
+      diff: "diff --git a/app.ts b/app.ts",
+      dirty: false,
+      truncated: false,
+    });
+    expect(claims.length).toBeGreaterThan(0);
+    expect(claims.some((claim) =>
+      claim.kind === "api" && claim.subject.includes("POST")
+    )).toBe(true);
+    expect(claims.some((claim) => claim.provenance === "diff")).toBe(true);
+    expect(profileExtractors(contractProfile()).cart).toBeDefined();
+    expect(makeInvariant({
+      id: "x.y",
+      title: "x",
+      kind: "contract",
+      scope: "global",
+      statement: "x == 1",
+      formula: parseExpression("x == 1"),
+      temporal: null,
+      appliesWhen: {},
+      provenance: "user_contract",
+      confidence: "confirmed",
+      validationStatus: "planned",
+      armVisibility: "both",
+      probe: makeProbe({ strategy: "check" }),
+      oracle: { kind: "expression", tolerance: 0.01 },
+      cost: { actions: 1, tokens: 10 },
+      version: "1",
+      templateId: "x.y",
+      templatePack: "profile",
+      profileId: "default",
+      profileRevision: "1",
+      profileHash: null,
+      sourceRefs: [],
+      symbols: [],
+      tags: [],
+    }).id).toBe("x.y");
+  });
+});
+
+
+function liveCartProfile() {
+  return parseInvariantProfile({
+    version: 1,
+    id: "cart-live",
+    revision: "r1",
+    domainPriors: {
+      entities: [{ id: "cart", name: "Cart", fields: [{ name: "total", type: "money" }] }],
+    },
+    contracts: [{
+      id: "cart-total-matches-items",
+      capability: "domain.entity.cart",
+      provenance: "user_contract",
+      symbols: {
+        "cart.total": { from: "dom", selector: "[data-testid=cart-total]", type: "money" },
+        "cart.rows": {
+          from: "dom",
+          selector: "[data-testid=cart-row]",
+          type: "collection",
+          fields: {
+            price: {
+              from: "dom",
+              selector: "[data-price]",
+              attribute: "data-price",
+              type: "money",
+            },
+            quantity: {
+              from: "dom",
+              selector: "[data-quantity]",
+              attribute: "data-quantity",
+              type: "integer",
+            },
+          },
+        },
+      },
+      statement: "cart.total == sum(cart.rows, row => row.price * row.quantity)",
+      oracle: { kind: "expression", compare: "numeric_equals", tolerance: 0.01 },
+      probe: { navigate: "/cart", actions: [{ kind: "snapshot" }] },
+    }],
+  });
+}
+
+function liveCartPage(): Response {
+  const html = "<html><head><title>Cart</title></head><body>" +
+    "<div data-testid=\"cart-total\">999</div>" +
+    "<div data-testid=\"cart-row\">" +
+    "<span data-price=\"2\" data-quantity=\"3\">x</span></div></body></html>";
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+function liveCartModel(prompts: string[]): MockLanguageModelV4 {
+  const planCall = {
+    type: "tool-call" as const,
+    toolCallId: "call-1",
+    toolName: "submit_discovery_plan",
+    input: JSON.stringify({ checks: [{
+      id: "load-clean",
+      goal: "Confirm the cart page loads.",
+      template: "load_clean",
+      symbols: ["page: Cart"],
+      steps: ["Snapshot the page."],
+      priority: 1,
+    }] }),
+  };
+  const findingCall = {
+    type: "tool-call" as const,
+    toolCallId: "call-2",
+    toolName: "propose_finding",
+    input: JSON.stringify({
+      title: "Cart total does not match lines",
+      severity: "major",
+      expected: "Total equals sum of rows",
+      actual: "Total is 999 while rows sum to 6",
+      invariantId: "contract.cart-total-matches-items",
+      oracle: {
+        kind: "invariant_expression",
+        invariantId: "contract.cart-total-matches-items",
+        expression: "cart.total != sum(cart.rows, r => r.price * r.quantity)",
+        tolerance: 0.01,
+      },
+    }),
+  };
+  const finishCall = {
+    type: "tool-call" as const,
+    toolCallId: "call-3",
+    toolName: "finish",
+    input: JSON.stringify({ status: "failed", summary: "Cart mismatch", findings: [] }),
+  };
+  return new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      prompts.push(JSON.stringify(options.prompt));
+      const content = prompts.length === 1 ? [planCall] :
+        prompts.length === 2 ? [findingCall] : [finishCall];
+      return {
+        content,
+        finishReason: { unified: "tool-calls" as const, raw: undefined },
+        usage: {
+          inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: 5, text: 5, reasoning: undefined },
+        },
+        warnings: [],
+      } as never;
+    },
+  });
+}
+
+describe("live replay browser integration", () => {
+  test("extracts custom symbols, evaluates contracts and records expression oracles", async () => {
+    if (!chromiumStatus().installed) return;
+    const profile = liveCartProfile();
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: liveCartPage });
+    const artifactsDir = join(tempRoot, "live-browser");
+    mkdirSync(artifactsDir, { recursive: true });
+    const browser = new BrowserDriver({
+      targetUrl: `http://127.0.0.1:${server.port}/cart`,
+      sessionId: "s-live-12345678",
+      artifactsDir,
+      recording: "fast",
+      symbolExtractors: profileExtractors(profile),
+      onLog: () => {},
+    });
+    const prompts: string[] = [];
+    try {
+      const snapshot = await browser.launch();
+      expect(snapshot.symbols?.["cart.total"]).toBe(999);
+      expect(snapshot.symbols?.["cart.rows"]).toEqual([{ price: 2, quantity: 3 }]);
+      const result = await runAgent({
+        sessionId: "s-live-12345678",
+        instruction: "Test the cart",
+        targetUrl: `http://127.0.0.1:${server.port}/cart`,
+        targetName: "Cart",
+        targetDescription: null,
+        source: null,
+        maxSteps: 8,
+        model: "zai/glm-4.7",
+        languageModel: liveCartModel(prompts),
+        signal: new AbortController().signal,
+        browser,
+        shell: null,
+        initialSnapshot: snapshot,
+        discoveryEnabled: true,
+        arm: "black-box",
+        invariantProfile: profile,
+        invariantProfileHash: hashInvariantProfile(profile),
+        state: { load: () => null, save: () => {} },
+        onEvent: () => {},
+      });
+      expect(result.candidates.length).toBe(1);
+      expect(result.candidates[0]?.invariantId).toBe("contract.cart-total-matches-items");
+      expect(result.candidates[0]?.oracle.kind).toBe("invariant_expression");
+      expect(prompts[0]).toContain("contract.cart-total-matches-items");
+      expect(prompts[0]).toContain("Target-derived invariants");
+      expect(defaultProfile().id).toBe("default");
+    } finally {
+      await browser.close().catch(() => undefined);
+      server.stop(true);
+    }
+  }, 120_000);
+});
+
+describe("invariant profile HTTP API", () => {
+  test("writes and reads target invariant profiles through the runtime route", async () => {
+    const root = join(tempRoot, "api-project");
+    mkdirSync(join(root, ".replay", "target"), { recursive: true });
+    writeFileSync(join(root, ".replay", "target", "Dockerfile"), "FROM scratch\n");
+    writeFileSync(join(root, ".replay", "target.json"), JSON.stringify({
+      version: 1,
+      id: "api-invariant-profile",
+      name: "API invariant profile",
+      build: { kind: "dockerfile", dockerfile: ".replay/target/Dockerfile", context: "." },
+      entryPort: 8080,
+      health: { path: "/", expectStatus: 200 },
+    }));
+    const targets = new TargetStore(join(tempRoot, "profile-targets.json"));
+    const target = targets.create({
+      name: "Profile target",
+      url: "http://127.0.0.1:50800/",
+      repoRoot: root,
+    });
+    const store = new SessionStore(join(tempRoot, "profile-sessions"));
+    const handler = createHandler({ targets, store });
+    const put = await handler(new Request(
+      `http://127.0.0.1:4174/api/targets/${target.id}/invariant-profile`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          version: 1,
+          id: "shop",
+          revision: "r5",
+          contracts: [{ id: "positive", statement: "value > 0" }],
+        }),
+      },
+    ));
+    expect(put.status).toBe(200);
+    const putBody = await put.json() as { readonly hash: string; readonly revision: string };
+    expect(putBody.hash.length).toBe(64);
+    expect(putBody.revision).toBe("r5");
+    const get = await handler(new Request(
+      `http://127.0.0.1:4174/api/targets/${target.id}/invariant-profile`,
+    ));
+    expect(get.status).toBe(200);
+    const getBody = await get.json() as {
+      readonly effective: { readonly contracts: unknown[] };
+      readonly source: string;
+    };
+    expect(getBody.effective.contracts.length).toBe(1);
+    expect(getBody.source).toBe("file");
+    const bad = await handler(new Request(
+      `http://127.0.0.1:4174/api/targets/${target.id}/invariant-profile`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ version: 1, contracts: [{ id: "bad", statement: "1 +" }] }),
+      },
+    ));
+    expect(bad.status).toBe(400);
+  });
+});

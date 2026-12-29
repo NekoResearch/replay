@@ -29,6 +29,7 @@ export interface CandidateFinding {
   readonly actual: string;
   readonly oracle: OracleSpec;
   readonly stepCount: number;
+  readonly invariantId?: string;
 }
 
 export function candidateIdFor(index: number): string {
@@ -68,6 +69,13 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
   ) {
     throw new CandidateFindingError("candidate stepCount must be bounded");
   }
+  const invariantIdRaw = record["invariantId"];
+  if (invariantIdRaw !== undefined && invariantIdRaw !== null) {
+    if (typeof invariantIdRaw !== "string" || invariantIdRaw.length === 0 ||
+      invariantIdRaw.length > 80) {
+      throw new CandidateFindingError("candidate invariantId must be bounded");
+    }
+  }
   let oracle: OracleSpec;
   try {
     oracle = parseOracle(record["oracle"]);
@@ -85,6 +93,7 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
     actual,
     oracle,
     stepCount,
+    ...(typeof invariantIdRaw === "string" ? { invariantId: invariantIdRaw } : {}),
   };
   assert(candidate.stepCount <= SCENARIO_STEPS_MAX, "candidate step count bounded");
   assert(candidate.oracle.kind.length > 0, "candidate oracle kind must exist");
@@ -117,6 +126,7 @@ export function makeCandidateInput(
     readonly expected: string;
     readonly actual: string;
     readonly oracle: OracleSpec;
+    readonly invariantId?: string;
   },
   stepCount: number,
 ): CandidateFinding {
@@ -130,6 +140,9 @@ export function makeCandidateInput(
     actual: input.actual.slice(0, MAX_TEXT_CHARS),
     oracle: input.oracle,
     stepCount,
+    ...(input.invariantId === undefined || input.invariantId.length === 0
+      ? {}
+      : { invariantId: input.invariantId.slice(0, 80) }),
   };
   assert(candidate.id.length > 0, "candidate id must exist");
   assert(candidate.title.length > 0, "candidate title must exist");

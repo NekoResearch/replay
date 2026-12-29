@@ -1,0 +1,628 @@
+import { z } from "zod";
+import { assert } from "../../manifest.ts";
+import { sha256Hex } from "./hash.ts";
+import { ExpressionError, parseExpression } from "./expression.ts";
+import {
+  INVARIANT_KINDS,
+  INVARIANT_ORACLE_KINDS,
+  INVARIANT_PROVENANCES,
+  INVARIANT_SCOPES,
+} from "./invariant.ts";
+import {
+  INVARIANT_PROFILE_BYTES_MAX,
+  PROFILE_CONTRACTS_MAX,
+  PROFILE_ENTITIES_MAX,
+  PROFILE_EXTRACTORS_MAX,
+  PROFILE_FIELDS_MAX,
+  PROFILE_ROLES_MAX,
+  PROFILE_STRING_LIST_MAX,
+  PROFILE_TEMPLATE_PACKS_MAX,
+  PROFILE_VIEWPORTS_MAX,
+  PROFILE_WAIVERS_MAX,
+} from "./limits.ts";
+
+export class InvariantProfileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvariantProfileError";
+  }
+}
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const PATH_PATTERN = /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,499}$/;
+const SELECTOR_PATTERN = /^[A-Za-z0-9#._\-\[\]="'(): >+~*,^$|]{1,200}$/;
+const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
+const ALLOWED_SECRET_KEYS = new Set([
+  "password_env",
+  "username_env",
+  "credential_envs",
+  "tokens",
+]);
+const FIELD_TYPES = [
+  "string", "number", "integer", "money", "boolean", "date", "datetime", "url", "email",
+  "enum", "collection", "object", "unknown",
+] as const;
+const EXTRACTOR_SOURCES = [
+  "dom", "aria", "url", "network", "json", "header", "storage", "geometry", "literal",
+] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertNoSecrets(value: unknown, path: string): void {
+  const stack: Array<{ readonly value: unknown; readonly path: string; readonly depth: number }> = [
+    { value, path, depth: 0 },
+  ];
+  let visited = 0;
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item === undefined) continue;
+    visited += 1;
+    if (visited > 20_000) throw new InvariantProfileError("profile is too complex");
+    if (item.depth > 12) throw new InvariantProfileError("profile nesting is too deep");
+    if (Array.isArray(item.value)) {
+      for (const child of item.value) {
+        stack.push({ value: child, path: item.path, depth: item.depth + 1 });
+      }
+      continue;
+    }
+    if (!isRecord(item.value)) continue;
+    for (const [key, child] of Object.entries(item.value)) {
+      if (SECRET_KEY_PATTERN.test(key) && !ALLOWED_SECRET_KEYS.has(key) &&
+        !key.endsWith("_env")) {
+        throw new InvariantProfileError(`${item.path}.${key} must not embed secrets`);
+      }
+      stack.push({ value: child, path: `${item.path}.${key}`, depth: item.depth + 1 });
+    }
+  }
+  assert(visited <= 20_000, "profile value count must stay bounded");
+}
+
+function utf8ByteLength(text: string): number {
+  assert(typeof text === "string", "byte length input must be text");
+  const length = new TextEncoder().encode(text).length;
+  assert(length >= 0, "utf8 byte length must be non-negative");
+  return length;
+}
+
+const pathSchema = z.string().min(1).max(500).regex(PATH_PATTERN);
+const idSchema = z.string().min(1).max(64).regex(ID_PATTERN);
+const envSchema = z.string().min(1).max(64).regex(ENV_PATTERN);
+const stringListSchema = z.array(z.string().min(1).max(200))
+  .max(PROFILE_STRING_LIST_MAX).default([]);
+const viewportSchema = z.object({
+  label: z.string().min(1).max(40),
+  width: z.number().int().min(320).max(2560),
+  height: z.number().int().min(320).max(1600),
+}).strict();
+const toleranceSchema = z.number().finite().min(0).max(1_000_000);
+const boundsSchema = z.object({
+  min: z.number().finite().nullable().optional(),
+  max: z.number().finite().nullable().optional(),
+  minLength: z.number().int().min(0).max(100_000).nullable().optional(),
+  maxLength: z.number().int().min(0).max(100_000).nullable().optional(),
+  pattern: z.string().max(200).nullable().optional(),
+}).strict();
+
+const scopeSchema = z.object({
+  entryPoints: z.array(pathSchema).min(1).max(32).default(["/"]),
+  ignoredRoutes: z.array(pathSchema).max(64).default([]),
+  destructiveActionGuardrails: stringListSchema,
+  locales: z.array(z.string().min(1).max(40)).max(32).default([]),
+  timezones: z.array(z.string().min(1).max(60)).max(32).default([]),
+  viewports: z.array(viewportSchema).max(PROFILE_VIEWPORTS_MAX).default([]),
+}).strict();
+
+const roleSchema = z.object({
+  id: idSchema,
+  description: z.string().max(500).nullable().optional(),
+  usernameEnv: envSchema.nullable().optional(),
+  passwordEnv: envSchema.nullable().optional(),
+  expectedCapabilities: stringListSchema,
+}).strict();
+
+const domainFieldSchema = z.object({
+  name: z.string().min(1).max(160),
+  type: z.enum(FIELD_TYPES).default("unknown"),
+  format: z.string().max(100).nullable().optional(),
+  required: z.boolean().default(false),
+  unique: z.boolean().default(false),
+  normalization: z.array(z.string().max(80)).max(16).default([]),
+  bounds: boundsSchema.default({}),
+}).strict();
+
+const domainEntitySchema = z.object({
+  id: idSchema,
+  name: z.string().min(1).max(160),
+  description: z.string().max(500).nullable().optional(),
+  fields: z.array(domainFieldSchema).max(PROFILE_FIELDS_MAX).default([]),
+}).strict();
+
+const domainPriorsSchema = z.object({
+  entities: z.array(domainEntitySchema).max(PROFILE_ENTITIES_MAX).default([]),
+  formats: z.record(z.string(), z.string().max(200)).default({}),
+  units: z.record(z.string(), z.string().max(80)).default({}),
+  dataPacks: stringListSchema,
+}).strict();
+
+const extractorLeafSchema = z.object({
+  from: z.enum(EXTRACTOR_SOURCES),
+  selector: z.string().max(200).regex(SELECTOR_PATTERN).nullable().optional(),
+  role: z.string().max(80).nullable().optional(),
+  label: z.string().max(200).nullable().optional(),
+  path: z.string().max(500).nullable().optional(),
+  jsonPointer: z.string().max(300).nullable().optional(),
+  header: z.string().max(100).nullable().optional(),
+  storageKey: z.string().max(200).nullable().optional(),
+  urlPattern: z.string().max(300).nullable().optional(),
+  attribute: z.string().max(80).nullable().optional(),
+  value: z.union([z.string(), z.number().finite(), z.boolean(), z.null()]).optional(),
+  type: z.enum(FIELD_TYPES).default("unknown"),
+  fields: z.record(z.string(), z.object({
+    from: z.enum(EXTRACTOR_SOURCES),
+    selector: z.string().max(200).regex(SELECTOR_PATTERN).nullable().optional(),
+    attribute: z.string().max(80).nullable().optional(),
+    type: z.enum(FIELD_TYPES).default("unknown"),
+  }).strict()).optional(),
+}).strict();
+
+const probeActionSchema = z.object({
+  kind: z.enum(["snapshot", "click", "type", "press", "navigate", "scroll", "resize", "back",
+    "reload", "http", "shell"]),
+  target: z.string().max(200).nullable().optional(),
+  value: z.string().max(500).nullable().optional(),
+  width: z.number().int().min(320).max(2560).nullable().optional(),
+  height: z.number().int().min(320).max(1600).nullable().optional(),
+}).strict();
+
+const contractOracleSchema = z.object({
+  kind: z.enum(["expression", "detector", "layout_issue", "legacy"]).default("expression"),
+  compare: z.enum(["boolean_true", "boolean_false", "numeric_equals"]).default("boolean_true"),
+  tolerance: toleranceSchema.default(1e-9),
+  detector: z.enum(["any", "page_error", "console_error", "http_5xx", "request_failure"])
+    .nullable().optional(),
+  warning: z.string().max(300).nullable().optional(),
+  legacyKind: z.string().max(80).nullable().optional(),
+}).strict();
+
+const contractSchema = z.object({
+  id: idSchema,
+  title: z.string().min(1).max(200).optional(),
+  kind: z.enum([
+    "contract", "data_relation", "schema", "field", "collection", "operation", "transition",
+    "temporal", "metamorphic", "differential", "role_security", "visual_layout",
+    "universal_runtime",
+  ]).default("contract"),
+  provenance: z.enum(["user_contract", "external_spec", "profile", "brief"])
+    .default("user_contract"),
+  capability: z.string().max(100).nullable().optional(),
+  capabilities: stringListSchema,
+  anyCapabilities: stringListSchema,
+  symbols: z.record(z.string(), extractorLeafSchema).default({}),
+  statement: z.string().min(1).max(1_000),
+  temporal: z.enum(["always", "eventually", "next", "within"]).nullable().optional(),
+  withinSteps: z.number().int().min(1).max(500).nullable().optional(),
+  probe: z.object({
+    navigate: pathSchema.nullable().optional(),
+    actions: z.array(probeActionSchema).max(32).default([]),
+    inputRequirements: stringListSchema,
+    shrinkHints: stringListSchema,
+  }).strict().default({ actions: [], inputRequirements: [], shrinkHints: [] }),
+  oracle: contractOracleSchema.default({
+    kind: "expression",
+    compare: "boolean_true",
+    tolerance: 1e-9,
+  }),
+  severity: z.enum(["blocker", "major", "minor", "note"]).default("major"),
+}).strict();
+
+const ORACLE_TEMPLATE_IDS = [
+  "load_clean",
+  "created_record_appears",
+  "deleted_record_absent",
+  "reload_persists",
+  "validation_error",
+  "navigation_ok",
+  "auth_boundary",
+  "repeated_submit_no_duplicate",
+  "api_contract",
+  "responsive_layout",
+  "custom_observed",
+] as const;
+const CAPABILITY_KINDS = [
+  "operation",
+  "control",
+  "query",
+  "role",
+  "schema",
+  "api",
+  "responsive",
+  "domain",
+  "runtime",
+  "visual",
+] as const;
+
+const customTemplateSchema = z.object({
+  id: idSchema,
+  kind: z.enum(INVARIANT_KINDS),
+  scope: z.enum(INVARIANT_SCOPES),
+  title: z.string().min(1).max(200),
+  statement: z.string().min(1).max(500),
+  legacyOracleTemplate: z.enum(ORACLE_TEMPLATE_IDS).default("custom_observed"),
+  provenance: z.enum(INVARIANT_PROVENANCES).default("template_pack"),
+  oracleKind: z.enum(INVARIANT_ORACLE_KINDS).default("expression"),
+  capabilityKinds: z.array(z.enum(CAPABILITY_KINDS)).max(16).default([]),
+  requiredCapabilities: stringListSchema,
+  anyCapabilities: stringListSchema,
+  requiredSymbols: stringListSchema,
+  formula: z.string().min(1).max(1_000).nullable().optional(),
+  probe: z.object({
+    strategy: z.string().min(1).max(300).default("Observe the relevant state."),
+    navigate: pathSchema.nullable().optional(),
+    actions: z.array(probeActionSchema).max(32).default([]),
+    inputRequirements: stringListSchema,
+    shrinkHints: stringListSchema,
+  }).strict().default({
+    strategy: "Observe the relevant state.",
+    actions: [],
+    inputRequirements: [],
+    shrinkHints: [],
+  }),
+  cost: z.object({
+    actions: z.number().int().min(0).max(120).default(2),
+    tokens: z.number().int().min(0).max(100_000).default(200),
+  }).strict().default({ actions: 2, tokens: 200 }),
+  tags: stringListSchema,
+  version: z.string().min(1).max(40).optional(),
+}).strict();
+
+const templatePackSchema = z.object({
+  id: idSchema,
+  version: z.string().min(1).max(40).default("1"),
+  enabled: z.boolean().default(true),
+  priority: z.number().int().min(1).max(5).default(3),
+  confirmationPolicy: z.enum(["default", "fresh-only", "strict"]).default("default"),
+  templates: z.array(customTemplateSchema).max(128).default([]),
+}).strict();
+
+const explorationPolicySchema = z.object({
+  maxProbes: z.number().int().min(1).max(128).default(64),
+  maxInvariants: z.number().int().min(1).max(256).default(256),
+  breadth: z.number().int().min(1).max(16).default(6),
+  depth: z.number().int().min(1).max(32).default(8),
+  actionWeights: z.record(z.string(), z.number().finite().min(0).max(100)).default({}),
+  riskWeights: z.record(z.string(), z.number().finite().min(0).max(100)).default({}),
+  stopConditions: stringListSchema,
+  shrink: z.boolean().default(true),
+  retry: z.number().int().min(0).max(5).default(1),
+}).strict();
+
+const reviewPolicySchema = z.object({
+  severityMapping: z.record(z.string(), z.enum(["blocker", "major", "minor", "note"])).default({}),
+  duplicateGrouping: z.enum(["oracle", "title", "root-cause"]).default("oracle"),
+  waivers: z.array(z.object({
+    id: idSchema,
+    invariantId: z.string().min(1).max(80),
+    owner: z.string().min(1).max(120),
+    expiresAt: z.string().min(1).max(40),
+    reason: z.string().min(1).max(500),
+  }).strict()).max(PROFILE_WAIVERS_MAX).default([]),
+}).strict();
+
+const environmentSchema = z.object({
+  modes: stringListSchema,
+  featureFlags: z.record(z.string(), z.boolean()).default({}),
+  seedAssumptions: stringListSchema,
+  resetHooks: stringListSchema,
+}).strict();
+
+const invariantProfileSchema = z.object({
+  version: z.literal(1).default(1),
+  id: idSchema.default("default"),
+  revision: z.string().min(1).max(64).default("1"),
+  scope: scopeSchema.default({
+    entryPoints: ["/"],
+    ignoredRoutes: [],
+    destructiveActionGuardrails: [],
+    locales: [],
+    timezones: [],
+    viewports: [],
+  }),
+  roles: z.array(roleSchema).max(PROFILE_ROLES_MAX).default([]),
+  domainPriors: domainPriorsSchema.default({
+    entities: [],
+    formats: {},
+    units: {},
+    dataPacks: [],
+  }),
+  contracts: z.array(contractSchema).max(PROFILE_CONTRACTS_MAX).default([]),
+  extractors: z.record(idSchema, extractorLeafSchema).default({}),
+  templatePacks: z.array(templatePackSchema).max(PROFILE_TEMPLATE_PACKS_MAX).default([]),
+  explorationPolicy: explorationPolicySchema.default({
+    maxProbes: 64,
+    maxInvariants: 256,
+    breadth: 6,
+    depth: 8,
+    actionWeights: {},
+    riskWeights: {},
+    stopConditions: [],
+    shrink: true,
+    retry: 1,
+  }),
+  tolerances: z.object({
+    rounding: toleranceSchema.default(0.01),
+    debounceMs: z.number().int().min(0).max(60_000).default(500),
+    eventualConsistencyMs: z.number().int().min(0).max(120_000).default(5_000),
+    collation: z.string().min(1).max(40).default("default"),
+  }).strict().default({
+    rounding: 0.01,
+    debounceMs: 500,
+    eventualConsistencyMs: 5_000,
+    collation: "default",
+  }),
+  reviewPolicy: reviewPolicySchema.default({
+    severityMapping: {},
+    duplicateGrouping: "oracle",
+    waivers: [],
+  }),
+  environment: environmentSchema.default({
+    modes: [],
+    featureFlags: {},
+    seedAssumptions: [],
+    resetHooks: [],
+  }),
+}).strict();
+
+export type InvariantProfile = z.infer<typeof invariantProfileSchema>;
+export type InvariantProfileInput = z.input<typeof invariantProfileSchema>;
+export interface InvariantProfileBinding {
+  readonly id: string;
+  readonly revision: string;
+  readonly hash: string;
+  readonly config: InvariantProfile;
+  readonly source: "default" | "file" | "session" | "layered";
+}
+
+export type ProfileContract = z.infer<typeof contractSchema>;
+export type SymbolExtractor = z.infer<typeof extractorLeafSchema>;
+export type ProfileViewport = z.infer<typeof viewportSchema>;
+
+function formatZodError(error: z.ZodError): string {
+  assert(error.issues.length > 0, "zod error must contain an issue");
+  return error.issues.slice(0, 3).map((issue) => {
+    const path = issue.path.length === 0 ? "profile" : issue.path.join(".");
+    return `${path}: ${issue.message}`;
+  }).join("; ").slice(0, 500);
+}
+
+function validateTemplatePacks(profile: InvariantProfile): void {
+  const templateIds = new Set<string>();
+  for (const pack of profile.templatePacks) {
+    for (const template of pack.templates) {
+      if (!template.id.startsWith(`${pack.id}.`)) {
+        throw new InvariantProfileError(
+          `template ${template.id} must start with pack id ${pack.id}`,
+        );
+      }
+      if (templateIds.has(template.id)) {
+        throw new InvariantProfileError(`duplicate template id: ${template.id}`);
+      }
+      templateIds.add(template.id);
+      if (template.formula !== undefined && template.formula !== null) {
+        try {
+          parseExpression(template.formula);
+        } catch (error) {
+          if (error instanceof ExpressionError) {
+            throw new InvariantProfileError(
+              `template ${template.id} formula is invalid: ${error.message}`,
+            );
+          }
+          throw error;
+        }
+      }
+    }
+  }
+  assert(templateIds.size >= 0, "template id set must exist");
+}
+
+function validateContracts(profile: InvariantProfile): void {
+  for (const contract of profile.contracts) {
+    try {
+      parseExpression(contract.statement);
+    } catch (error) {
+      if (error instanceof ExpressionError) {
+        throw new InvariantProfileError(
+          `contract ${contract.id} statement is not a valid expression: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+    if (contract.temporal === "within") {
+      const steps = contract.withinSteps;
+      if (steps === undefined || steps === null || !Number.isInteger(steps) || steps < 1 ||
+        steps > 500) {
+        throw new InvariantProfileError("within contract requires withinSteps in [1, 500]");
+      }
+    }
+    for (const extractor of Object.values(contract.symbols)) {
+      if (extractor.from === "dom" &&
+        (extractor.selector === undefined || extractor.selector === null)) {
+        throw new InvariantProfileError(`contract ${contract.id} dom extractor needs selector`);
+      }
+    }
+  }
+  assert(profile.contracts.length <= PROFILE_CONTRACTS_MAX, "contracts bounded");
+}
+
+function validateProfileIdentity(profile: InvariantProfile): void {
+  const contractIds = new Set(profile.contracts.map((contract) => contract.id));
+  if (contractIds.size !== profile.contracts.length) {
+    throw new InvariantProfileError("contract ids must be unique");
+  }
+  const roleIds = new Set(profile.roles.map((role) => role.id));
+  if (roleIds.size !== profile.roles.length) {
+    throw new InvariantProfileError("profile role ids must be unique");
+  }
+  for (const extractor of Object.values(profile.extractors)) {
+    if (extractor.from === "dom" &&
+      (extractor.selector === undefined || extractor.selector === null)) {
+      throw new InvariantProfileError("dom extractor requires selector");
+    }
+  }
+  assert(contractIds.size === profile.contracts.length, "contract ids unique");
+  assert(roleIds.size === profile.roles.length, "role ids unique");
+}
+
+export function parseInvariantProfile(raw: unknown): InvariantProfile {
+  assert(raw !== null, "profile input must not be null");
+  assertNoSecrets(raw, "profile");
+  const serialized = JSON.stringify(raw);
+  if (serialized === undefined || utf8ByteLength(serialized) > INVARIANT_PROFILE_BYTES_MAX) {
+    throw new InvariantProfileError(
+      `profile must be JSON within ${INVARIANT_PROFILE_BYTES_MAX} bytes`,
+    );
+  }
+  const parsed = invariantProfileSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new InvariantProfileError(`invalid invariant profile: ${formatZodError(parsed.error)}`);
+  }
+  validateProfileIdentity(parsed.data);
+  validateTemplatePacks(parsed.data);
+  validateContracts(parsed.data);
+  assert(parsed.data.version === 1, "profile version must remain one");
+  assert(parsed.data.contracts.length <= PROFILE_CONTRACTS_MAX, "profile contracts bounded");
+  return parsed.data;
+}
+
+export function defaultInvariantProfile(): InvariantProfile {
+  const profile = parseInvariantProfile({ version: 1 });
+  assert(profile.id === "default", "default profile id must be default");
+  return profile;
+}
+
+function deepMerge(base: unknown, override: unknown): unknown {
+  if (override === undefined) return base;
+  if (Array.isArray(override)) return [...override];
+  if (!isRecord(base) || !isRecord(override)) return structuredClone(override);
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) {
+    output[key] = structuredClone(value);
+  }
+  const stack: Array<{
+    readonly target: Record<string, unknown>;
+    readonly base: Record<string, unknown>;
+    readonly override: Record<string, unknown>;
+    readonly depth: number;
+  }> = [{ target: output, base, override, depth: 0 }];
+  let steps = 0;
+  while (stack.length > 0) {
+    steps += 1;
+    if (steps > 5_000) throw new InvariantProfileError("profile merge exceeded limit");
+    const frame = stack.pop();
+    if (frame === undefined) continue;
+    if (frame.depth > 8) throw new InvariantProfileError("profile merge depth exceeded");
+    for (const [key, value] of Object.entries(frame.override)) {
+      const baseValue = frame.base[key];
+      if (value === undefined) continue;
+      if (Array.isArray(value)) {
+        frame.target[key] = [...value];
+        continue;
+      }
+      if (isRecord(value) && isRecord(baseValue)) {
+        const child: Record<string, unknown> = {};
+        for (const [childKey, childValue] of Object.entries(baseValue)) {
+          child[childKey] = structuredClone(childValue);
+        }
+        frame.target[key] = child;
+        stack.push({ target: child, base: baseValue, override: value, depth: frame.depth + 1 });
+        continue;
+      }
+      frame.target[key] = structuredClone(value);
+    }
+  }
+  assert(steps <= 5_000, "profile merge steps bounded");
+  return output;
+}
+
+export function mergeProfileLayers(
+  layers: readonly unknown[],
+): InvariantProfile {
+  assert(Array.isArray(layers) && layers.length >= 1 && layers.length <= 5, "profile layers");
+  let merged: unknown = defaultInvariantProfile();
+  let applied = 0;
+  for (const layer of layers) {
+    if (layer === undefined || layer === null) continue;
+    if (!isRecord(layer)) {
+      throw new InvariantProfileError("profile layer must be an object");
+    }
+    const normalizedLayer = layer["version"] === undefined ? { ...layer, version: 1 } : layer;
+    parseInvariantProfile(normalizedLayer);
+    merged = deepMerge(merged, normalizedLayer);
+    applied += 1;
+  }
+  if (applied === 0) {
+    throw new InvariantProfileError("at least one profile layer is required");
+  }
+  const profile = parseInvariantProfile(merged);
+  assert(profile.version === 1, "merged profile must stay version one");
+  assert(applied <= layers.length, "applied layer count must stay bounded");
+  return profile;
+}
+
+export function canonicalProfileJson(profile: InvariantProfile): string {
+  assert(profile.version === 1, "canonical profile needs version one");
+  const parsed = parseInvariantProfile(profile);
+  const text = JSON.stringify(parsed);
+  assert(utf8ByteLength(text) <= INVARIANT_PROFILE_BYTES_MAX, "canonical profile size");
+  return text;
+}
+
+export function hashInvariantProfile(profile: InvariantProfile): string {
+  const hash = sha256Hex(canonicalProfileJson(profile));
+  assert(hash.length === 64, "profile hash must be sha256");
+  return hash;
+}
+
+export function profileExtractorNames(profile: InvariantProfile): readonly string[] {
+  assert(profile.version === 1, "extractor names need valid profile");
+  const names = Object.keys(profile.extractors);
+  assert(names.length <= PROFILE_EXTRACTORS_MAX, "profile extractors bounded");
+  return names;
+}
+
+export function validateProfileExtractorLimit(profile: InvariantProfile): void {
+  assert(profile.version === 1, "extractor limit needs valid profile");
+  const count = Object.keys(profile.extractors).length;
+  if (count > PROFILE_EXTRACTORS_MAX) {
+    throw new InvariantProfileError(`profile has more than ${PROFILE_EXTRACTORS_MAX} extractors`);
+  }
+}
+export const DEFAULT_VIEWPORTS: readonly ProfileViewport[] = [
+  { label: "desktop", width: 1440, height: 900 },
+  { label: "tablet", width: 768, height: 1024 },
+  { label: "mobile", width: 390, height: 844 },
+];
+
+export function effectiveViewports(
+  profile: InvariantProfile,
+): readonly ProfileViewport[] {
+  assert(profile.version === 1, "viewport lookup needs a valid profile");
+  if (profile.scope.viewports.length > 0) {
+    assert(profile.scope.viewports.length <= PROFILE_VIEWPORTS_MAX, "profile viewports bounded");
+    return profile.scope.viewports;
+  }
+  assert(DEFAULT_VIEWPORTS.length === 3, "default viewport presets must stay bounded");
+  return DEFAULT_VIEWPORTS;
+}
+
+export function formatViewportPresets(viewports: readonly ProfileViewport[]): string {
+  assert(viewports.length >= 1 && viewports.length <= PROFILE_VIEWPORTS_MAX, "viewport list");
+  const rendered = viewports.map((viewport) =>
+    `${viewport.label} ${viewport.width}x${viewport.height}`
+  );
+  const text = rendered.join(", ");
+  assert(text.length > 0 && text.length <= 500, "viewport preset text bounded");
+  return text;
+}

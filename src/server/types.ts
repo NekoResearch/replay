@@ -3,6 +3,7 @@ import type { RefereeReport } from "../verifier/verdict.ts";
 import type { DiscoveryArm } from "../core/arms.ts";
 import type { DirectionBudget } from "../core/directions.ts";
 import type { VerificationKind } from "../core/verification.ts";
+import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 
 export type { VerificationKind };
 
@@ -106,6 +107,8 @@ export interface SessionArtifacts {
   readonly coverage?: string | null;
   readonly discovery?: string | null;
   readonly directions?: string | null;
+  readonly model?: string | null;
+  readonly invariants?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
 }
@@ -151,6 +154,7 @@ export interface SessionRecord {
   readonly recording?: "full" | "fast";
   readonly verification?: NormalizedVerification | null;
   readonly targetBinding?: TargetBinding | null;
+  readonly invariantProfile?: InvariantProfileBinding | null;
   readonly model: string;
   readonly status: SessionStatus;
   readonly verdict: SessionVerdict;
@@ -186,6 +190,7 @@ export interface StartSessionRequest {
   readonly directions?: number | "auto";
   readonly recording?: "full" | "fast";
   readonly verification?: VerificationRequest;
+  readonly invariantProfile?: unknown | null;
 }
 
 export interface StartSessionsResponse {

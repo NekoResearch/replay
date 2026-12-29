@@ -4,6 +4,10 @@ import { join, relative, resolve, sep } from "node:path";
 import type { TargetManifest } from "../manifest.ts";
 import { assert } from "../manifest.ts";
 import { BrowserDriver } from "../server/browser.ts";
+import type { DiscoveryArm } from "../core/arms.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
+import type { SymbolExtractor } from "../core/invariants/profile.ts";
+import { findingPolicyForInvariant } from "../core/invariants/policy.ts";
 import type {
   BrowserSnapshot,
   Finding,
@@ -75,6 +79,9 @@ export interface RefereeOptions {
   readonly scenario: readonly ScenarioStep[];
   readonly scenarioOverflow: boolean;
   readonly candidates: readonly CandidateFinding[];
+  readonly invariants?: readonly Invariant[];
+  readonly arm?: DiscoveryArm;
+  readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
   readonly legacyFindings: readonly Finding[];
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
@@ -555,6 +562,7 @@ async function openReplay(
     artifactsDir: replayDir,
     recording: "fast",
     faults: faultRulesFor(profile, options.faultPlan ?? null),
+    symbolExtractors: options.symbolExtractors ?? {},
     onLog: () => {},
   });
   const initial = await browser.launch();
@@ -961,6 +969,25 @@ async function shrinkScenario(
   return { steps: current, attempts };
 }
 
+function invariantPolicyGate(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+): string | null {
+  assert(candidate.id.length > 0, "policy gate needs candidate id");
+  if (candidate.invariantId === undefined) return null;
+  const invariant = (options.invariants ?? []).find((item) =>
+    item.id === candidate.invariantId
+  );
+  if (invariant === undefined) {
+    return `candidate references unknown invariant ${candidate.invariantId}`;
+  }
+  const arm = options.arm ?? "black-box";
+  const decision = findingPolicyForInvariant(invariant, arm);
+  assert(decision.reason.length > 0, "policy decision needs reason");
+  if (!decision.allowed) return decision.reason;
+  return null;
+}
+
 async function evaluateCandidate(
   options: RefereeOptions,
   context: TargetContext | null,
@@ -980,6 +1007,10 @@ async function evaluateCandidate(
   const steps = task.steps;
   const stepsText = scenarioStepsText(steps);
   const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
+  const policyFailure = invariantPolicyGate(options, candidate);
+  if (policyFailure !== null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, policyFailure);
+  }
   if (context === null) {
     return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
   }

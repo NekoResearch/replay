@@ -72,6 +72,26 @@ import {
   TakeoverInputError,
   TakeoverStateError,
 } from "../verifier/takeover.ts";
+import { profileExtractors } from "../core/invariants/derivation.ts";
+import {
+  buildCoverageMatrix,
+  type InvariantCoverageMatrix,
+} from "../core/invariants/probe.ts";
+import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
+import {
+  buildSessionInvariants,
+  finalizeInvariants,
+  profileStamp,
+  writeInvariantArtifacts,
+  type SessionInvariantContext,
+} from "./invariant-session.ts";
+import {
+  InvariantProfileFileError,
+  profileBindingFromRecord,
+  resolveInvariantProfile,
+  validateSessionProfileOverride,
+} from "./invariant-profile.ts";
+import { modelWithStateGraph } from "../verifier/state-graph-model.ts";
 import type { BrowserObservation } from "../verifier/contracts.ts";
 import {
   runAgent,
@@ -239,6 +259,7 @@ interface NormalizedStart {
   readonly repoRoot: string | null;
   readonly requestedModel: string | null;
   readonly verification: ParsedVerificationRequest;
+  readonly invariantProfileOverride: Record<string, unknown> | null;
 }
 
 function messageOf(error: unknown): string {
@@ -449,6 +470,15 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
   const maxSteps = normalizeMaxSteps(raw);
   const { targetRoot, targetInstance } = normalizeBindingTarget(raw, target, verification);
   const { requestedDirections, recording } = normalizeExecution(raw);
+  let invariantProfileOverride: Record<string, unknown> | null;
+  try {
+    invariantProfileOverride = validateSessionProfileOverride(raw.invariantProfile);
+  } catch (error) {
+    if (error instanceof InvariantProfileFileError) {
+      throw new SessionInputError(`invariant profile: ${error.message}`);
+    }
+    throw error;
+  }
   assert(instruction.length > 0, "instruction must survive normalization");
   assert(targetUrl.length === 0 || targetUrl.length <= MAX_URL_CHARS, "target URL bounded");
   return {
@@ -466,6 +496,7 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
     repoRoot: targetRoot ?? target?.repoRoot ?? null,
     requestedModel: normalizeModel(raw),
     verification,
+    invariantProfileOverride,
   };
 }
 
@@ -537,6 +568,17 @@ function readProfileForStart(root: string | null): VerificationProfile | null {
     return readVerificationProfile(root);
   } catch (error) {
     throw new SessionInputError(`verification profile: ${messageOf(error)}`);
+  }
+}
+
+function resolveBindingForStart(input: NormalizedStart): InvariantProfileBinding {
+  try {
+    return resolveInvariantProfile(input.targetRoot, input.invariantProfileOverride);
+  } catch (error) {
+    if (error instanceof InvariantProfileFileError || error instanceof Error) {
+      throw new SessionInputError(`invariant profile: ${messageOf(error)}`);
+    }
+    throw error;
   }
 }
 
@@ -784,6 +826,7 @@ function createQueuedRecords(
   model: string,
   groupId: string | null,
   startedAt: number,
+  invariantProfile: InvariantProfileBinding,
 ): SessionRecord[] {
   assert(plan.directions.length >= 1, "plan needs at least one direction");
   assert(plan.directions.length <= MAX_DIRECTIONS, "plan directions bounded");
@@ -811,6 +854,7 @@ function createQueuedRecords(
       recording: input.recording,
       verification: storedVerification,
       targetBinding: null,
+      invariantProfile,
       model,
       status: "queued",
       verdict: "unknown",
@@ -832,8 +876,9 @@ function createQueuedRecords(
         coverage: null,
         discovery: null,
         directions: null,
-        playwrightExport: null,
-        pytestExport: null,
+        model: null,
+        invariants: null,
+        playwrightExport: null, pytestExport: null,
       },
       usage: emptyUsage(),
     };
@@ -1109,6 +1154,7 @@ export class SessionManager {
     const freshContext = await resolveStartFreshContext(input);
     const source = await loadSourceContext(input.repoRoot);
     const profile = readProfileForStart(input.targetRoot);
+    const invariantBinding = resolveBindingForStart(input);
     const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
     const arms = resolveArmsForInput(input, source);
     const storedVerification = normalizeVerificationRecord(
@@ -1144,6 +1190,7 @@ export class SessionManager {
       riskDirections: planning?.directions ?? [],
     });
     assert(plan.directions.length >= 1, "plan preview needs at least one direction");
+    assert(invariantBinding.hash.length === 64, "plan preview profile hash must be bounded");
     return {
       plan,
       source,
@@ -1186,6 +1233,7 @@ export class SessionManager {
     const freshContext = await resolveStartFreshContext(input);
     const source = await loadSourceContext(input.repoRoot);
     const profile = readProfileForStart(input.targetRoot);
+    const invariantBinding = resolveBindingForStart(input);
     const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
     const arms = resolveArmsForInput(input, source);
     const storedVerification = normalizeVerificationRecord(
@@ -1232,6 +1280,7 @@ export class SessionManager {
       resolved.model,
       groupId,
       startedAt,
+      invariantBinding,
     );
     for (const record of sessions) {
       const direction = selectDirection(plan, record);
@@ -1447,6 +1496,10 @@ export class SessionManager {
     emit: (type: string, data: Record<string, unknown>) => void,
     profile: VerificationProfile | null,
     targetUrl: string,
+    symbolExtractors: Readonly<Record<
+      string,
+      import("../core/invariants/profile.ts").SymbolExtractor
+    >>,
   ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
@@ -1461,6 +1514,7 @@ export class SessionManager {
         profile,
         record.verification?.driverConfig.faults.plan ?? null,
       ),
+      symbolExtractors,
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
     const browser = new SerializedBrowser(driver);
@@ -1827,12 +1881,15 @@ export class SessionManager {
           rules: profile.proxyFaults.length,
         });
       }
+      const invariantBinding = profileBindingFromRecord(record, record.targetRoot);
+      const symbolExtractors = profileExtractors(invariantBinding.config);
       const launched = await this.launchBrowser(
         id,
         record,
         emit,
         profile,
         browserTargetUrl,
+        symbolExtractors,
       );
       browser = launched.browser;
       if (controller.signal.aborted) {
@@ -1870,6 +1927,35 @@ export class SessionManager {
       });
       const launchedShell = await this.launchShell(id, record, profile, emit);
       shell = launchedShell?.driver ?? null;
+      const invariantContext = buildSessionInvariants({
+        record,
+        binding: invariantBinding,
+        snapshot: launched.snapshot,
+        shellAvailable: shell !== null,
+        arm: direction.arm,
+      });
+      writeInvariantArtifacts(
+        this.store.artifactsDir(id),
+        record,
+        invariantContext,
+        direction.arm,
+        invariantContext.invariants,
+      );
+      state.artifacts = {
+        ...state.artifacts,
+        model: "model.json",
+        invariants: "invariants.json",
+      };
+      emit("invariant_model", {
+        profileId: invariantBinding.id,
+        profileRevision: invariantBinding.revision,
+        profileHash: invariantBinding.hash,
+        arm: direction.arm,
+        invariants: invariantContext.invariants.length,
+        rejected: invariantContext.rejected.length,
+        skipped: invariantContext.skipped.length,
+        probes: invariantContext.probes.length,
+      });
       const discoveryEnabled = discoveryRedesignEnabled() &&
         (profile === null || profile.claims.length === 0);
       const result = await runAgent({
@@ -1889,6 +1975,10 @@ export class SessionManager {
         initialSnapshot: launched.snapshot,
         discoveryEnabled,
         arm: direction.arm,
+        invariantProfile: invariantBinding.config,
+        invariantProfileHash: invariantBinding.hash,
+        targetModel: invariantContext.model,
+        targetInvariants: invariantContext.invariants,
         direction,
         state: {
           load: () => this.store.readAgentState(id),
@@ -1896,6 +1986,10 @@ export class SessionManager {
         },
         onEvent: agentEvent,
       });
+      const finalInvariantContext: SessionInvariantContext = {
+        ...invariantContext,
+        model: modelWithStateGraph(invariantContext.model, result.stateGraph),
+      };
       const statesText = `${JSON.stringify(result.stateGraph, null, 2)}\n`;
       assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
@@ -1958,6 +2052,9 @@ export class SessionManager {
           scenario: result.scenario,
           scenarioOverflow: result.scenarioOverflow,
           candidates: result.candidates,
+          invariants: invariantContext.invariants,
+          arm: direction.arm,
+          symbolExtractors,
           legacyFindings: result.findings,
           detectors,
           budgetExhausted: result.budgetExhausted,
@@ -1988,6 +2085,18 @@ export class SessionManager {
       state.findings = referee.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
+      const finalInvariants = finalizeInvariants(
+        invariantContext.invariants,
+        result.candidates,
+        referee.report,
+      );
+      writeInvariantArtifacts(
+        this.store.artifactsDir(id),
+        record,
+        finalInvariantContext,
+        direction.arm,
+        finalInvariants,
+      );
       if (record.targetRoot !== null && referee.findings.length > 0) {
         try {
           persistConfirmedRegressions(
@@ -2038,7 +2147,7 @@ export class SessionManager {
       const regressionOutcomes = referee.report.candidates.filter((candidate) =>
         selectedRegressionSet.has(candidate.candidateId)
       );
-      const coverage = buildCoverageReport({
+      const coverageBase = buildCoverageReport({
         sessionId: id,
         states: {
           nodes: result.stateGraph.nodes.length,
@@ -2053,6 +2162,17 @@ export class SessionManager {
         detectorIssues: referee.report.detectorIssues,
         gaps: plan.gaps,
       });
+      const invariantCoverage: InvariantCoverageMatrix = buildCoverageMatrix(
+        finalInvariantContext.model,
+        finalInvariants,
+        { sessionId: id },
+      );
+      const coverage = {
+        ...coverageBase,
+        arm: direction.arm,
+        profile: profileStamp(invariantBinding),
+        invariantCoverage,
+      };
       const coverageText = `${JSON.stringify(coverage, null, 2)}\n`;
       assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");
       writeFileSync(join(this.store.artifactsDir(id), "coverage.json"), coverageText);

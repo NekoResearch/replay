@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
+import {
+  ExpressionError,
+  evaluatePredicate,
+  parseExpression,
+} from "../core/invariants/expression.ts";
 
 export class OracleError extends Error {
   constructor(message: string) {
@@ -121,6 +126,15 @@ export const oracleSchema = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
+      kind: z.literal("invariant_expression"),
+      invariantId: z.string().min(1).max(80)
+        .regex(/^[a-z0-9][a-z0-9._:-]{0,79}$/),
+      expression: z.string().min(1).max(1_000),
+      tolerance: z.number().finite().min(0).max(1_000_000).optional(),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("differential_json"),
       path: z.string().min(1).max(500).regex(PATH_PATTERN),
       field: z
@@ -145,6 +159,16 @@ export function parseOracle(raw: unknown): OracleSpec {
     throw new OracleError(detail.slice(0, 300));
   }
   const oracle = parsed.data;
+  if (oracle.kind === "invariant_expression") {
+    try {
+      parseExpression(oracle.expression);
+    } catch (error) {
+      if (error instanceof ExpressionError) {
+        throw new OracleError(`invariant expression invalid: ${error.message}`);
+      }
+      throw error;
+    }
+  }
   assert(oracle.kind.length > 0, "parsed oracle must have a kind");
   assert(JSON.stringify(oracle).length <= 3_000, "parsed oracle must stay bounded");
   return oracle;
@@ -466,6 +490,42 @@ async function differentialEvaluation(
   };
 }
 
+function invariantExpressionEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: "invariant_expression" }>,
+  ctx: OracleContext,
+): OracleEvaluation {
+  assert(oracle.invariantId.length > 0, "invariant expression needs invariant id");
+  if (ctx.snapshot === null) {
+    return { passed: false, blocked: true, reason: "browser snapshot is unavailable" };
+  }
+  let expression;
+  try {
+    expression = parseExpression(oracle.expression);
+  } catch (error) {
+    return {
+      passed: false,
+      blocked: true,
+      reason: error instanceof Error ? error.message : "invalid invariant expression",
+    };
+  }
+  const evaluated = evaluatePredicate(expression, {
+    symbols: ctx.snapshot.symbols ?? {},
+    tolerance: oracle.tolerance ?? 1e-9,
+  });
+  if (evaluated.status === "unverifiable") {
+    return { passed: false, blocked: true, reason: evaluated.reason };
+  }
+  const passed = evaluated.status === "true";
+  assert(typeof passed === "boolean", "expression evaluation must be boolean");
+  return {
+    passed,
+    blocked: false,
+    reason: passed
+      ? `invariant ${oracle.invariantId} expression matched`
+      : `invariant ${oracle.invariantId} expression did not match`,
+  };
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -525,6 +585,9 @@ export async function evaluateOracle(
   }
   if (oracle.kind === "differential_json") {
     return differentialEvaluation(oracle, ctx);
+  }
+  if (oracle.kind === "invariant_expression") {
+    return invariantExpressionEvaluation(oracle, ctx);
   }
   if (oracle.kind === "persists_after_reload" || oracle.kind === "metamorphic_unchanged") {
     return { passed: false, blocked: true, reason: "oracle requires referee replay context" };
