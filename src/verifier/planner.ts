@@ -359,7 +359,7 @@ const LEGACY_BY_TEMPLATE = new Map(
   BUILTIN_TEMPLATES.map((template) => [template.id, template.legacyOracleTemplate]),
 );
 const PROBE_LENS_BY_KIND: Readonly<Record<InvariantKind, number>> = {
-  universal_runtime: 6,
+  universal_runtime: 0,
   contract: 0,
   schema: 7,
   field: 1,
