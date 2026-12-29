@@ -883,13 +883,15 @@ The design is implemented in the following modules and adapters.
   and numeric flags report typed usage errors rather than assertion failures.
 - Built-in templates carry executable expression, temporal, detector or layout
   predicates. Runtime snapshots automatically provide generic `page.ready`
-  (visible content present and not loading), `page.loading` (structural
-  loading roles or exact loading/please-wait labels and messages) and
-  `page.content` symbols, so implicit runtime, temporal and navigation templates
-  execute without profile authoring rather than remaining unconditionally true;
-  loading resolution templates evaluate `page.loading == false` over the trace
-  and state implication uses loading to content rather than a contradictory
-  ready value. Domain-data
+  (rendered non-loading content present and not loading), `page.loading`
+  (structural loading roles or exact loading/please-wait labels and messages)
+  and `page.content` (rendered non-loading content present) symbols, so
+  implicit runtime, temporal and navigation templates execute without profile
+  authoring rather than remaining unconditionally true; loading resolution
+  templates evaluate `page.loading == false` over the trace, blank-shell uses
+  rendered content, and state implication compares loading with rendered
+  content so loading-only states falsify it while loading alongside content
+  holds. Domain-data
   templates remain
   profile-dependent: their formula symbols must be supplied by profile
   extractors or observed symbols, and otherwise evaluate as unverifiable and
@@ -913,7 +915,9 @@ The design is implemented in the following modules and adapters.
   hash-marked colon suffixes for ids that need normalization or exceed the
   short stable form, keeping them disjoint from literal contract ids, and
   derived-id collisions between distinct template invariants are resolved with
-  deterministic hash suffixes instead of dropping candidates. Required symbol
+  deterministic hash suffixes based on the full subject, capabilities and
+  provenance signature instead of dropping candidates even when long subjects
+  truncate the statement. Required symbol
   applicability ignores null placeholder symbols from the model, so missing or
   unextracted symbols are detected while profile contracts remain applicable
   through their probes.

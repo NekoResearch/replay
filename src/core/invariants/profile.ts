@@ -564,7 +564,7 @@ function validateAttributeSelector(content: string, label: string): void {
     if (close === -1 || !validFlag(rest.slice(close + 1))) {
       throw new InvariantProfileError(`${label} selector has an invalid quoted attribute value`);
     }
-    assert(close > 1, "quoted attribute value must be non-empty");
+    assert(close >= 1, "quoted attribute value closing quote must follow opening");
     return;
   }
   const parts = rest.split(/\s+/);

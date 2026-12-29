@@ -67,7 +67,7 @@ interface TemplateSpec {
 }
 
 const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
-  "implicit_runtime.blank_shell": "page.ready == true",
+  "implicit_runtime.blank_shell": "page.content == true",
   "implicit_runtime.stuck_loading": "page.loading == false",
   "implicit_runtime.unresponsive_interaction": "page.ready == true",
   "implicit_runtime.unexpected_4xx": "page.ready == true",
@@ -380,7 +380,8 @@ const TEMPORAL_PACK = buildPack("temporal", "1", "Temporal invariants", [
     legacy: "custom_observed", oracleKind: "temporal", capabilityKinds: ["runtime"],
     tags: ["temporal", "error"] },
   { id: "temporal.implies", kind: "temporal", scope: "global",
-    title: "State implication", statement: "{subject} loading state implies readiness.",
+    title: "Loading implies content",
+    statement: "{subject} loading state appears alongside rendered content.",
     legacy: "custom_observed", oracleKind: "temporal", temporal: "implies",
     capabilityKinds: ["runtime"], tags: ["temporal", "implies"] },
   { id: "temporal.validation_preserves_input", kind: "temporal", scope: "field",

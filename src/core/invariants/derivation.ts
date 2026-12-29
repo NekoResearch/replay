@@ -1314,6 +1314,7 @@ function instantiateTemplate(
       `priority:${policy.priority}`,
       `confirmation:${policy.confirmationPolicy}`,
       `collation:${input.profile.tolerances.collation}`,
+      `subject:${sha256Hex(input.subject).slice(0, 16)}`,
     ],
   });
   assert(invariant.templateId === template.id, "instantiated invariant keeps template id");
@@ -2090,6 +2091,10 @@ function invariantSignature(invariant: Invariant): string {
     kind: invariant.kind,
     sourceRefs: invariant.sourceRefs.slice(0, 8),
     symbols: invariant.symbols.slice(0, 8),
+    subjectTag: invariant.tags.find((tag) => tag.startsWith("subject:")) ?? "",
+    allCapabilities: invariant.appliesWhen.allCapabilities.slice(0, 8),
+    anyCapabilities: invariant.appliesWhen.anyCapabilities.slice(0, 8),
+    noneCapabilities: invariant.appliesWhen.noneCapabilities.slice(0, 8),
   });
 }
 

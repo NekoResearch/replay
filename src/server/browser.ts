@@ -207,6 +207,14 @@ function boundSnapshotSymbols(
   return bounded;
 }
 
+function snapshotLoadingElement(element: BrowserSnapshot["elements"][number]): boolean {
+  assert(element !== null && typeof element === "object", "loading element must be an object");
+  assert(typeof element.role === "string" && typeof element.label === "string",
+    "loading element role and label must be text");
+  return /^(loading|spinner|progressbar)$/i.test(element.role) ||
+    /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(element.label.trim());
+}
+
 export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements" | "text">): {
   readonly "page.ready": boolean;
   readonly "page.loading": boolean;
@@ -215,12 +223,10 @@ export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements
   assert(snapshot !== null && typeof snapshot === "object", "generic symbols need snapshot");
   assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
   const pageText = snapshot.text.trim();
-  const loadingLabel = /^(?:loading|please wait)(?:[.!\u2026]*)$/i;
-  const loading = snapshot.elements.some((element) =>
-    /^(loading|spinner|progressbar)$/i.test(element.role) ||
-    loadingLabel.test(element.label.trim())
-  ) || loadingLabel.test(pageText);
-  const content = snapshot.elements.length > 0 || pageText.length > 0;
+  const textIsLoading = /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(pageText);
+  const loading = snapshot.elements.some(snapshotLoadingElement) || textIsLoading;
+  const content = snapshot.elements.some((element) => !snapshotLoadingElement(element)) ||
+    (pageText.length > 0 && !textIsLoading);
   const ready = !loading && content;
   assert(typeof ready === "boolean" && typeof loading === "boolean", "generic symbol result");
   assert(snapshot.text.length <= 100_000, "snapshot text bounded for generic symbols");
@@ -779,8 +785,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private matchFault(pathname: string, method: string): FaultRule | null {
     assert(pathname.startsWith("/"), "fault path must be absolute");
-    assert(pathname.length <= 2_000, "fault path must be bounded");
-    assert(method.length > 0 && method.length <= 16, "fault method must be bounded");
+    assert(Array.isArray(this.faults), "fault list must exist");
+    if (this.faults.length === 0) return null;
+    assert(typeof method === "string" && method.length > 0, "fault method must be text");
     for (const rule of this.faults) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
       if (remaining <= 0) {

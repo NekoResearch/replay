@@ -441,8 +441,8 @@ describe("profile schema, hash, layering and files", () => {
       })).toThrow(/selector/);
     }
     for (const good of [
-      'a[href="#"]', 'a[href^="#"]', '[data-x="1#2"]', 'input[type="text" i]',
-      "input[type=text i]",
+      'a[href="#"]', 'a[href^="#"]', '[data-x="1#2"]', 'div[data-x=""]', "div[data-x='']",
+      'input[type="text" i]', "input[type=text i]",
     ]) {
       const profile = parseInvariantProfile({
         version: 1,
@@ -921,6 +921,55 @@ describe("software model and invariant derivation", () => {
       item.statement.includes("Customer Account"));
     expect(fieldCandidates).toHaveLength(6);
     expect(new Set(fieldCandidates.map((item) => item.id)).size).toBe(6);
+    const prefix = "Customer Account Configuration ".repeat(4).slice(0, 140);
+    const longEntities = ["A", "B", "C"].map((suffix, index) => ({
+      id: `entity-${index}`,
+      name: `${prefix}${suffix}`,
+      fields: [{ name: "value", required: true }],
+    }));
+    const longProfile = parseInvariantProfile({
+      version: 1,
+      domainPriors: { entities: longEntities },
+    });
+    const longModel = buildBlackBoxModel(snapshotEvidence(), longProfile, null);
+    const longSubjectCandidates = deriveInvariantCandidates({
+      model: longModel,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile: longProfile,
+      profileHash: hashInvariantProfile(longProfile),
+    }).filter((item) => item.templatePack === "field" &&
+      (item.templateId === "field.equality" || item.templateId === "field.required") &&
+      longEntities.some((entity) =>
+        item.tags.includes(
+          `subject:${sha256Hex(`${entity.name} value`).slice(0, 16)}`,
+        )
+      ));
+    expect(longSubjectCandidates).toHaveLength(6);
+    expect(new Set(longSubjectCandidates.map((item) => item.id)).size).toBe(6);
+  });
+
+  test("evaluates temporal implications on loading-only and loading-with-content pages", () => {
+    const result = deriveFor();
+    const implication = result.candidates.find((item) => item.templateId === "temporal.implies");
+    expect(implication).toBeDefined();
+    if (implication === undefined) return;
+    const loadingOnly = observationFromSymbols(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "progressbar", label: "Loading", detail: "" }],
+      text: "Loading",
+    }));
+    const loadingWithContent = observationFromSymbols(genericSnapshotSymbols({
+      elements: [
+        { ref: "e1", role: "progressbar", label: "Loading", detail: "" },
+        { ref: "e2", role: "button", label: "Save", detail: "" },
+      ],
+      text: "Dashboard",
+    }));
+    expect(evaluateInvariant(implication, { observations: [loadingOnly] }).status)
+      .toBe("falsified");
+    expect(evaluateInvariant(implication, { observations: [loadingWithContent] }).status)
+      .toBe("held");
   });
 
   test("maps unexpected_4xx runtime template to the 4xx detector", () => {
@@ -1811,10 +1860,17 @@ describe("observer extraction and custom oracle integration", () => {
     expect(genericSnapshotSymbols({
       elements: [{ ref: "e1", role: "progressbar", label: "Loading", detail: "" }],
       text: "Loading",
-    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": true });
+    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": false });
     expect(genericSnapshotSymbols({
       elements: [{ ref: "e1", role: "generic", label: "Loading...", detail: "" }],
       text: "Loading...",
+    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": false });
+    expect(genericSnapshotSymbols({
+      elements: [
+        { ref: "e1", role: "progressbar", label: "Loading", detail: "" },
+        { ref: "e2", role: "button", label: "Save", detail: "" },
+      ],
+      text: "Dashboard",
     })).toEqual({ "page.ready": false, "page.loading": true, "page.content": true });
     expect(genericSnapshotSymbols({
       elements: [{ ref: "e1", role: "button", label: "Help", detail: "" }],
@@ -2421,6 +2477,49 @@ function liveCartModel(prompts: string[]): MockLanguageModelV4 {
   });
 }
 
+async function runLiveCartAgent(
+  port: number,
+  browser: BrowserDriver,
+  profile: ReturnType<typeof liveCartProfile>,
+  snapshot: Awaited<ReturnType<BrowserDriver["launch"]>>,
+  probes: readonly ProbeTask[],
+  prompts: string[],
+  events: Array<{ readonly type: string }>,
+): ReturnType<typeof runAgent> {
+  return await runAgent({
+    sessionId: "s-live-12345678",
+    instruction: "Test the cart",
+    targetUrl: `http://127.0.0.1:${port}/cart`,
+    targetName: "Cart",
+    targetDescription: null,
+    source: {
+      repoRoot: "/tmp/replay-live-source",
+      branch: "feature/cart",
+      revision: "abcdef0",
+      baseBranch: "main",
+      changedFiles: ["src/private-secret-route.ts"],
+      diffStat: "1 file changed",
+      diff: "+export const secretRoute = '/private-source-only';",
+      dirty: false,
+      truncated: false,
+    },
+    maxSteps: 8,
+    model: "zai/glm-4.7",
+    languageModel: liveCartModel(prompts),
+    signal: new AbortController().signal,
+    browser,
+    shell: null,
+    initialSnapshot: snapshot,
+    discoveryEnabled: true,
+    arm: "black-box",
+    invariantProfile: profile,
+    invariantProfileHash: hashInvariantProfile(profile),
+    targetProbes: probes,
+    state: { load: () => null, save: () => {} },
+    onEvent: (type) => events.push({ type }),
+  });
+}
+
 describe("live replay browser integration", () => {
   test.skipIf(!chromiumStatus().installed)(
     "extracts custom symbols, evaluates contracts and records expression oracles",
@@ -2458,38 +2557,9 @@ describe("live replay browser integration", () => {
       expect(snapshot.symbols?.["cart.total"]).toBe(999);
       expect(snapshot.symbols?.["cart.rows"]).toEqual([{ price: 2, quantity: 3 }]);
       expect(snapshot.symbols?.["cart.submit"]).toBe("Place order");
-      const result = await runAgent({
-        sessionId: "s-live-12345678",
-        instruction: "Test the cart",
-        targetUrl: `http://127.0.0.1:${server.port}/cart`,
-        targetName: "Cart",
-        targetDescription: null,
-        source: {
-          repoRoot: "/tmp/replay-live-source",
-          branch: "feature/cart",
-          revision: "abcdef0",
-          baseBranch: "main",
-          changedFiles: ["src/private-secret-route.ts"],
-          diffStat: "1 file changed",
-          diff: "+export const secretRoute = '/private-source-only';",
-          dirty: false,
-          truncated: false,
-        },
-        maxSteps: 8,
-        model: "zai/glm-4.7",
-        languageModel: liveCartModel(prompts),
-        signal: new AbortController().signal,
-        browser,
-        shell: null,
-        initialSnapshot: snapshot,
-        discoveryEnabled: true,
-        arm: "black-box",
-        invariantProfile: profile,
-        invariantProfileHash: hashInvariantProfile(profile),
-        targetProbes: probes,
-        state: { load: () => null, save: () => {} },
-        onEvent: (type) => events.push({ type }),
-      });
+      const result = await runLiveCartAgent(
+        server.port ?? 0, browser, profile, snapshot, probes, prompts, events,
+      );
       expect(result.candidates.length).toBe(1);
       expect(result.candidates[0]?.invariantId).toBe("contract.cart-total-matches-items");
       expect(result.candidates[0]?.oracle.kind).toBe("invariant_expression");
