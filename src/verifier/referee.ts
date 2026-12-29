@@ -82,6 +82,11 @@ export interface RefereeOptions {
   readonly invariants?: readonly Invariant[];
   readonly arm?: DiscoveryArm;
   readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
+  readonly invariantProfile?: {
+    readonly id: string;
+    readonly revision: string;
+    readonly hash: string | null;
+  } | null;
   readonly legacyFindings: readonly Finding[];
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
@@ -999,7 +1004,9 @@ async function evaluateCandidate(
   const candidate = task.candidate;
   const base: Pick<
     Finding,
-    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+    | "id" | "title" | "severity" | "expected" | "actual"
+    | "invariantId" | "oracleSignature"
+    | "profileId" | "profileRevision" | "profileHash"
   > = {
     id: candidate.id,
     title: candidate.title,
@@ -1008,6 +1015,9 @@ async function evaluateCandidate(
     actual: candidate.actual,
     invariantId: candidate.invariantId ?? null,
     oracleSignature: JSON.stringify(candidate.oracle),
+    profileId: options.invariantProfile?.id ?? null,
+    profileRevision: options.invariantProfile?.revision ?? null,
+    profileHash: options.invariantProfile?.hash ?? null,
   };
   const steps = task.steps;
   const stepsText = scenarioStepsText(steps);
@@ -1140,7 +1150,9 @@ async function evaluateCandidate(
 function buildQuarantined(
   base: Pick<
     Finding,
-    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+    | "id" | "title" | "severity" | "expected" | "actual"
+    | "invariantId" | "oracleSignature"
+    | "profileId" | "profileRevision" | "profileHash"
   >,
   stepsText: string,
   evidence: readonly FindingEvidence[],
@@ -1167,7 +1179,9 @@ function buildQuarantined(
 function quarantined(
   base: Pick<
     Finding,
-    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+    | "id" | "title" | "severity" | "expected" | "actual"
+    | "invariantId" | "oracleSignature"
+    | "profileId" | "profileRevision" | "profileHash"
   >,
   stepsText: string,
   evidencePaths: readonly string[],
@@ -1363,6 +1377,9 @@ function mergeLegacyFindings(
     quarantinedFindings.push({
       ...finding,
       id: outcome.candidateId,
+      profileId: options.invariantProfile?.id ?? null,
+      profileRevision: options.invariantProfile?.revision ?? null,
+      profileHash: options.invariantProfile?.hash ?? null,
       evidence: [],
       reproduction: {
         attempts: 0,

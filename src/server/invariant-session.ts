@@ -27,6 +27,8 @@ import type {
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import { renderInvariantCoverageSummary } from "../core/invariants/render.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
+import type { CandidateFinding } from "../verifier/findings.ts";
+import type { Finding } from "./types.ts";
 import type { BrowserSnapshot, SessionRecord, SourceContext } from "./types.ts";
 import { extractSourceClaims } from "./spec-extractor.ts";
 
@@ -236,9 +238,11 @@ export function applyRuntimeInvariants(args: {
     ? []
     : validateInvariants(traceCandidates, { model: args.model, arm: args.arm }).accepted;
   const existing = new Set(updated.map((invariant) => invariant.id));
+  const maxInvariants = Math.min(256, args.binding.config.explorationPolicy.maxInvariants);
+  assert(maxInvariants >= 1, "runtime invariant cap must be positive");
   let addedTrace = 0;
   for (const candidate of validatedTrace) {
-    if (updated.length >= 256) break;
+    if (updated.length >= maxInvariants) break;
     if (existing.has(candidate.id)) continue;
     updated.push({ ...candidate, validationStatus: "planned" });
     existing.add(candidate.id);
@@ -252,6 +256,54 @@ export function applyRuntimeInvariants(args: {
 export interface InvariantRuntimeArtifact {
   readonly observations: number;
   readonly evaluations: readonly InvariantEvaluationResult[];
+}
+
+export interface ReviewPolicyResult {
+  readonly findings: readonly Finding[];
+  readonly waived: number;
+}
+
+export function applyReviewPolicy(args: {
+  readonly findings: readonly Finding[];
+  readonly candidates: readonly Pick<CandidateFinding, "id" | "invariantId">[];
+  readonly invariants: readonly Invariant[];
+  readonly profile: InvariantProfileBinding["config"];
+  readonly nowMs: number;
+}): ReviewPolicyResult {
+  assert(args.profile.version === 1, "review policy needs a valid profile");
+  assert(args.findings.length <= 64, "review policy findings bounded");
+  assert(args.invariants.length <= 256, "review policy invariants bounded");
+  const candidateInvariant = new Map(args.candidates.map((item) =>
+    [item.id, item.invariantId ?? null]
+  ));
+  const invariantById = new Map(args.invariants.map((invariant) => [invariant.id, invariant]));
+  const mapping = args.profile.reviewPolicy.severityMapping;
+  const waivers = args.profile.reviewPolicy.waivers;
+  const reviewed: Finding[] = [];
+  let waived = 0;
+  for (const finding of args.findings) {
+    const invariantId = finding.invariantId ??
+      (finding.id === undefined ? null : candidateInvariant.get(finding.id) ?? null);
+    if (invariantId !== null && waivers.some((waiver) => {
+      if (waiver.invariantId !== invariantId) return false;
+      const expires = Date.parse(waiver.expiresAt);
+      return Number.isFinite(expires) && expires >= args.nowMs;
+    })) {
+      waived += 1;
+      continue;
+    }
+    const invariant = invariantId === null ? undefined : invariantById.get(invariantId);
+    const mapped = invariant === undefined
+      ? undefined
+      : mapping[invariant.id] ?? mapping[invariant.kind];
+    const bounded: Finding = mapped === undefined
+      ? finding
+      : { ...finding, severity: mapped };
+    reviewed.push(bounded);
+  }
+  assert(reviewed.length + waived === args.findings.length, "review policy accounting");
+  assert(reviewed.length <= args.findings.length, "reviewed findings cannot grow");
+  return { findings: reviewed, waived };
 }
 
 export function writeInvariantArtifacts(
@@ -288,7 +340,10 @@ export function writeInvariantArtifacts(
         probes: {
           total: context.probes.length,
           evaluated: context.probes.filter((task) =>
-            runtime.evaluations.some((result) => result.invariantId === task.invariantId)
+            runtime.evaluations.some((result) =>
+              result.invariantId === task.invariantId &&
+              (result.status === "held" || result.status === "falsified")
+            )
           ).length,
         },
         falsified: runtime.evaluations
@@ -325,7 +380,13 @@ export function finalizeInvariants(
   }
   return invariants.map((invariant) => {
     if (confirmedInvariantIds.has(invariant.id)) {
-      return { ...invariant, validationStatus: "falsified" as const };
+      const contradiction = invariant.provenance === "source" ||
+        invariant.provenance === "diff" || invariant.provenance === "database";
+      return {
+        ...invariant,
+        validationStatus: "falsified" as const,
+        confidence: contradiction ? "confirmed" as const : invariant.confidence,
+      };
     }
     if (quarantinedInvariantIds.has(invariant.id) &&
       invariant.validationStatus !== "held" && invariant.validationStatus !== "falsified") {

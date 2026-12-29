@@ -26,6 +26,7 @@ import { sha256Hex } from "../src/core/invariants/hash.ts";
 import {
   defaultInvariantProfile,
   hashInvariantProfile,
+  isIgnoredRoute,
   mergeProfileLayers,
   parseInvariantProfile,
 } from "../src/core/invariants/profile.ts";
@@ -55,6 +56,7 @@ import { linkCrossLensFindings } from "../src/core/invariants/links.ts";
 import { directionPromptLines } from "../src/core/directions.ts";
 import { buildVerificationPlan } from "../src/verifier/planner.ts";
 import { buildCrossLensLinks } from "../src/server/cross-lens-links.ts";
+import { renderPlaywrightExport, renderPytestExport } from "../src/verifier/export.ts";
 import {
   evaluateInvariant,
   evaluateInvariants,
@@ -97,6 +99,7 @@ import { SessionStore } from "../src/server/store.ts";
 import { StateGraph } from "../src/verifier/state-graph.ts";
 import { modelWithStateGraph } from "../src/verifier/state-graph-model.ts";
 import {
+  applyReviewPolicy,
   applyRuntimeInvariants,
   buildPlanningInvariants,
   buildSessionInvariants,
@@ -355,6 +358,36 @@ describe("profile schema, hash, layering and files", () => {
     expect(defaultInvariantProfile().id).toBe("default");
   });
 
+  test("supports applies_when aliases and enforces extractor and symbol limits", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      domainPriors: { entities: [{ id: "cart", name: "Cart" }] },
+      contracts: [{
+        id: "alias-contract",
+        applies_when: { capability: "domain.entity.cart", symbols: ["cart.total"] },
+        statement: "cart.total >= 0",
+        symbols: { "cart.total": { from: "literal", value: 1, type: "number" } },
+      }],
+    });
+    expect(profile.contracts[0]?.applies_when?.capability).toBe("domain.entity.cart");
+    const tooManySymbols = Object.fromEntries(
+      Array.from({ length: 65 }, (_, index) => [
+        `field${index}`,
+        { from: "literal", value: index, type: "number" },
+      ]),
+    );
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{ id: "too-many-symbols", symbols: tooManySymbols, statement: "x == 1" }],
+    })).toThrow(/symbols/);
+    const tooManyExtractors = Object.fromEntries(Array.from({ length: 129 }, (_, index) => [
+      `extractor-${index}`,
+      { from: "literal", value: index, type: "number" },
+    ]));
+    expect(() => parseInvariantProfile({ version: 1, extractors: tooManyExtractors }))
+      .toThrow(/extractors/);
+  });
+
   test("reads, writes and layers invariant profile files with session override", () => {
     const root = join(tempRoot, "profile-project");
     mkdirSync(join(root, ".replay", "target"), { recursive: true });
@@ -473,6 +506,28 @@ describe("software model and invariant derivation", () => {
         }],
       }],
     })).toThrow(/pack id/);
+  });
+
+  test("honors maxInvariants and ignored routes from the profile", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      scope: { entryPoints: ["/", "/admin"], ignoredRoutes: ["/admin"] },
+      explorationPolicy: { maxInvariants: 4 },
+      domainPriors: { entities: [{ id: "cart", name: "Cart" }] },
+    });
+    expect(isIgnoredRoute(profile, "/admin?tab=1")).toBe(true);
+    expect(isIgnoredRoute(profile, "/cart")).toBe(false);
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    expect(model.views.some((view) => view.route === "/admin")).toBe(false);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "Users must be able to save a book.",
+      instruction: "Test forms",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    expect(candidates.length).toBeLessThanOrEqual(4);
   });
 
   test("keeps source invariants out of black-box derivations and uses them in white-box", () => {
@@ -703,6 +758,67 @@ describe("online invariant feedback and probe rendering", () => {
     }])).toEqual([]);
   });
 
+  test("applies review policy severity mapping and active waivers", () => {
+    const invariant = manualInvariant({
+      id: "contract.review",
+      kind: "contract",
+      profileId: "shop",
+      profileRevision: "r3",
+      profileHash: "c".repeat(64),
+    });
+    const profile = parseInvariantProfile({
+      version: 1,
+      reviewPolicy: {
+        severityMapping: { contract: "blocker" },
+        waivers: [
+          {
+            id: "waiver-active",
+            invariantId: "contract.review",
+            owner: "qa",
+            expiresAt: "2026-12-31T00:00:00Z",
+            reason: "accepted risk",
+          },
+        ],
+      },
+    });
+    const now = Date.parse("2026-06-01T00:00:00Z");
+    const waived = applyReviewPolicy({
+      findings: [{
+        id: "cand-01",
+        title: "review finding",
+        severity: "minor",
+        steps: "",
+        expected: "a",
+        actual: "b",
+        invariantId: invariant.id,
+      }],
+      candidates: [{ id: "cand-01", invariantId: invariant.id }],
+      invariants: [invariant],
+      profile,
+      nowMs: now,
+    });
+    expect(waived.findings.length).toBe(0);
+    expect(waived.waived).toBe(1);
+    const afterExpiry = applyReviewPolicy({
+      findings: [{
+        id: "cand-01",
+        title: "review finding",
+        severity: "minor",
+        steps: "",
+        expected: "a",
+        actual: "b",
+        invariantId: invariant.id,
+      }],
+      candidates: [{ id: "cand-01", invariantId: invariant.id }],
+      invariants: [invariant],
+      profile,
+      nowMs: Date.parse("2027-01-01T00:00:00Z"),
+    });
+    expect(afterExpiry.findings.length).toBe(1);
+    expect(afterExpiry.findings[0]?.severity).toBe("blocker");
+    expect(afterExpiry.waived).toBe(0);
+  });
+
   test("merges runtime evaluations, trace inference and confirmed findings", () => {
     const profile = contractProfile();
     const binding = {
@@ -801,6 +917,9 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
         probe: makeProbe({ strategy: "Open protected route" }),
         cost: { actions: 2, tokens: 200 },
         coverageKeys: [],
+        profileId: "default",
+        profileRevision: "1",
+        profileHash: null,
       },
       {
         id: "probe.low",
@@ -812,8 +931,13 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
         probe: makeProbe({ strategy: "Count rows" }),
         cost: { actions: 2, tokens: 200 },
         coverageKeys: [],
+        profileId: "default",
+        profileRevision: "1",
+        profileHash: null,
       },
     ];
+    expect(probes[0]?.profileId).toBe("default");
+    expect(probes[0]?.profileRevision).toBe("1");
     const plan = buildVerificationPlan({
       profile: null,
       kind: "explore",
@@ -1022,6 +1146,7 @@ describe("observer extraction and custom oracle integration", () => {
       }],
       invariants: [invariant],
       arm: "black-box",
+      invariantProfile: { id: "shop", revision: "r3", hash: "b".repeat(64) },
       legacyFindings: [],
       detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
       budgetExhausted: false,
@@ -1030,6 +1155,9 @@ describe("observer extraction and custom oracle integration", () => {
     expect(result.findings.length).toBe(0);
     expect(result.quarantinedFindings.length).toBe(1);
     expect(result.report.candidates[0]?.reason).toContain("not admissible");
+    expect(result.quarantinedFindings[0]?.profileId).toBe("shop");
+    expect(result.quarantinedFindings[0]?.profileRevision).toBe("r3");
+    expect(result.quarantinedFindings[0]?.profileHash).toBe("b".repeat(64));
   });
 
   test("merges crawled state graph nodes and edges into the software model", () => {
@@ -1108,6 +1236,28 @@ describe("observer extraction and custom oracle integration", () => {
     expect(invariantArtifact.invariants.every((item: { readonly provenance: string }) =>
       item.provenance !== "source" && item.provenance !== "diff"
     )).toBe(true);
+  });
+
+  test("exports skip invariant_expression regressions instead of falsely passing", () => {
+    const scenario = {
+      id: "reg-invariant-12345678",
+      title: "Custom invariant regression",
+      severity: "major" as const,
+      expected: "total matches",
+      actual: "total mismatch",
+      steps: [],
+      oracle: {
+        kind: "invariant_expression" as const,
+        invariantId: "contract.cart",
+        expression: "cart.total != 1",
+      },
+      sourceSessionId: "s-test-12345678",
+      lastRevision: null,
+      verdictAtCapture: "failed" as const,
+      deterministic: true,
+    };
+    expect(renderPlaywrightExport([scenario])).toContain("invariant_expression oracle requires Replay");
+    expect(renderPytestExport([scenario])).toContain("invariant_expression oracle requires Replay");
   });
 
   test("extracts spec-first source claims from changed files in white-box mode", () => {
@@ -1340,6 +1490,9 @@ describe("live replay browser integration", () => {
       probe: makeProbe({ strategy: "Read the cart total and rows", navigate: "/cart" }),
       cost: { actions: 2, tokens: 200 },
       coverageKeys: [],
+      profileId: profile.id,
+      profileRevision: profile.revision,
+      profileHash: hashInvariantProfile(profile),
     }];
     const prompts: string[] = [];
     const events: Array<{ readonly type: string }> = [];

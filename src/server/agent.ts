@@ -24,6 +24,7 @@ import {
   defaultInvariantProfile,
   effectiveViewports,
   formatViewportPresets,
+  isIgnoredRoute,
   type InvariantProfile,
 } from "../core/invariants/profile.ts";
 import {
@@ -377,6 +378,34 @@ function discoveryModePromptLines(invariants: readonly Invariant[]): string[] {
   return lines;
 }
 
+function boundedGuardrailList(items: readonly string[], maxItems: number): string {
+  assert(maxItems >= 1 && maxItems <= 8, "guardrail display limit bounded");
+  const joined = items.slice(0, maxItems).map((item) => item.slice(0, 80)).join(", ");
+  const bounded = joined.length > 400 ? `${joined.slice(0, 397)}...` : joined;
+  assert(bounded.length <= 400, "bounded guardrail list must stay short");
+  return bounded;
+}
+
+function profileGuardrailLines(profile: InvariantProfile): string[] {
+  assert(profile.version === 1, "profile guardrails need profile");
+  const lines: string[] = [];
+  if (profile.scope.ignoredRoutes.length > 0) {
+    lines.push("- Do not navigate to profile-ignored routes: " +
+      boundedGuardrailList(profile.scope.ignoredRoutes, 8) + ".");
+  }
+  if (profile.scope.destructiveActionGuardrails.length > 0) {
+    lines.push("- Respect destructive action guardrails: " +
+      boundedGuardrailList(profile.scope.destructiveActionGuardrails, 6) + ".");
+  }
+  if (profile.explorationPolicy.stopConditions.length > 0) {
+    lines.push("- Stop and report when these conditions occur: " +
+      boundedGuardrailList(profile.explorationPolicy.stopConditions, 6) + ".");
+  }
+  assert(lines.length <= 3, "profile guardrail lines bounded");
+  assert(lines.every((line) => line.length <= 500), "guardrail lines must stay bounded");
+  return lines;
+}
+
 function systemPrompt(
   maxSteps: number,
   hasSource: boolean,
@@ -393,6 +422,7 @@ function systemPrompt(
     "You drive a real headless browser against one deployed application target.",
     `Use browser tools: ${BROWSER_TOOLS.join(", ")}.`,
     `Use resize with the configured viewport presets: ${viewportText}.`,
+    ...profileGuardrailLines(profile),
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
     "Every assistant turn must call at least one tool. Never reply with plain text only.",
@@ -1285,9 +1315,10 @@ function observationForSnapshot(
 
 function evaluatedProbeCount(state: RunState): number {
   assert(state.targetProbes.length <= 128, "target probe list bounded");
-  const count = state.targetProbes.filter((task) =>
-    state.onlineEvaluations.has(task.invariantId)
-  ).length;
+  const count = state.targetProbes.filter((task) => {
+    const evaluation = state.onlineEvaluations.get(task.invariantId);
+    return evaluation?.status === "held" || evaluation?.status === "falsified";
+  }).length;
   assert(count <= state.targetProbes.length, "evaluated probes cannot exceed plan");
   return count;
 }
@@ -1327,6 +1358,41 @@ function evaluateOnlineInvariants(
   return evaluations;
 }
 
+function ignoredNavigation(
+  state: RunState,
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (name !== "navigate" || state.ctx.invariantProfile === undefined) return null;
+  const raw = args["url"];
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw, state.ctx.targetUrl);
+  } catch {
+    return null;
+  }
+  const route = `${parsed.pathname}${parsed.search}`;
+  if (!isIgnoredRoute(state.ctx.invariantProfile, route)) return null;
+  const bounded = route.slice(0, 200);
+  assert(bounded.length > 0, "blocked route must be non-empty");
+  return bounded;
+}
+
+function stopAtActionLimit(state: RunState): string {
+  assert(state.actions.value >= state.ctx.maxSteps, "action limit helper requires exhaustion");
+  const result: AgentFinish = {
+    verdict: "blocked",
+    summary: `Reached the ${state.ctx.maxSteps} action limit before finishing.`,
+    findings: [],
+  };
+  state.finish = result;
+  state.budgetExhausted.value = true;
+  state.ctx.onEvent("finish", { ...result, findings: [] });
+  saveCheckpoint(state);
+  return "Action limit reached. Session finished.";
+}
+
 function createBrowserTool(
   state: RunState,
   name: (typeof BROWSER_TOOLS)[number],
@@ -1351,20 +1417,16 @@ function createBrowserTool(
         return planGate;
       }
       if (state.actions.value >= state.ctx.maxSteps) {
-        const result: AgentFinish = {
-          verdict: "blocked",
-          summary: `Reached the ${state.ctx.maxSteps} action limit before finishing.`,
-          findings: [],
-        };
-        state.finish = result;
-        state.budgetExhausted.value = true;
-        state.ctx.onEvent("finish", { ...result, findings: [] });
-        saveCheckpoint(state);
-        return "Action limit reached. Session finished.";
+        return stopAtActionLimit(state);
+      }
+      const args = isRecord(input) ? input : {};
+      const ignored = ignoredNavigation(state, name, args);
+      if (ignored !== null) {
+        state.ctx.onEvent("navigation_blocked", { url: ignored, reason: "ignored route" });
+        return `Navigation blocked: ${ignored} is listed in profile scope.ignoredRoutes.`;
       }
       const seq = state.actions.value + 1;
       state.actions.value = seq;
-      const args = isRecord(input) ? input : {};
       const beforeState = state.graph.currentStateId;
       const priorSnapshot = state.lastSnapshot;
       const outcome = await state.ctx.browser.execute(name, args, seq);
@@ -1625,13 +1687,13 @@ function duplicateCandidate(
 ): CandidateFinding | null {
   const title = normalizeCandidateTitle(input.title);
   const oracle = JSON.stringify(input.oracle);
+  const grouping = state.ctx.invariantProfile?.reviewPolicy.duplicateGrouping ?? "oracle";
   for (const existing of state.candidates) {
-    if (normalizeCandidateTitle(existing.title) === title) {
-      return existing;
-    }
-    if (JSON.stringify(existing.oracle) === oracle) {
-      return existing;
-    }
+    const titleMatch = normalizeCandidateTitle(existing.title) === title;
+    const oracleMatch = JSON.stringify(existing.oracle) === oracle;
+    if (grouping === "title" && titleMatch) return existing;
+    if (grouping === "oracle" && oracleMatch) return existing;
+    if (grouping === "root-cause" && (titleMatch || oracleMatch)) return existing;
   }
   return null;
 }

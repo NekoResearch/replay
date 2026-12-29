@@ -13,6 +13,10 @@ import {
   type ShellCapability,
 } from "../src/verifier/contracts.ts";
 import { emptyDetectors } from "../src/verifier/oracle.ts";
+import {
+  parseInvariantProfile,
+  type InvariantProfile,
+} from "../src/core/invariants/profile.ts";
 
 const SNAPSHOT: BrowserSnapshot = {
   url: "http://example.test/bookmarks",
@@ -85,6 +89,7 @@ function context(
     readonly discoveryEnabled?: boolean;
     readonly browser: BrowserCapability;
     readonly shell?: ShellCapability | null;
+    readonly invariantProfile?: InvariantProfile;
   },
 ): AgentContext {
   return {
@@ -102,6 +107,7 @@ function context(
     shell: options.shell ?? null,
     initialSnapshot: SNAPSHOT,
     discoveryEnabled: options.discoveryEnabled ?? true,
+    invariantProfile: options.invariantProfile,
     state: { load: () => null, save: () => {} },
     onEvent: () => {},
   };
@@ -350,6 +356,75 @@ describe("discovery agent loop", () => {
     const rejections = events.filter((event) => event.type === "finding_candidate_rejected");
     expect(rejections.length).toBe(1);
     expect(String(rejections[0]?.data["reason"] ?? "")).toContain("duplicate");
+  });
+
+  test("honors profile duplicate grouping and blocks ignored route navigation", async () => {
+    const duplicateEvents: Array<{
+      readonly type: string;
+      readonly data: Record<string, unknown>;
+    }> = [];
+    const browser = stubBrowser(SNAPSHOT);
+    const duplicateProfile = parseInvariantProfile({
+      version: 1,
+      reviewPolicy: { duplicateGrouping: "title" },
+    });
+    const duplicateModel = scriptedModel([
+      [toolCall("propose_finding", {
+        title: "Same visible title",
+        severity: "major",
+        expected: "missing",
+        actual: "present",
+        oracle: { kind: "text_present", text: "Bookmarks" },
+      }, "call-1")],
+      [toolCall("propose_finding", {
+        title: "same visible title",
+        severity: "major",
+        expected: "missing",
+        actual: "present",
+        oracle: { kind: "text_present", text: "Save" },
+      }, "call-2")],
+      [toolCall("finish", { status: "failed", summary: "done", findings: [] }, "call-3")],
+    ]);
+    const duplicateResult = await runAgent({
+      ...context(duplicateModel, {
+        browser,
+        discoveryEnabled: false,
+        invariantProfile: duplicateProfile,
+      }),
+      onEvent: (type, data) => duplicateEvents.push({ type, data }),
+    });
+    expect(duplicateResult.candidates.length).toBe(1);
+    expect(duplicateEvents.some((event) =>
+      event.type === "finding_candidate_rejected" &&
+      String(event.data["reason"]).includes("duplicate")
+    )).toBe(true);
+
+    const routeEvents: Array<{
+      readonly type: string;
+      readonly data: Record<string, unknown>;
+    }> = [];
+    const routeProfile = parseInvariantProfile({
+      version: 1,
+      scope: { ignoredRoutes: ["/blocked"] },
+    });
+    const routeModel = scriptedModel([
+      [toolCall("navigate", { url: "/blocked" }, "call-1")],
+      [toolCall("finish", {
+        status: "passed",
+        summary: "blocked route skipped",
+        findings: [],
+      }, "call-2")],
+    ]);
+    const routeResult = await runAgent({
+      ...context(routeModel, {
+        browser: stubBrowser(SNAPSHOT),
+        discoveryEnabled: false,
+        invariantProfile: routeProfile,
+      }),
+      onEvent: (type, data) => routeEvents.push({ type, data }),
+    });
+    expect(routeResult.scenario.length).toBe(0);
+    expect(routeEvents.some((event) => event.type === "navigation_blocked")).toBe(true);
   });
 
   test("rejects a shell oracle immediately when shell is unavailable", async () => {

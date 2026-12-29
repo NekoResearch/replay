@@ -829,6 +829,12 @@ The design is implemented in the following modules and adapters.
   forms, query, commerce, project-management and auth/admin archetypes. The
   calibration command reports precision, recall, per-archetype detections,
   clean false positives, estimated tokens and duration.
+- Invariants, probes and findings record profile identity, revision and hash.
+  Profile enforcement covers `maxInvariants`, ignored-route filtering and
+  navigation blocking, guardrail/stop-condition prompt guidance, duplicate
+  grouping, severity mapping and active waivers. Profile aliases accept
+  `applies_when` contracts and validate extractor and contract-symbol limits at
+  the boundary.
 - `web/src/components/SessionView.tsx` shows profile identity, invariant
   provenance, confidence, validation status and coverage counts from the
   session artifacts.

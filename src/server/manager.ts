@@ -82,6 +82,7 @@ import {
 import type { Invariant } from "../core/invariants/invariant.ts";
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import {
+  applyReviewPolicy,
   applyRuntimeInvariants,
   buildPlanningInvariants,
   buildSessionInvariants,
@@ -2177,6 +2178,11 @@ export class SessionManager {
           invariants: runtimeFeedback.invariants,
           arm: direction.arm,
           symbolExtractors,
+          invariantProfile: {
+            id: invariantBinding.id,
+            revision: invariantBinding.revision,
+            hash: invariantBinding.hash,
+          },
           legacyFindings: result.findings,
           detectors,
           budgetExhausted: result.budgetExhausted,
@@ -2204,9 +2210,19 @@ export class SessionManager {
       }
       state.verdict = referee.verdict;
       state.summary = result.summary;
-      state.findings = referee.findings;
+      const reviewed = applyReviewPolicy({
+        findings: referee.findings,
+        candidates: result.candidates,
+        invariants: runtimeFeedback.invariants,
+        profile: invariantBinding.config,
+        nowMs: Date.now(),
+      });
+      state.findings = reviewed.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
+      if (reviewed.waived > 0) {
+        emit("findings_waived", { count: reviewed.waived });
+      }
       if (record.groupId !== undefined && record.groupId !== null && record.groupId.length > 0) {
         const others = this.store.list().filter((session) =>
           session.groupId === record.groupId && session.id !== id
@@ -2214,7 +2230,7 @@ export class SessionManager {
         const current: SessionRecord = {
           ...record,
           arm: record.arm ?? direction.arm,
-          findings: referee.findings,
+          findings: state.findings,
         };
         const links = buildCrossLensLinks([...others, current], record.groupId);
         const linksText = `${JSON.stringify({
@@ -2252,7 +2268,7 @@ export class SessionManager {
             id,
             result.candidates,
             result.scenario,
-            referee.findings,
+            state.findings,
             referee.verdict,
             record.targetBinding?.revision ?? record.verification?.revision ?? null,
           );
@@ -2285,7 +2301,7 @@ export class SessionManager {
         sessionId: id,
         plan,
         referee: referee.report,
-        findings: referee.findings,
+        findings: state.findings,
         quarantinedFindings: referee.quarantinedFindings,
         scenario: "scenario.json",
       }, null, 2)}\n`;

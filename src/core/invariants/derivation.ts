@@ -58,6 +58,7 @@ import {
 } from "./policy.ts";
 import {
   defaultInvariantProfile,
+  isIgnoredRoute,
   type InvariantProfile,
   type ProfileContract,
   type SymbolExtractor,
@@ -107,6 +108,7 @@ const MAX_CONTRACT_SYMBOLS = 64;
 const MAX_TRACE_REGULARITIES = 16;
 const MAX_SOURCE_CLAIMS = 64;
 const MAX_OBSERVATIONS = 500;
+const TRACE_SYMBOL_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
 const REQUIREMENT_CUE = new RegExp(
   "\\b(must|should|shall|required?|never|always|reject|unique|preserve|persist|" +
     "only|exactly|at least|at most)\\b",
@@ -237,6 +239,7 @@ function inferViews(
   }];
   for (const entry of profile.scope.entryPoints) {
     if (views.length >= 12 || entry === route) continue;
+    if (isIgnoredRoute(profile, entry)) continue;
     views.push({
       id: `view.${slug(entry)}`,
       route: entry,
@@ -657,8 +660,8 @@ function modelSymbols(
 ): SoftwareModel["symbols"] {
   const entries = Object.entries(symbols ?? {}).slice(0, 500);
   assert(entries.length <= 500, "model symbols bounded");
-  return entries.map(([name, value]) => ({
-    id: `symbol.${slug(name)}`,
+  return entries.map(([name, value], index) => ({
+    id: `symbol.${slug(name)}.${index}`,
     name,
     type: symbolType(value),
     unit: null,
@@ -1404,15 +1407,28 @@ function contractOracle(contract: ProfileContract, rounding: number): InvariantO
 
 function contractAppliesWhen(contract: ProfileContract): AppliesWhen {
   assert(contract.id.length > 0, "contract applicability needs id");
-  const all = [...contract.capabilities];
+  const alias = contract.applies_when;
+  const all = [...contract.capabilities, ...(alias?.capabilities ?? [])];
   if (contract.capability !== null && contract.capability !== undefined) {
     all.push(contract.capability);
   }
+  if (alias?.capability !== null && alias?.capability !== undefined) {
+    all.push(alias.capability);
+  }
+  const any = [
+    ...contract.anyCapabilities,
+    ...(alias?.anyCapabilities ?? []),
+    ...(alias?.any_capabilities ?? []),
+  ];
+  const symbols = [
+    ...Object.keys(contract.symbols),
+    ...(alias?.symbols ?? []),
+  ];
   return {
     allCapabilities: [...new Set(all)],
-    anyCapabilities: [...new Set(contract.anyCapabilities)],
+    anyCapabilities: [...new Set(any)],
     noneCapabilities: [],
-    requiredSymbols: Object.keys(contract.symbols).slice(0, MAX_CONTRACT_SYMBOLS),
+    requiredSymbols: symbols.slice(0, MAX_CONTRACT_SYMBOLS),
     responsive: null,
   };
 }
@@ -1566,6 +1582,7 @@ function traceInvariants(input: DerivationInput): Invariant[] {
     if (values.length < 3) continue;
     const first = values[0];
     if (first === undefined) continue;
+    if (!TRACE_SYMBOL_PATTERN.test(path)) continue;
     if (values.every((value) => JSON.stringify(value) === JSON.stringify(first))) {
       candidates.push({ path, value: first });
     }
@@ -1617,10 +1634,15 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     ...sourceClaimInvariants(input),
     ...traceInvariants(input),
   ];
+  const maxInvariants = Math.min(
+    INVARIANTS_MAX,
+    input.profile.explorationPolicy.maxInvariants,
+  );
+  assert(maxInvariants >= 1 && maxInvariants <= INVARIANTS_MAX, "invariant cap bounded");
   const seenIds = new Map<string, number>();
   const deduped: Invariant[] = [];
   for (const invariant of raw) {
-    if (deduped.length >= INVARIANTS_MAX) break;
+    if (deduped.length >= maxInvariants) break;
     if (!isProvenanceAdmissible(invariant.provenance, "black-box") &&
       !isProvenanceAdmissible(invariant.provenance, "white-box")) {
       continue;
@@ -1639,7 +1661,7 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     deduped.push(invariant);
   }
   const visible = filterInvariantsForArm(deduped, input.arm);
-  assert(visible.length <= INVARIANTS_MAX, "derived invariants bounded");
+  assert(visible.length <= maxInvariants, "derived invariants bounded");
   assert(visible.every((item) => item.profileHash === input.profileHash), "profile hash kept");
   return visible;
 }
@@ -1658,8 +1680,8 @@ export function profileExtractors(
   const merged: Record<string, SymbolExtractor> = { ...profile.extractors };
   for (const contract of profile.contracts) {
     for (const [name, extractor] of Object.entries(contract.symbols)) {
-      if (!Object.hasOwn(merged, name)) merged[name] = extractor;
       if (Object.keys(merged).length >= 128) break;
+      if (!Object.hasOwn(merged, name)) merged[name] = extractor;
     }
   }
   assert(Object.keys(merged).length <= 128, "profile extractors bounded");

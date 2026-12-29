@@ -40,6 +40,9 @@ export interface ProbeTask {
   readonly probe: InvariantProbe;
   readonly cost: { readonly actions: number; readonly tokens: number };
   readonly coverageKeys: readonly string[];
+  readonly profileId: string;
+  readonly profileRevision: string;
+  readonly profileHash: string | null;
 }
 
 export interface ProbePlanOptions {
@@ -252,6 +255,9 @@ export function planProbes(
       probe: invariant.probe,
       cost: { ...invariant.cost },
       coverageKeys: coverageKeysFor(invariant, matrix),
+      profileId: invariant.profileId,
+      profileRevision: invariant.profileRevision,
+      profileHash: invariant.profileHash,
     });
   }
   ranked.sort((left, right) => {

@@ -11,6 +11,7 @@ import {
 import {
   INVARIANT_PROFILE_BYTES_MAX,
   PROFILE_CONTRACTS_MAX,
+  PROFILE_CONTRACT_SYMBOLS_MAX,
   PROFILE_ENTITIES_MAX,
   PROFILE_EXTRACTORS_MAX,
   PROFILE_FIELDS_MAX,
@@ -200,6 +201,13 @@ const contractSchema = z.object({
   capability: z.string().max(100).nullable().optional(),
   capabilities: stringListSchema,
   anyCapabilities: stringListSchema,
+  applies_when: z.object({
+    capability: z.string().max(100).nullable().optional(),
+    capabilities: stringListSchema,
+    anyCapabilities: stringListSchema,
+    any_capabilities: stringListSchema,
+    symbols: stringListSchema,
+  }).strict().optional(),
   symbols: z.record(z.string(), extractorLeafSchema).default({}),
   statement: z.string().min(1).max(1_000),
   temporal: z.enum(["always", "eventually", "next", "within"]).nullable().optional(),
@@ -446,6 +454,12 @@ function validateContracts(profile: InvariantProfile): void {
         throw new InvariantProfileError("within contract requires withinSteps in [1, 500]");
       }
     }
+    const symbolNames = Object.keys(contract.symbols);
+    if (symbolNames.length > PROFILE_CONTRACT_SYMBOLS_MAX) {
+      throw new InvariantProfileError(
+        `contract ${contract.id} has more than ${PROFILE_CONTRACT_SYMBOLS_MAX} symbols`,
+      );
+    }
     for (const extractor of Object.values(contract.symbols)) {
       if (extractor.from === "dom" &&
         (extractor.selector === undefined || extractor.selector === null)) {
@@ -465,12 +479,18 @@ function validateProfileIdentity(profile: InvariantProfile): void {
   if (roleIds.size !== profile.roles.length) {
     throw new InvariantProfileError("profile role ids must be unique");
   }
+  if (Object.keys(profile.extractors).length > PROFILE_EXTRACTORS_MAX) {
+    throw new InvariantProfileError(
+      `profile has more than ${PROFILE_EXTRACTORS_MAX} extractors`,
+    );
+  }
   for (const extractor of Object.values(profile.extractors)) {
     if (extractor.from === "dom" &&
       (extractor.selector === undefined || extractor.selector === null)) {
       throw new InvariantProfileError("dom extractor requires selector");
     }
   }
+  assert(Object.keys(profile.extractors).length <= PROFILE_EXTRACTORS_MAX, "extractors bounded");
   assert(contractIds.size === profile.contracts.length, "contract ids unique");
   assert(roleIds.size === profile.roles.length, "role ids unique");
 }
@@ -625,4 +645,32 @@ export function formatViewportPresets(viewports: readonly ProfileViewport[]): st
   const text = rendered.join(", ");
   assert(text.length > 0 && text.length <= 500, "viewport preset text bounded");
   return text;
+}
+
+
+function normalizedRoute(route: string): string {
+  assert(route.length > 0 && route.length <= 2_000, "ignored route input bounded");
+  try {
+    const parsed = new URL(route, "http://replay.local");
+    const pathname = `${parsed.pathname}${parsed.search}`;
+    return pathname.length > 0 ? pathname : "/";
+  } catch {
+    return route.split("?")[0] ?? route;
+  }
+}
+
+export function isIgnoredRoute(profile: InvariantProfile, route: string): boolean {
+  assert(profile.version === 1, "ignored route check needs a valid profile");
+  const candidate = normalizedRoute(route);
+  const candidatePath = candidate.split("?")[0] ?? candidate;
+  const ignored = profile.scope.ignoredRoutes.some((pattern) => {
+    const normalized = normalizedRoute(pattern);
+    const target = normalized.includes("?") ? candidate : candidatePath;
+    if (normalized.endsWith("*")) {
+      return target.startsWith(normalized.slice(0, -1));
+    }
+    return target === normalized;
+  });
+  assert(typeof ignored === "boolean", "ignored route result must be boolean");
+  return ignored;
 }

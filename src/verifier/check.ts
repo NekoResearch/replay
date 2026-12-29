@@ -9,6 +9,11 @@ import {
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { UsageError } from "../errors.ts";
+import { profileExtractors } from "../core/invariants/derivation.ts";
+import {
+  resolveInvariantProfile,
+  type InvariantProfileBinding,
+} from "../server/invariant-profile.ts";
 import { assert, ManifestError, resolveMode } from "../manifest.ts";
 import { readInstanceState, readManifest, targetPaths, type TargetPaths } from "../state.ts";
 import {
@@ -122,6 +127,7 @@ interface CheckInput {
   readonly modeId: string;
   readonly base: string | null;
   readonly profile: VerificationProfile | null;
+  readonly invariantBinding: InvariantProfileBinding;
   readonly claims: readonly VerificationClaim[];
   readonly regressions: readonly RegressionScenario[];
   readonly availableRegressionIds: readonly string[];
@@ -395,6 +401,12 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
   const manifest = readManifest(paths);
   const modeId = normalizeMode(manifest, options.mode ?? null);
   const profile = loadProfile(paths.root);
+  let invariantBinding: InvariantProfileBinding;
+  try {
+    invariantBinding = resolveInvariantProfile(paths.root, null);
+  } catch (error) {
+    throw new CheckInputError(`invariant profile: ${errorMessage(error)}`);
+  }
   const allRegressions = loadRegressions(paths.root);
   const claims = selectItems(profile?.claims ?? [], options.claimIds ?? null, "claim");
   const regressions = selectItems(allRegressions, options.regressionIds ?? null, "regression");
@@ -429,6 +441,7 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
     modeId,
     base,
     profile: effectiveProfile,
+    invariantBinding,
     claims,
     regressions,
     availableRegressionIds: allRegressions.map((scenario) => scenario.id),
@@ -588,6 +601,12 @@ function refereeOptionsFor(
     budgetExhausted: false,
     claimIds: input.claims.map((claim) => claim.id),
     regressionScenarios: input.regressions,
+    symbolExtractors: profileExtractors(input.invariantBinding.config),
+    invariantProfile: {
+      id: input.invariantBinding.id,
+      revision: input.invariantBinding.revision,
+      hash: input.invariantBinding.hash,
+    },
     probeMode: modeProbe === null ? undefined : (mode, path) => modeProbe.fetchMode(mode, path),
     probeBase: baseProbe === null ? undefined : (path) => baseProbe.fetchBase(path),
     shellBackend: input.shellBackend,

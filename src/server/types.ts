@@ -32,6 +32,9 @@ export interface Finding {
   readonly actual: string;
   readonly invariantId?: string | null;
   readonly oracleSignature?: string | null;
+  readonly profileId?: string | null;
+  readonly profileRevision?: string | null;
+  readonly profileHash?: string | null;
   readonly evidence?: readonly FindingEvidence[];
   readonly reproduction?: FindingReproduction;
 }
