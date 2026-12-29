@@ -68,7 +68,7 @@ interface TemplateSpec {
 
 const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "implicit_runtime.blank_shell": "page.ready == true",
-  "implicit_runtime.stuck_loading": "page.ready == true",
+  "implicit_runtime.stuck_loading": "page.loading == false",
   "implicit_runtime.unresponsive_interaction": "page.ready == true",
   "implicit_runtime.unexpected_4xx": "page.ready == true",
   "field.domain": "field.value in field.allowed",
@@ -107,7 +107,7 @@ const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "temporal.eventually": "page.ready == true",
   "temporal.next": "page.ready == true",
   "temporal.within": "page.ready == true",
-  "temporal.loading_resolves": "page.ready == true",
+  "temporal.loading_resolves": "page.loading == false",
   "temporal.error_clears_or_actionable": "page.ready == true",
   "temporal.validation_preserves_input": "page.ready == true",
   "temporal.implies": "page.loading == true",

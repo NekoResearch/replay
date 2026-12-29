@@ -91,7 +91,7 @@ import { parseOracle, evaluateOracle } from "../src/verifier/oracle.ts";
 import { runReferee } from "../src/verifier/referee.ts";
 import { extractSourceClaims } from "../src/server/spec-extractor.ts";
 import { MockLanguageModelV4 } from "ai/test";
-import { BrowserDriver } from "../src/server/browser.ts";
+import { BrowserDriver, genericSnapshotSymbols } from "../src/server/browser.ts";
 import { chromiumStatus } from "../src/server/chromium.ts";
 import { runAgent } from "../src/server/agent.ts";
 import { defaultInvariantProfile as defaultProfile } from "../src/core/invariants/profile.ts";
@@ -273,6 +273,12 @@ describe("expression parser and evaluator", () => {
     expect(evaluatePredicate(parseExpression("x not in many"), {
       symbols: { x: 1, many: [1, 2] },
     }).status).toBe("false");
+    const manyArgs = ["1", "1", "1", "1", "1", "1", "1", "1", "1", "1",
+      "1", "1", "1", "1", "1", "1", "1"];
+    const arity = evaluatePredicate(parseExpression(`abs(${manyArgs.join(",")}) == 1`), {
+      symbols: {},
+    });
+    expect(arity.status).toBe("true");
   });
 
   test("uses numeric tolerance and supports bounded helper functions", () => {
@@ -428,6 +434,19 @@ describe("profile schema, hash, layering and files", () => {
       version: 1,
       extractors: { x: { from: "dom", selector: "div[]", type: "string" } },
     })).toThrow(/selector/);
+    for (const bad of ["div[foo==1]", "div[data-x=bar baz]"]) {
+      expect(() => parseInvariantProfile({
+        version: 1,
+        extractors: { x: { from: "dom", selector: bad, type: "string" } },
+      })).toThrow(/selector/);
+    }
+    for (const good of ['a[href="#"]', 'a[href^="#"]', '[data-x="1#2"]']) {
+      const profile = parseInvariantProfile({
+        version: 1,
+        extractors: { x: { from: "dom", selector: good, type: "string" } },
+      });
+      expect(profile.extractors["x"]?.selector).toBe(good);
+    }
     expect(defaultInvariantProfile().id).toBe("default");
   });
 
@@ -524,8 +543,21 @@ describe("profile schema, hash, layering and files", () => {
     const ordinaryLiteral = parseInvariantProfile({
       version: 1,
       extractors: { x: { from: "literal", value: "user01", type: "string" } },
+      contracts: [{
+        id: "plain",
+        statement: 'x == "secretary"',
+        probe: { actions: [{ kind: "type", value: "Welcome1234567890" }] },
+      }],
     });
     expect(ordinaryLiteral.extractors["x"]?.value).toBe("user01");
+    expect(() => parseInvariantProfile({
+      version: 1,
+      extractors: { x: { from: "literal", value: "hunter2", type: "string" } },
+    })).toThrow(/secret/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{ id: "weak", statement: 'x == "hunter2"' }],
+    })).toThrow(/secret/);
     expect(() => parseInvariantProfile({
       version: 1,
       contracts: [{
@@ -801,6 +833,43 @@ describe("software model and invariant derivation", () => {
     expect(detector?.formula).toBeNull();
     expect(layout?.oracle.kind).toBe("layout_issue");
     expect(layout?.formula).toBeNull();
+  });
+
+  test("keeps stable contract ids distinct for long and punctuated ids", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      contracts: [
+        { id: "checkout-cart-total-matches-items", statement: "a == 1" },
+        { id: "checkout-cart-total-matches-taxes", statement: "b == 2" },
+        { id: "cart.total", statement: "c == 3" },
+        { id: "cart-total", statement: "d == 4" },
+      ],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    }).filter((item) => item.templateId === "profile.contract");
+    expect(candidates).toHaveLength(4);
+    expect(new Set(candidates.map((item) => item.id)).size).toBe(4);
+    expect(candidates.map((item) => item.statement).sort()).toEqual([
+      "a == 1", "b == 2", "c == 3", "d == 4",
+    ]);
+  });
+
+  test("maps unexpected_4xx runtime template to the 4xx detector", () => {
+    const result = deriveFor();
+    const invariant = result.candidates.find((item) =>
+      item.id === "implicit_runtime.unexpected_4xx"
+    );
+    expect(invariant?.oracle.kind).toBe("detector");
+    if (invariant?.oracle.kind === "detector") {
+      expect(invariant.oracle.detector).toBe("http_4xx");
+    }
   });
 
   test("applies profile priority and confirmation to built-in template packs", () => {
@@ -1671,6 +1740,21 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
 });
 
 describe("observer extraction and custom oracle integration", () => {
+  test("derives meaningful generic runtime symbols for blank, loading and content pages", () => {
+    expect(genericSnapshotSymbols({ elements: [], text: "" })).toEqual({
+      "page.ready": false,
+      "page.loading": false,
+    });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "progressbar", label: "Loading", detail: "" }],
+      text: "Loading",
+    })).toEqual({ "page.ready": false, "page.loading": true });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "button", label: "Save", detail: "" }],
+      text: "Ready",
+    })).toEqual({ "page.ready": true, "page.loading": false });
+  });
+
   test("extracts network, JSON pointer and header symbols from cached responses", () => {
     const records: NetworkResponseRecord[] = [];
     pushResponseRecord(records, {
@@ -1691,6 +1775,10 @@ describe("observer extraction and custom oracle integration", () => {
     expect(extractNetworkSymbols({
       missing: { from: "json", path: "/missing", jsonPointer: "/x", type: "string" },
     }, records)["missing"]).toBeUndefined();
+    const longPath = "/" + "a".repeat(400);
+    expect(extractNetworkSymbols({
+      long: { from: "json", path: longPath, type: "string" },
+    }, records)["long"]).toBeUndefined();
   });
 
   test("accepts invariant_expression oracles and rejects malformed expressions", async () => {
@@ -1718,6 +1806,17 @@ describe("observer extraction and custom oracle integration", () => {
       detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
     });
     expect(missing.blocked).toBe(true);
+    const collatedOracle = parseOracle({
+      kind: "invariant_expression",
+      invariantId: "contract.case",
+      expression: 'name == "alpha"',
+      collation: "case-insensitive",
+    });
+    const collated = await evaluateOracle(collatedOracle, {
+      snapshot: { ...snapshot, symbols: { name: "ALPHA" } },
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+    });
+    expect(collated.passed).toBe(true);
     expect(() => parseOracle({
       kind: "invariant_expression",
       invariantId: "contract.x",
@@ -2061,6 +2160,38 @@ describe("observer extraction and custom oracle integration", () => {
     const claims = extractSourceClaims(source);
     expect(claims.some((claim) => claim.subject.includes("/changed-route"))).toBe(true);
     expect(claims.some((claim) => claim.subject.includes("/unchanged-route"))).toBe(false);
+  });
+
+  test("keeps parsing later hunks after added diff lines beginning with triple plus", () => {
+    const repo = join(tempRoot, "hunk-plus-project");
+    mkdirSync(repo, { recursive: true });
+    const lines = Array.from({ length: 40 }, (_, index) => `const v${index} = ${index};`);
+    lines[29] = "app.get('/late', handler);";
+    writeFileSync(join(repo, "app.ts"), `${lines.join("\n")}\n`);
+    const source = {
+      repoRoot: realpathSync(repo),
+      branch: "feature",
+      revision: "abc123",
+      baseBranch: "main",
+      changedFiles: ["app.ts"],
+      diffStat: " app.ts | 2 +-",
+      diff: [
+        "diff --git a/app.ts b/app.ts",
+        "--- a/app.ts",
+        "+++ b/app.ts",
+        "@@ -1,1 +1,2 @@",
+        " const v0 = 0;",
+        "+++ added-marker-line",
+        "@@ -27,4 +28,4 @@",
+        " const v28 = 28;",
+        " const v29 = 29;",
+        "+app.get('/late', handler);",
+      ].join("\n"),
+      dirty: false,
+      truncated: false,
+    };
+    const claims = extractSourceClaims(source);
+    expect(claims.some((claim) => claim.subject.includes("GET /late"))).toBe(true);
   });
 });
 

@@ -36,6 +36,8 @@ export interface CalibrationArchetypeResult {
   readonly buggyFalsifiedIds: readonly string[];
   readonly estimatedTokens: number;
   readonly estimatedTokenCost: number;
+  readonly tokenCostSource: "invariant_cost_sum";
+  readonly modelTokenCost: 0;
   readonly durationMs: number;
 }
 
@@ -50,6 +52,8 @@ export interface CalibrationReport {
   readonly recall: number;
   readonly score: number;
   readonly estimatedTokenCost: number;
+  readonly tokenCostSource: "invariant_cost_sum";
+  readonly modelTokenCost: 0;
   readonly durationMs: number;
 }
 
@@ -268,6 +272,8 @@ function runCalibrationArchetype(
     buggyFalsifiedIds: buggyFalsified.map((entry) => entry.invariantId),
     estimatedTokens,
     estimatedTokenCost: estimatedTokens,
+    tokenCostSource: "invariant_cost_sum",
+    modelTokenCost: 0,
     durationMs: Math.round((performance.now() - itemStarted) * 100) / 100,
   };
   assert(result.contracts === archetype.contracts.length, "all archetype contracts derived");
@@ -278,6 +284,8 @@ function summarizeCalibration(
   results: readonly CalibrationArchetypeResult[],
   started: number,
 ): CalibrationReport {
+  assert(results.length <= 16, "calibration results must be bounded");
+  assert(Number.isFinite(started), "calibration start time must be finite");
   const totalContracts = results.reduce((sum, result) => sum + result.contracts, 0);
   const totalCleanFalsePositives = results.reduce(
     (sum, result) => sum + result.cleanFalsePositives,
@@ -306,6 +314,8 @@ function summarizeCalibration(
     recall: Math.round(recall * 10_000) / 10_000,
     score: Math.round(score * 10_000) / 10_000,
     estimatedTokenCost: results.reduce((sum, item) => sum + item.estimatedTokenCost, 0),
+    tokenCostSource: "invariant_cost_sum",
+    modelTokenCost: 0,
     durationMs: Math.round((performance.now() - started) * 100) / 100,
   };
   assert(report.totalCleanFalsePositives >= 0, "false positives non-negative");
@@ -317,6 +327,7 @@ export function runInvariantCalibration(
   archetypes: readonly CalibrationArchetype[] = CALIBRATION_ARCHETYPES,
 ): CalibrationReport {
   assert(archetypes.length >= 1 && archetypes.length <= 16, "calibration archetypes bounded");
+  assert(archetypes.every((item) => item.id.length > 0), "calibration archetypes need ids");
   const started = performance.now();
   const results: CalibrationArchetypeResult[] = [];
   for (const archetype of archetypes) {

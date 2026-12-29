@@ -241,6 +241,16 @@ function extractLines(
   }
 }
 
+function diffHeaderPath(line: string): string | null {
+  assert(line.startsWith("+++ "), "diff path header expected");
+  const raw = line.slice(4).trim().split("\t")[0] ?? "";
+  if (raw.length === 0 || raw === "/dev/null") return null;
+  const unquoted = raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw;
+  const normalized = unquoted.startsWith("b/") ? unquoted.slice(2) : unquoted;
+  assert(normalized.length > 0, "diff header path must be non-empty");
+  return normalized;
+}
+
 function diffLineRanges(
   diff: string,
   path: string,
@@ -250,20 +260,50 @@ function diffLineRanges(
   assert(path.length > 0, "diff range path must be present");
   const ranges: { readonly start: number; readonly count: number }[] = [];
   let current: string | null = null;
-  for (const line of diff.split("\n").slice(0, 4_000)) {
+  let inHunk = false;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  let lines = 0;
+  for (const line of diff.split("\n")) {
+    lines += 1;
+    if (lines > 4_000) break;
     if (ranges.length >= 8) break;
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      current = null;
+      oldRemaining = 0;
+      newRemaining = 0;
+      continue;
+    }
+    if (inHunk) {
+      if (line.startsWith("+")) {
+        newRemaining = Math.max(0, newRemaining - 1);
+      } else if (line.startsWith("-")) {
+        oldRemaining = Math.max(0, oldRemaining - 1);
+      } else if (line.startsWith(" ") || line.length === 0) {
+        oldRemaining = Math.max(0, oldRemaining - 1);
+        newRemaining = Math.max(0, newRemaining - 1);
+      } else if (!line.startsWith("\\")) {
+        inHunk = false;
+      }
+      if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
+      continue;
+    }
     if (line.startsWith("+++ ")) {
-      const raw = line.slice(4).trim();
-      current = raw === "/dev/null" ? null : raw.replace(/^b\//, "");
+      current = diffHeaderPath(line);
       continue;
     }
     if (current !== path || !line.startsWith("@@ ")) continue;
-    const match = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    const match = /@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (match === null) continue;
-    const start = Number(match[1]);
-    const count = match[2] === undefined ? 1 : Number(match[2]);
+    const oldCount = match[2] === undefined ? 1 : Number(match[2]);
+    const start = Number(match[3]);
+    const count = match[4] === undefined ? 1 : Number(match[4]);
     if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1) continue;
     ranges.push({ start, count: Math.min(count, 120) });
+    oldRemaining = Number.isInteger(oldCount) ? oldCount : 0;
+    newRemaining = count;
+    inHunk = true;
   }
   assert(ranges.length <= 8, "diff ranges must stay bounded");
   return ranges;

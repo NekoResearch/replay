@@ -819,6 +819,50 @@ async function scenarioRoleBlock(
   return { outcome: "blocked", reason: auth.reason, evidence };
 }
 
+async function finishScenarioReplay(input: {
+  readonly options: RefereeOptions;
+  readonly context: TargetContext;
+  readonly profile: VerificationProfile | null;
+  readonly replayState: ReplayState;
+  readonly replayDir: string;
+  readonly replayDirRelative: string;
+  readonly replayUrl: string;
+  readonly steps: readonly ScenarioStep[];
+  readonly oracle: OracleSpec;
+}): Promise<ScenarioRun> {
+  assert(input.replayDir.length > 0 && input.replayDirRelative.length > 0, "replay paths valid");
+  assert(input.steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
+  const preShell = await preMetamorphicShell(
+    input.replayState, input.context, input.profile, input.replayDir,
+    input.options.signal, input.oracle,
+  );
+  const replayed = await replaySteps(
+    input.replayState, input.context, input.profile, input.replayDir,
+    input.steps, input.options.signal,
+  );
+  const evidence = replayEvidence(input.replayDirRelative, input.replayState);
+  if (!replayed.ok) return { outcome: "error", reason: replayed.reason, evidence };
+  const evaluation = await evaluateScenarioOracle({
+    replay: input.replayState,
+    context: input.context,
+    profile: input.profile,
+    replayDir: input.replayDir,
+    oracle: input.oracle,
+    entryUrl: input.replayUrl,
+    signal: input.options.signal,
+    stepCount: input.steps.length,
+    probeMode: input.options.probeMode,
+    probeBase: input.options.probeBase,
+    preShell,
+  });
+  if (evaluation.blocked) return { outcome: "blocked", reason: evaluation.reason, evidence };
+  return {
+    outcome: evaluation.passed ? "pass" : "fail",
+    reason: evaluation.reason,
+    evidence,
+  };
+}
+
 async function runScenario(
   options: RefereeOptions,
   context: TargetContext,
@@ -854,37 +898,10 @@ async function runScenario(
     if (roleBlocked !== null) {
       return roleBlocked;
     }
-    const preShell = await preMetamorphicShell(
-      replayState, context, profile, replayDir, options.signal, oracle,
-    );
-    const replayed = await replaySteps(
-      replayState, context, profile, replayDir, steps, options.signal,
-    );
-    const evidence = replayEvidence(replayDirRelative, replayState);
-    if (!replayed.ok) {
-      return { outcome: "error", reason: replayed.reason, evidence };
-    }
-    const evaluation = await evaluateScenarioOracle({
-      replay: replayState,
-      context,
-      profile,
-      replayDir,
-      oracle,
-      entryUrl: replayUrl,
-      signal: options.signal,
-      stepCount: steps.length,
-      probeMode: options.probeMode,
-      probeBase: options.probeBase,
-      preShell,
+    return await finishScenarioReplay({
+      options, context, profile, replayState, replayDir, replayDirRelative,
+      replayUrl, steps, oracle,
     });
-    if (evaluation.blocked) {
-      return { outcome: "blocked", reason: evaluation.reason, evidence };
-    }
-    return {
-      outcome: evaluation.passed ? "pass" : "fail",
-      reason: evaluation.reason,
-      evidence,
-    };
   } catch (error) {
     return { outcome: "error", reason: errorMessage(error), evidence: [] };
   } finally {
@@ -1532,6 +1549,24 @@ async function evaluateAllCandidates(
   return results;
 }
 
+function withInvariantCollation(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+): CandidateFinding {
+  assert(candidate.id.length > 0, "candidate collation projection needs id");
+  if (candidate.oracle.kind !== "invariant_expression" ||
+    candidate.oracle.collation !== undefined || candidate.invariantId === undefined) {
+    return candidate;
+  }
+  const invariant = (options.invariants ?? []).find((item) => item.id === candidate.invariantId);
+  const tag = invariant?.tags.find((item) => item.startsWith("collation:"));
+  if (tag === undefined) return candidate;
+  const collation = tag.slice("collation:".length);
+  if (collation.length === 0) return candidate;
+  assert(collation.length <= 40, "invariant collation must be bounded");
+  return { ...candidate, oracle: { ...candidate.oracle, collation } };
+}
+
 function buildCandidateTasks(
   options: RefereeOptions,
   normalCandidates: readonly CandidateFinding[],
@@ -1539,7 +1574,7 @@ function buildCandidateTasks(
   assert(Array.isArray(normalCandidates), "candidate list must be an array");
   assert(options !== null, "candidate tasks need options");
   const tasks: CandidateTask[] = normalCandidates.map((candidate) => ({
-    candidate,
+    candidate: withInvariantCollation(options, candidate),
     steps: options.scenario.slice(0, candidate.stepCount),
     regression: false,
   }));
@@ -1549,17 +1584,18 @@ function buildCandidateTasks(
     if (tasks.length >= maxTasks) {
       break;
     }
+    const regressionCandidate: CandidateFinding = {
+      id: regression.id,
+      title: `Regression: ${regression.title}`,
+      severity: regression.severity,
+      expected: regression.expected,
+      actual: regression.actual,
+      oracle: regression.oracle,
+      stepCount: regression.steps.length,
+      invariantId: regression.invariantId ?? undefined,
+    };
     tasks.push({
-      candidate: {
-        id: regression.id,
-        title: `Regression: ${regression.title}`,
-        severity: regression.severity,
-        expected: regression.expected,
-        actual: regression.actual,
-        oracle: regression.oracle,
-        stepCount: regression.steps.length,
-        invariantId: regression.invariantId ?? undefined,
-      },
+      candidate: withInvariantCollation(options, regressionCandidate),
       steps: regression.steps,
       regression: true,
     });

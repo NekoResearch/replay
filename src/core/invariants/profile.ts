@@ -125,7 +125,10 @@ function assertNoSecrets(value: unknown, path: string): void {
   assert(visited <= 20_000, "profile value count must stay bounded");
 }
 
-const SECRET_WORDS = /(secret|password|passwd|api[_-]?key|credential)/i;
+const SECRET_WORDS =
+  /(?:^|[^a-z])(secret|password|passwd|token|api[_-]?key|credential)(?:$|[^a-z])/i;
+const WEAK_PASSWORD_PATTERN =
+  /^(?:hunter|password|passwd|secret|letmein|qwerty|admin)\d*$/i;
 const SAFE_LITERAL_PATTERN = /^[A-Za-z0-9!@#$%^&*._-]{1,200}$/;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
 
@@ -133,11 +136,12 @@ function looksLikeEmbeddedSecret(value: string): boolean {
   assert(typeof value === "string", "secret check value must be text");
   assert(value.length >= 0, "secret check value length must be non-negative");
   if (value.length > 2_000 || value.length === 0) return false;
-  if (SECRET_VALUE_PATTERN.test(value) || SECRET_WORDS.test(value) || JWT_PATTERN.test(value)) {
+  if (SECRET_VALUE_PATTERN.test(value) || SECRET_WORDS.test(value) ||
+    WEAK_PASSWORD_PATTERN.test(value) || JWT_PATTERN.test(value)) {
     return true;
   }
   if (!SAFE_LITERAL_PATTERN.test(value)) return false;
-  return value.length >= 16 && /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
+  return value.length >= 24 && /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
 }
 
 function assertNoSecretQuotedLiterals(text: string, label: string): void {
@@ -528,6 +532,132 @@ function formatZodError(error: z.ZodError): string {
   }).join("; ").slice(0, 500);
 }
 
+const SELECTOR_IDENT_START = /[A-Za-z_-]/;
+
+function validateAttributeSelector(content: string, label: string): void {
+  assert(content.length >= 0 && content.length <= 200, "attribute selector content bounded");
+  const trimmed = content.trim();
+  if (trimmed.length === 0) {
+    throw new InvariantProfileError(`${label} selector has an empty attribute selector`);
+  }
+  const nameMatch = /^[A-Za-z_*|][A-Za-z0-9_\-:|*]*/.exec(trimmed);
+  if (nameMatch === null) {
+    throw new InvariantProfileError(`${label} selector has an invalid attribute name`);
+  }
+  let rest = trimmed.slice(nameMatch[0].length).trimStart();
+  if (rest.length === 0) return;
+  const operator = /^[~|^$*]?=/.exec(rest);
+  if (operator === null) {
+    throw new InvariantProfileError(`${label} selector has an invalid attribute operator`);
+  }
+  rest = rest.slice(operator[0].length).trimStart();
+  if (rest.length === 0) {
+    throw new InvariantProfileError(`${label} selector attribute needs a value`);
+  }
+  const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : null;
+  if (quote !== null) {
+    const close = rest.indexOf(quote, 1);
+    if (close === -1 || rest.slice(close + 1).trim().length > 0) {
+      throw new InvariantProfileError(`${label} selector has an invalid quoted attribute value`);
+    }
+    if (close === 1) return;
+    assert(close > 1, "quoted attribute value must be non-empty");
+    return;
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(rest)) {
+    throw new InvariantProfileError(`${label} selector has an invalid unquoted attribute value`);
+  }
+}
+
+function validateSelectorSyntax(selector: string, label: string): void {
+  assert(selector.length > 0 && selector.length <= 200, "selector syntax input bounded");
+  let index = 0;
+  const isSpace = (char: string | undefined): boolean => char === " " || char === "\t";
+  const findClose = (open: string, close: string, from: number): number => {
+    let quote: string | null = null;
+    for (let cursor = from; cursor < selector.length; cursor += 1) {
+      const char = selector[cursor] ?? "";
+      if (quote !== null) {
+        if (char === quote) quote = null;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        quote = char;
+        continue;
+      }
+      if (char === open) {
+        throw new InvariantProfileError(`${label} selector has nested ${open}`);
+      }
+      if (char === close) return cursor;
+    }
+    return -1;
+  };
+  while (index < selector.length) {
+    const char = selector[index] ?? "";
+    if (isSpace(char)) {
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      throw new InvariantProfileError(`${label} selector has an unexpected quote`);
+    }
+    if (char === "[") {
+      const close = findClose("[", "]", index + 1);
+      if (close === -1) {
+        throw new InvariantProfileError(`${label} selector has unbalanced brackets`);
+      }
+      validateAttributeSelector(selector.slice(index + 1, close), label);
+      index = close + 1;
+      continue;
+    }
+    if (char === "." || char === "#") {
+      const next = selector[index + 1];
+      if (next === undefined || !SELECTOR_IDENT_START.test(next)) {
+        throw new InvariantProfileError(`${label} selector has an invalid class or id`);
+      }
+      index += 2;
+      continue;
+    }
+    if (char === ":") {
+      const doubleColon = selector[index + 1] === ":";
+      const nameStart = index + (doubleColon ? 2 : 1);
+      const first = selector[nameStart];
+      if (first === undefined || !SELECTOR_IDENT_START.test(first)) {
+        throw new InvariantProfileError(`${label} selector has an invalid pseudo selector`);
+      }
+      let cursor = nameStart + 1;
+      while (cursor < selector.length && /[A-Za-z0-9_-]/.test(selector[cursor] ?? "")) {
+        cursor += 1;
+      }
+      if (selector[cursor] === "(") {
+        const close = findClose("(", ")", cursor + 1);
+        if (close === -1) {
+          throw new InvariantProfileError(`${label} selector has unbalanced parens`);
+        }
+        if (selector.slice(cursor + 1, close).trim().length === 0) {
+          throw new InvariantProfileError(`${label} selector has an empty pseudo argument`);
+        }
+        cursor = close + 1;
+      }
+      index = cursor;
+      continue;
+    }
+    if (char === ">" || char === "+" || char === "~" || char === ",") {
+      const next = selector.slice(index + 1).trimStart()[0];
+      if (next === undefined || next === ">" || next === "+" || next === "~" || next === ",") {
+        throw new InvariantProfileError(`${label} selector has an invalid combinator`);
+      }
+      index += 1;
+      continue;
+    }
+    if (/[A-Za-z0-9_*|-]/.test(char)) {
+      index += 1;
+      continue;
+    }
+    throw new InvariantProfileError(`${label} selector has unsupported syntax`);
+  }
+}
+
 function assertValidSelector(selector: string | null | undefined, label: string): void {
   assert(typeof label === "string", "selector validation label must be text");
   assert(label.length > 0, "selector validation needs a label");
@@ -563,24 +693,7 @@ function assertValidSelector(selector: string | null | undefined, label: string)
   if (/^[>+~,]|[>+~,]$/.test(trimmed)) {
     throw new InvariantProfileError(`${label} selector starts or ends with a combinator`);
   }
-  if (/\[\s*\]/.test(selector) || /\[\s*[^A-Za-z0-9_\-*|#.]/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector has an invalid attribute selector`);
-  }
-  if (/\[[^\]]*[~|^$*]?=\s*\]/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector attribute needs a value`);
-  }
-  if (/[.#](?![A-Za-z_-])/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector has an invalid class or id`);
-  }
-  if (/:(?!:?[A-Za-z_-])/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector has an invalid pseudo selector`);
-  }
-  if (/\(\s*\)/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector has an empty pseudo argument`);
-  }
-  if (/[>+~]\s*[,>+~]/.test(selector) || /,\s*(?:,|$)/.test(selector)) {
-    throw new InvariantProfileError(`${label} selector has an invalid combinator`);
-  }
+  validateSelectorSyntax(trimmed, label);
 }
 
 function validateExtractorSelector(extractor: {

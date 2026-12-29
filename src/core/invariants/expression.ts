@@ -1089,7 +1089,7 @@ function lambdaItems(
   minCount: number,
 ): { readonly collection: readonly DataValue[]; readonly lambda: Extract<Expression,
   { readonly kind: "lambda" }> | null; readonly tail: readonly DataValue[] } {
-  assert(args.length <= 16, "function arguments must stay bounded");
+  assert(args.length <= 32, "function arguments must stay bounded");
   assert(Array.isArray(args), "function arguments must be an array");
   assert(minCount >= 1, "function needs at least one argument");
   const first = args[0];
@@ -1450,7 +1450,7 @@ function handleInvoke(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
-  assert(task.count >= 0 && task.count <= 16, "invoke argument count bounded");
+  assert(task.count >= 0 && task.count <= 32, "invoke argument count bounded");
   assert(values.length <= 512, "invoke value stack must stay bounded");
   assert(Array.isArray(tasks), "invoke needs task stack");
   assert(task.name.length > 0, "invoke needs a function name");

@@ -105,7 +105,10 @@ function assertArgvBounded(argv: readonly string[]): void {
 
 function parseNumberFlag(key: string, value: string): number {
   assert(key.length > 0, "flag key must not be empty");
-  assert(value.length > 0 && value.length <= 40, "flag number value bounded");
+  assert(typeof value === "string", "flag number value must be text");
+  if (value.length === 0 || value.length > 40) {
+    throw new UsageError(`flag --${key} must be a bounded integer`);
+  }
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) {
     throw new UsageError(`flag --${key} must be an integer`);
@@ -199,6 +202,7 @@ function printLine(line: string): void {
 
 function formatMs(value: number | null): string {
   assert(value === null || Number.isFinite(value), "millisecond value must be finite");
+  assert(value === null || Number.isInteger(Math.round(value)), "millisecond rounding valid");
   return value === null ? "n/a" : `${Math.round(value)}ms`;
 }
 
@@ -433,6 +437,7 @@ async function runExec(flags: Flags, rest: string[]): Promise<void> {
 
 function verifyLines(report: Awaited<ReturnType<typeof verifyTarget>>): string[] {
   assert(report.targetId.length > 0, "verify report needs a target id");
+  assert(report.mode.length > 0, "verify report needs a mode");
   assert(typeof report.ok === "boolean", "verify report ok flag must be boolean");
   const verdict = report.ok ? "PASS" : "FAIL";
   const statuses = `${report.firstProbe?.status ?? "none"}/${report.resetProbe?.status ?? "none"}`;
@@ -450,6 +455,7 @@ function verifyLines(report: Awaited<ReturnType<typeof verifyTarget>>): string[]
 
 async function runVerify(flags: Flags, rest: string[]): Promise<void> {
   assert(flags !== undefined, "verify flags required");
+  assert(typeof flags === "object" && flags !== null, "verify flag map valid");
   assert(rest.length === 0, "verify takes no positional args");
   const paths = targetPaths(stringFlag(flags, "root", process.cwd()));
   const manifest = readManifest(paths);
@@ -493,6 +499,7 @@ function clip(text: string, max: number): string {
 
 function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): string[] {
   assert(result.checkId.length > 0, "check result needs an id");
+  assert(Array.isArray(result.claims) && Array.isArray(result.regressions), "check result lists");
   const claimsPassed = result.claims.filter((claim) => claim.outcome === "passed").length;
   const regressionsPassed =
     result.regressions.filter((regression) => regression.outcome === "passed").length;
@@ -525,6 +532,7 @@ function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): 
     lines.push("  cleanup: target instance was not removed");
   }
   assert(lines.length >= 5, "check output must include the summary lines");
+  assert(lines.every((line) => line.length <= 500), "check output lines bounded");
   return lines;
 }
 
@@ -708,6 +716,8 @@ export function isTargetCommand(command: string): boolean {
 }
 
 export async function main(argv: readonly string[]): Promise<void> {
+  assert(Array.isArray(argv), "main argv must be an array");
+  assert(argv.every((item) => typeof item === "string"), "main argv tokens must be text");
   assertArgvBounded(argv);
   const command = argv[0];
   if (command === undefined || command === "--help" || command === "help") {

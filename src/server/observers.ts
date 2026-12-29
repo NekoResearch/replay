@@ -30,7 +30,7 @@ function resolveJsonPointer(
   pointer: string | null | undefined,
 ): DataValue | undefined {
   assert(body.length <= MAX_BODY_CHARS, "network body must be bounded");
-  assert(typeof pointer !== "string" || pointer.length <= 300, "JSON pointer must be bounded");
+  assert(typeof pointer !== "string" || pointer.length <= 500, "JSON pointer must be bounded");
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);

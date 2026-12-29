@@ -48,6 +48,16 @@ describe("replay CLI", () => {
     expect(stderr).toContain("unknown claim id");
   });
 
+  test("rejects oversized numeric flags with a typed usage error", () => {
+    const result = run([
+      "up", "--root", ".", "--port", "00000000000000000000000000000000000000001",
+    ]);
+    expect(result.exitCode).toBe(2);
+    const stderr = new TextDecoder().decode(result.stderr);
+    expect(stderr).toContain("must be a bounded integer");
+    expect(stderr).not.toContain("assertion failed");
+  });
+
   test("rejects unknown commands with exit code 2", () => {
     const result = run(["definitely-not-a-command"]);
     expect(result.exitCode).toBe(2);

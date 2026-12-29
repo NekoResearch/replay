@@ -812,7 +812,9 @@ The design is implemented in the following modules and adapters.
   session runner.
 - `src/verifier/oracle.ts` adds the typed `invariant_expression` oracle so
   custom profile contracts execute against extracted symbols during immediate
-  checks and fresh referee replays.
+  checks and fresh referee replays. The oracle records tolerance and optional
+  profile collation, and referee candidates inherit the referenced invariant's
+  collation tag when the oracle omits one.
 - `src/verifier/state-graph-model.ts` merges crawled states and transitions
   into the software model with trace provenance, giving trace states self
   checks and trace transitions preconditions and postconditions.
@@ -856,7 +858,8 @@ The design is implemented in the following modules and adapters.
   precision, clean false positives, recall, per-area hits, score, estimated
   invariant-budget token cost (marked as an invariant cost sum with zero model
   token usage), per-area profile id, revision and hash, and duration. It is
-  available as `bun run calibrate:invariant-targets`.
+  available as `bun run calibrate:invariant-targets`; the deterministic
+  in-memory corpus uses the same token cost source fields.
 - Invariants, probes and findings record profile identity, revision and hash.
   Profile enforcement covers `maxInvariants`, ignored-route filtering and
   navigation blocking, destructive-action guardrails, exploration policy
@@ -865,16 +868,22 @@ The design is implemented in the following modules and adapters.
   collation), prompt guidance for environment and role credential references,
   duplicate grouping, severity mapping and active waivers. Profile aliases
   accept `applies_when` contracts, validate extractor and contract-symbol limits,
-  selectors (including empty or malformed attribute selectors), literal and
-  probe-action secrets using token, secret-word and high-entropy heuristics
-  without rejecting ordinary identifiers, and template pack collisions at the
-  boundary, and bound capability creation and object traversal for large valid
-  domain profiles. CLI `--file` profile input checks its byte size before
-  reading and parsing.
+  selectors (including empty attributes, malformed attribute operators,
+  unquoted values with spaces and quoted attribute contents, while accepting
+  valid quoted selectors such as `a[href="#"]`), literal and probe-action
+  secrets using token/weak-password/word-boundary/high-entropy heuristics
+  without rejecting ordinary identifiers or words such as `user01` and
+  `secretary`, and template pack collisions at the boundary, and bound
+  capability creation and object traversal for large valid domain profiles.
+  CLI `--file` profile input checks its byte size before reading and parsing,
+  and numeric flags report typed usage errors rather than assertion failures.
 - Built-in templates carry executable expression, temporal, detector or layout
-  predicates. Runtime snapshots automatically provide generic `page.ready` and
-  `page.loading` symbols, so implicit runtime, temporal and navigation
-  templates execute without profile authoring. Domain-data templates remain
+  predicates. Runtime snapshots automatically provide generic `page.ready`
+  (visible content present and not loading) and `page.loading` symbols, so
+  implicit runtime, temporal and navigation templates execute without profile
+  authoring rather than remaining unconditionally true; loading resolution
+  templates evaluate `page.loading == false` over the trace. Domain-data
+  templates remain
   profile-dependent: their formula symbols must be supplied by profile
   extractors or observed symbols, and otherwise evaluate as unverifiable and
   appear in coverage gaps rather than producing false failures. All built-in

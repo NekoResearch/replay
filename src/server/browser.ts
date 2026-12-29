@@ -72,7 +72,9 @@ const PLAYWRIGHT_BROWSERS: Readonly<Record<BrowserEngine, PlaywrightBrowserType>
 };
 
 export async function closeSharedBrowsers(): Promise<void> {
+  assert(sharedBrowsers instanceof Map, "shared browser cache must exist");
   const entries = [...sharedBrowsers.values()];
+  assert(entries.length <= 3, "shared browser entries bounded before close");
   sharedBrowsers.clear();
   for (const entry of entries) {
     const pending = entry.launch;
@@ -93,6 +95,7 @@ export async function closeSharedBrowsers(): Promise<void> {
 }
 
 async function requireEngineInstalled(engine: BrowserEngine): Promise<void> {
+  assert(engine.length > 0, "browser engine must not be empty");
   assertBrowserEngine(engine);
   if (engine === "chromium") {
     requireChromium();
@@ -204,6 +207,24 @@ function boundSnapshotSymbols(
   return bounded;
 }
 
+export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements" | "text">): {
+  readonly "page.ready": boolean;
+  readonly "page.loading": boolean;
+} {
+  assert(snapshot !== null && typeof snapshot === "object", "generic symbols need snapshot");
+  assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
+  const pageText = snapshot.text.trim();
+  const loading = snapshot.elements.some((element) =>
+    /^(loading|spinner|progressbar)$/i.test(element.role) ||
+    /(?:^|\s)(loading|please wait)(?:\s|$)/i.test(element.label)
+  ) || /(?:^|\s)(loading|please wait)(?:\s|$)/i.test(pageText.slice(0, 500));
+  const ready = !loading && (snapshot.elements.length > 0 || pageText.length > 0);
+  assert(typeof ready === "boolean" && typeof loading === "boolean", "generic symbol result");
+  assert(snapshot.text.length <= 100_000, "snapshot text bounded for generic symbols");
+  assert(snapshot.elements.length <= 500, "snapshot elements bounded for generic symbols");
+  return { "page.ready": ready, "page.loading": loading };
+}
+
 const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
@@ -215,6 +236,7 @@ const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
 
 export function isBrowserResourceLoadError(text: string): boolean {
   assert(typeof text === "string", "console text must be a string");
+  assert(text.length >= 0 && text.length <= 100_000, "console text bounded");
   return RESOURCE_ERROR_PATTERN.test(text);
 }
 const MAX_SCROLL_PX = 2_000;
@@ -519,6 +541,8 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
 
 export function formatSnapshot(snapshot: BrowserSnapshot): string {
   assert(snapshot.url.length > 0, "snapshot needs a URL");
+  assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
+  assert(typeof snapshot.text === "string", "snapshot text must be a string");
   assert((snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS, "layout warnings bounded");
   const lines = [
     `URL: ${snapshot.url}`,
@@ -544,16 +568,22 @@ export function formatSnapshot(snapshot: BrowserSnapshot): string {
 }
 
 function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  assert(error !== undefined, "error message input must exist");
+  const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  assert(message.length <= 500, "browser error message must stay bounded");
+  return message;
 }
 
 function truncate(value: string, limit: number): string {
-  assert(limit > 0, "truncate limit must be positive");
+  assert(typeof value === "string", "truncate input must be text");
+  assert(limit > 0 && limit <= 1_000_000, "truncate limit must be positive and bounded");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function normalizeAgentUrl(targetUrl: string): string {
-  assert(targetUrl.length > 0, "target URL must not be empty");
+  assert(targetUrl.length > 0 && targetUrl.length <= 2_000, "target URL must be bounded");
+  assert(targetUrl.startsWith("http://") || targetUrl.startsWith("https://"),
+    "target URL must be absolute HTTP");
   const parsed = new URL(targetUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("target URL must use http or https");
@@ -562,7 +592,11 @@ function normalizeAgentUrl(targetUrl: string): string {
 }
 
 function sanitizeLoginError(error: unknown, credentials: RoleCredentials): string {
+  assert(error !== undefined, "login error must exist");
+  assert(credentials !== null && typeof credentials.username === "string",
+    "role credentials must be valid");
   const raw = error instanceof Error ? error.message : String(error);
+  assert(raw.length >= 0, "login error length must be non-negative");
   let clean = raw;
   if (credentials.username.length > 0) {
     clean = clean.split(credentials.username).join("***");
@@ -1001,14 +1035,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       );
     assert(extractorCount <= 128, "snapshot extractor count bounded");
     const bounded = { ...boundSnapshotSymbols(symbols) };
-    const genericSymbols: Readonly<Record<string, DataValue>> = {
-      "page.ready": true,
-      "page.loading": snapshot.elements.some((element) =>
-        /^(loading|spinner|progressbar)$/i.test(element.role) ||
-        /loading|please wait/i.test(element.label)
-      ),
-    };
-    for (const [name, value] of Object.entries(genericSymbols)) {
+    for (const [name, value] of Object.entries(genericSnapshotSymbols(snapshot))) {
       if (Object.keys(bounded).length >= 128) break;
       if (!Object.hasOwn(bounded, name)) bounded[name] = value;
     }

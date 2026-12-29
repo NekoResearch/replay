@@ -132,6 +132,7 @@ export const oracleSchema = z.discriminatedUnion("kind", [
         .regex(/^[a-z0-9][a-z0-9._:-]{0,79}$/),
       expression: z.string().min(1).max(1_000),
       tolerance: z.number().finite().min(0).max(1_000_000).optional(),
+      collation: z.string().min(1).max(40).optional(),
     })
     .strict(),
   z
@@ -185,6 +186,8 @@ export interface BrowserDetectors {
 }
 
 export function emptyDetectors(): BrowserDetectors {
+  assert(DETECTOR_KINDS.length > 0, "detector kinds must exist");
+  assert(DETECTOR_KINDS.every((kind) => kind.length > 0), "detector kinds must be named");
   return {
     consoleErrors: [],
     pageErrors: [],
@@ -196,6 +199,8 @@ export function emptyDetectors(): BrowserDetectors {
 }
 
 export function detectorIssueCount(detectors: BrowserDetectors): number {
+  assert(detectors !== null && detectors !== undefined, "detector count needs detectors");
+  assert(detectors.consoleErrors.length >= 0, "console errors must be a list");
   return (
     detectors.consoleErrors.length +
     detectors.pageErrors.length +
@@ -293,6 +298,8 @@ async function shellEvaluation(
   oracle: Extract<OracleSpec, { readonly kind: `shell_${string}` }>,
   ctx: OracleContext,
 ): Promise<OracleEvaluation> {
+  assert(oracle !== null && oracle.kind.length > 0, "shell evaluation needs oracle");
+  assert(ctx !== null, "shell evaluation needs context");
   assert(oracle.command.length > 0, "shell oracle needs a command");
   if (ctx.runShell === undefined) {
     return { passed: false, blocked: true, reason: "shell oracle execution is unavailable" };
@@ -333,6 +340,8 @@ async function shellEvaluation(
 }
 
 function jsonFieldValue(body: string, field: string): unknown {
+  assert(body.length <= 100_000, "JSON body must be bounded");
+  assert(field.length > 0 && field.length <= 200, "JSON field must be bounded");
   assert(field.length > 0, "JSON oracle field must not be empty");
   let parsed: unknown;
   try {
@@ -369,6 +378,8 @@ function jsonFieldValue(body: string, field: string): unknown {
 }
 
 function layoutIssueEvaluation(text: string, ctx: OracleContext): OracleEvaluation {
+  assert(text.length <= 100_000, "layout evaluation text must be bounded");
+  assert(ctx !== null, "layout evaluation needs context");
   assert(text.length > 0, "layout oracle needs warning text");
   const warnings = ctx.snapshot?.layout ?? ctx.detectors.layoutIssues ?? [];
   const matched = warnings.some((warning) => warning.includes(text));
@@ -502,6 +513,9 @@ function invariantExpressionEvaluation(
   oracle: Extract<OracleSpec, { readonly kind: "invariant_expression" }>,
   ctx: OracleContext,
 ): OracleEvaluation {
+  assert(oracle.expression.length > 0 && oracle.expression.length <= 1_000,
+    "invariant expression bounded");
+  assert(ctx !== null, "invariant expression evaluation needs context");
   assert(oracle.invariantId.length > 0, "invariant expression needs invariant id");
   if (ctx.snapshot === null) {
     return { passed: false, blocked: true, reason: "browser snapshot is unavailable" };
@@ -519,6 +533,7 @@ function invariantExpressionEvaluation(
   const evaluated = evaluatePredicate(expression, {
     symbols: ctx.snapshot.symbols ?? {},
     tolerance: oracle.tolerance ?? 1e-9,
+    collation: oracle.collation ?? null,
   });
   if (evaluated.status === "unverifiable") {
     return { passed: false, blocked: true, reason: evaluated.reason };
@@ -538,6 +553,8 @@ export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
 ): Promise<OracleEvaluation> {
+  assert(oracle !== null && oracle.kind.length > 0, "oracle evaluation needs oracle");
+  assert(ctx !== null && ctx.detectors !== null, "oracle evaluation needs context");
   assert(oracle.kind.length > 0, "oracle must have a kind");
   if (oracle.kind === "text_present") {
     return snapshotEvaluation(

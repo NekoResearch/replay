@@ -15,6 +15,8 @@ describe("invariant archetype calibration", () => {
     expect(report.totalCleanFalsePositives).toBe(0);
     expect(report.precision).toBe(1);
     expect(report.recall).toBe(1);
+    expect(report.tokenCostSource).toBe("invariant_cost_sum");
+    expect(report.modelTokenCost).toBe(0);
     for (const result of report.results) {
       expect(result.cleanFalsePositives).toBe(0);
       expect(result.buggyDetectedContracts).toBeGreaterThanOrEqual(1);

@@ -1,4 +1,5 @@
 import { assert } from "../../manifest.ts";
+import { sha256Hex } from "./hash.ts";
 import type { DiscoveryArm } from "../arms.ts";
 import {
   parseExpression,
@@ -139,6 +140,7 @@ const OPERATION_CUES: readonly { readonly pattern: RegExp; readonly kind: Operat
 
 function slug(value: string, limit = 40): string {
   assert(typeof value === "string", "slug input must be text");
+  assert(value.length <= 2_000, "slug input must stay bounded");
   assert(Number.isInteger(limit) && limit >= 1 && limit <= 200, "slug limit must be bounded");
   const normalized = value.toLowerCase().replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
@@ -148,6 +150,8 @@ function slug(value: string, limit = 40): string {
 }
 
 function stableId(prefix: string, parts: readonly string[]): string {
+  assert(prefix.length > 0, "stable id prefix must be non-empty");
+  assert(parts.length >= 1 && parts.length <= 4, "stable id parts must be bounded");
   const raw = `${prefix}.${parts.map((part) => slug(part, 24)).join(".")}`;
   const id = raw.slice(0, INVARIANT_ID_CHARS_MAX).replace(/-+$/g, "");
   assert(id.length > 0, "stable invariant id must not be empty");
@@ -155,8 +159,22 @@ function stableId(prefix: string, parts: readonly string[]): string {
   return id;
 }
 
+function stableContractId(contractId: string): string {
+  assert(contractId.length > 0 && contractId.length <= 64, "contract id must be bounded");
+  const base = slug(contractId, 24);
+  if (base === contractId && contractId.length <= 24) return `contract.${base}`;
+  const digest = sha256Hex(contractId).slice(0, 8);
+  const prefix = base.slice(0, Math.max(1, 24 - digest.length - 1)).replace(/-+$/g, "");
+  const id = `contract.${prefix.length > 0 ? prefix : "item"}-${digest}`;
+  assert(digest.length === 8, "contract id digest must be bounded");
+  assert(id.length <= INVARIANT_ID_CHARS_MAX, "contract id must stay bounded");
+  return id;
+}
+
 function pushUniqueCapability(list: Capability[], capability: Capability): void {
   assert(capability.id.length > 0, "capability needs id");
+  assert(list.length >= 0 && list.length <= SOFTWARE_MODEL_CAPABILITIES_MAX,
+    "capability list bounded");
   if (list.length >= SOFTWARE_MODEL_CAPABILITIES_MAX) return;
   if (!list.some((item) => item.id === capability.id)) list.push(capability);
   assert(list.length <= SOFTWARE_MODEL_CAPABILITIES_MAX, "capability list stays bounded");
@@ -695,6 +713,7 @@ function symbolType(value: DataValue): Field["type"] {
 
 function profileSymbolNames(profile: InvariantProfile): string[] {
   assert(profile.version === 1, "symbol names need profile");
+  assert(Array.isArray(profile.contracts), "profile contracts must be an array");
   const names: string[] = [];
   for (const name of Object.keys(profile.extractors)) {
     if (names.length >= 256) break;
@@ -1125,7 +1144,7 @@ function templateOracle(template: InvariantTemplate, tolerance: number): Invaria
     const detector = template.id.includes("console") ? "console_error" :
       template.id.includes("page_error") ? "page_error" :
         template.id.includes("http_5xx") ? "http_5xx" :
-          template.id.includes("http_4xx") ? "http_4xx" :
+          (template.id.includes("http_4xx") || template.id.includes("4xx")) ? "http_4xx" :
           template.id.includes("request_failure") ? "request_failure" : "any";
     return { kind: "detector", detector, tolerance: null };
   }
@@ -1875,7 +1894,7 @@ function profileContractInvariants(
   const probe = contractProbe(contract);
   const actions = contract.probe.actions;
   const invariant = makeInvariant({
-    id: stableId("contract", [contract.id]),
+    id: stableContractId(contract.id),
     title: contract.title ?? `Contract ${contract.id}`,
     kind: contract.kind === "data_relation" ? "contract" : contract.kind,
     scope: "global",
