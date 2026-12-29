@@ -25,6 +25,9 @@ export interface CalibrationArchetype {
 
 export interface CalibrationArchetypeResult {
   readonly archetype: string;
+  readonly area: string;
+  readonly hits: number;
+  readonly score: number;
   readonly derivedInvariants: number;
   readonly contracts: number;
   readonly cleanHeldContracts: number;
@@ -32,16 +35,21 @@ export interface CalibrationArchetypeResult {
   readonly buggyDetectedContracts: number;
   readonly buggyFalsifiedIds: readonly string[];
   readonly estimatedTokens: number;
+  readonly estimatedTokenCost: number;
   readonly durationMs: number;
 }
 
 export interface CalibrationReport {
   readonly version: 1;
+  readonly corpus: "deterministic-symbol-contracts";
   readonly results: readonly CalibrationArchetypeResult[];
+  readonly areaHits: Readonly<Record<string, number>>;
   readonly totalContracts: number;
   readonly totalCleanFalsePositives: number;
   readonly precision: number;
   readonly recall: number;
+  readonly score: number;
+  readonly estimatedTokenCost: number;
   readonly durationMs: number;
 }
 
@@ -241,15 +249,25 @@ function runCalibrationArchetype(
     result.status === "falsified" && contractIds.has(result.invariantId)
   );
   const contracts = invariants.filter((invariant) => contractIds.has(invariant.id));
+  const estimatedTokens = contracts.reduce((sum, invariant) => sum + invariant.cost.tokens, 0);
+  const recall = contractIds.size === 0 ? 0 : buggyFalsified.length / contractIds.size;
+  const precision = cleanHeld.length + cleanFalsified.length === 0
+    ? 0
+    : cleanHeld.length / (cleanHeld.length + cleanFalsified.length);
+  const score = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
   const result: CalibrationArchetypeResult = {
     archetype: archetype.id,
+    area: archetype.id,
+    hits: buggyFalsified.length,
+    score: Math.round(score * 10_000) / 10_000,
     derivedInvariants: invariants.length,
     contracts: contractIds.size,
     cleanHeldContracts: cleanHeld.length,
     cleanFalsePositives: cleanFalsified.length,
     buggyDetectedContracts: buggyFalsified.length,
     buggyFalsifiedIds: buggyFalsified.map((entry) => entry.invariantId),
-    estimatedTokens: contracts.reduce((sum, invariant) => sum + invariant.cost.tokens, 0),
+    estimatedTokens,
+    estimatedTokenCost: estimatedTokens,
     durationMs: Math.round((performance.now() - itemStarted) * 100) / 100,
   };
   assert(result.contracts === archetype.contracts.length, "all archetype contracts derived");
@@ -274,13 +292,20 @@ function summarizeCalibration(
     ? 0
     : totalCleanHeld / (totalCleanHeld + totalCleanFalsePositives);
   const recall = totalContracts === 0 ? 0 : totalBuggyDetected / totalContracts;
+  const score = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
+  const areaHits: Record<string, number> = {};
+  for (const result of results) areaHits[result.area] = result.hits;
   const report: CalibrationReport = {
     version: 1,
+    corpus: "deterministic-symbol-contracts",
     results,
+    areaHits,
     totalContracts,
     totalCleanFalsePositives,
     precision: Math.round(precision * 10_000) / 10_000,
     recall: Math.round(recall * 10_000) / 10_000,
+    score: Math.round(score * 10_000) / 10_000,
+    estimatedTokenCost: results.reduce((sum, item) => sum + item.estimatedTokenCost, 0),
     durationMs: Math.round((performance.now() - started) * 100) / 100,
   };
   assert(report.totalCleanFalsePositives >= 0, "false positives non-negative");

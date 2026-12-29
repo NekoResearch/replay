@@ -90,6 +90,7 @@ export interface Field {
   readonly defaultValue: DataValue | null;
   readonly normalization: readonly string[];
   readonly unique: boolean;
+  readonly monotonic: boolean;
   readonly bounds: FieldBounds;
   readonly sampleShapes: readonly string[];
   readonly provenance: ModelProvenance;
@@ -218,6 +219,12 @@ export interface TargetProfile {
   readonly timezones: readonly string[];
   readonly viewports: readonly ViewportPreset[];
   readonly observationSources: readonly ModelProvenance[];
+  readonly revision?: string | null;
+  readonly base?: string | null;
+  readonly diffLines?: number;
+  readonly featureFlags?: Readonly<Record<string, boolean>>;
+  readonly seedAssumptions?: readonly string[];
+  readonly resetHooks?: readonly string[];
 }
 
 export interface ProfileStamp {
@@ -374,6 +381,19 @@ export function capabilityNameFromRole(role: string, label: string): string {
   return `control.${slug}`;
 }
 
+export function capabilityMatchesId(actualId: string, required: string): boolean {
+  assert(actualId.length > 0, "capability id must not be empty");
+  assert(required.length > 0, "required capability must not be empty");
+  return actualId === required || actualId.startsWith(`${required}.`) ||
+    actualId.endsWith(`.${required}`);
+}
+
+export function capabilitySatisfies(capability: Capability, required: string): boolean {
+  assert(capability.id.length > 0, "capability must have an id");
+  assert(required.length > 0, "required capability must not be empty");
+  return capability.kind === required || capabilityMatchesId(capability.id, required);
+}
+
 export function createCapability(
   id: string,
   kind: CapabilityKind,
@@ -411,6 +431,7 @@ export function createField(input: {
   readonly defaultValue?: DataValue | null;
   readonly normalization?: readonly string[];
   readonly unique?: boolean;
+  readonly monotonic?: boolean;
   readonly bounds?: Partial<FieldBounds>;
   readonly sampleShapes?: readonly string[];
   readonly provenance?: ModelProvenance;
@@ -427,6 +448,7 @@ export function createField(input: {
     defaultValue: input.defaultValue ?? null,
     normalization: [...(input.normalization ?? [])],
     unique: input.unique ?? false,
+    monotonic: input.monotonic ?? false,
     bounds: fieldBounds(input.bounds),
     sampleShapes: [...(input.sampleShapes ?? [])],
     provenance: input.provenance ?? "inferred",

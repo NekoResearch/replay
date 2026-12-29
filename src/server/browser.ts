@@ -37,6 +37,7 @@ import {
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
 import type { SymbolExtractor } from "../core/invariants/profile.ts";
+import type { DataValue } from "../core/invariants/expression.ts";
 import {
   extractBrowserSymbols,
   pushResponseRecord,
@@ -52,6 +53,11 @@ import {
 import type { BrowserDetectors, HttpOracleResponse } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
+
+interface ResolvedTarget {
+  readonly locator: Locator;
+  readonly ref: string;
+}
 
 type PlaywrightBrowserType = typeof chromium;
 interface SharedBrowserEntry {
@@ -169,12 +175,35 @@ export interface BrowserOptions {
   readonly engineFactory?: (engine: BrowserEngine) => Promise<Browser>;
   readonly faults?: readonly FaultRule[];
   readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
+  readonly actionWaitMs?: number;
+  readonly eventualConsistencyMs?: number;
+  readonly isIgnoredRoute?: (route: string) => boolean;
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
 export type BrowserArtifacts = BrowserToolArtifacts;
 
 const REF_PATTERN = /^e\d{1,4}$/;
+function boundSnapshotSymbols(
+  symbols: Readonly<Record<string, DataValue>>,
+): Readonly<Record<string, DataValue>> {
+  assert(typeof symbols === "object" && symbols !== null, "snapshot symbols need object");
+  const keys = Object.keys(symbols).sort().slice(0, 128);
+  const bounded: Record<string, DataValue> = {};
+  let bytes = 2;
+  for (const key of keys) {
+    const value = symbols[key];
+    if (value === undefined) continue;
+    const entry = JSON.stringify([key, value]);
+    if (entry.length > 180_000) continue;
+    if (bytes + entry.length > 180_000) break;
+    bounded[key] = value;
+    bytes += entry.length;
+  }
+  assert(Object.keys(bounded).length <= 128, "bounded snapshot symbols count");
+  return bounded;
+}
+
 const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
@@ -565,12 +594,16 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly consoleErrorDetails: string[] = [];
   private readonly pageErrorDetails: string[] = [];
   private readonly httpErrorDetails: string[] = [];
+  private readonly http4xxDetails: string[] = [];
   private readonly requestFailureDetails: string[] = [];
   private layoutIssueDetails: string[] = [];
   private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
   private readonly needsNetworkSymbols: boolean;
   private readonly responseRecords: NetworkResponseRecord[] = [];
   private readonly pendingResponses = new Set<Promise<void>>();
+  private readonly actionWaitMs: number;
+  private readonly eventualConsistencyMs: number;
+  private readonly isIgnoredRoute: ((route: string) => boolean) | null;
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -587,6 +620,12 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.needsNetworkSymbols = Object.values(this.symbolExtractors).some((extractor) =>
       extractor.from === "network" || extractor.from === "json" || extractor.from === "header"
     );
+    this.actionWaitMs = Math.min(5_000, Math.max(0, options.actionWaitMs ?? ACTION_WAIT_MS));
+    this.eventualConsistencyMs = Math.min(
+      5_000,
+      Math.max(100, options.eventualConsistencyMs ?? 5_000),
+    );
+    this.isIgnoredRoute = options.isIgnoredRoute ?? null;
     assert(Object.keys(this.symbolExtractors).length <= 128, "symbol extractors bounded");
     assert(this.faults.length <= 16, "browser fault rules must stay bounded");
     for (const rule of this.faults) {
@@ -627,7 +666,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       waitUntil: "domcontentloaded",
       timeout: NAV_TIMEOUT_MS,
     });
-    await this.page.waitForTimeout(ACTION_WAIT_MS);
+    await this.page.waitForTimeout(this.actionWaitMs);
     const snapshot = await this.captureSnapshot();
     await this.screenshotFile("steps/0000.png");
     this.lifecycle.activate();
@@ -655,7 +694,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         waitUntil: "domcontentloaded",
         timeout: NAV_TIMEOUT_MS,
       });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
       await page.locator(spec.usernameSelector).first().fill(credentials.username, {
         timeout: CLICK_TIMEOUT_MS,
       });
@@ -663,7 +702,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         timeout: CLICK_TIMEOUT_MS,
       });
       await page.locator(spec.submitSelector).first().click({ timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS * 2);
+      await page.waitForTimeout(this.actionWaitMs * 2);
       screenshot = await this.screenshotFile("steps/role-login.png");
       const finalUrl = new URL(page.url());
       if (finalUrl.origin !== this.origin) {
@@ -833,10 +872,18 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     try {
       const headers = await response.allHeaders();
       const contentType = headers["content-type"] ?? "";
-      const declaredBytes = Number(headers["content-length"] ?? "0");
-      const tooLarge = Number.isFinite(declaredBytes) && declaredBytes > 500_000;
+      const declaredHeader = headers["content-length"];
+      let declaredBytes = declaredHeader === undefined ? Number.NaN : Number(declaredHeader);
+      try {
+        const sizes = await response.request().sizes();
+        if (sizes.responseBodySize > 0) declaredBytes = sizes.responseBodySize;
+      } catch {
+        void 0;
+      }
+      const canReadBody = Number.isFinite(declaredBytes) && declaredBytes >= 0 &&
+        declaredBytes <= 500_000;
       let body = "";
-      if (!tooLarge && (contentType.includes("json") || contentType.includes("text"))) {
+      if (canReadBody && (contentType.includes("json") || contentType.includes("text"))) {
         let timer: ReturnType<typeof setTimeout> | null = null;
         const timeout = new Promise<string>((resolve) => {
           timer = setTimeout(() => resolve(""), 2_000);
@@ -881,6 +928,12 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     if (response.status() >= 500) {
       this.remember(
         this.httpErrorDetails,
+        `${response.request().method()} ${response.url()} ${response.status()}`,
+      );
+    }
+    if (response.status() >= 400 && response.status() < 500) {
+      this.remember(
+        this.http4xxDetails,
         `${response.request().method()} ${response.url()} ${response.status()}`,
       );
     }
@@ -947,9 +1000,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         this.responseRecords,
       );
     assert(extractorCount <= 128, "snapshot extractor count bounded");
-    assert(Object.keys(symbols).length <= 128, "snapshot symbol count bounded");
-    assert(JSON.stringify(symbols).length <= 200_000, "snapshot symbols must stay bounded");
-    return { ...snapshot, symbols };
+    const boundedSymbols = boundSnapshotSymbols(symbols);
+    assert(Object.keys(boundedSymbols).length <= 128, "snapshot symbol count bounded");
+    assert(JSON.stringify(boundedSymbols).length <= 200_000, "snapshot symbols bounded");
+    return { ...snapshot, symbols: boundedSymbols };
   }
 
   private async trySnapshot(): Promise<BrowserSnapshot | null> {
@@ -1058,7 +1112,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private async resolveTarget(
     page: Page,
     args: Record<string, unknown>,
-  ): Promise<{ readonly locator: Locator; readonly ref: string }> {
+  ): Promise<ResolvedTarget> {
     const ref = this.readRef(args);
     const role = this.optionalStringArg(args, "targetRole", 40);
     const label = this.optionalStringArg(args, "targetLabel", 160);
@@ -1094,25 +1148,84 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private async settleAfterAction(page: Page): Promise<void> {
     try {
-      await page.waitForLoadState("domcontentloaded", { timeout: 5_000 });
+      await page.waitForLoadState("domcontentloaded", { timeout: this.eventualConsistencyMs });
     } catch {
       void 0;
     }
-    await page.waitForTimeout(ACTION_WAIT_MS);
+    await page.waitForTimeout(this.actionWaitMs);
+  }
+
+  private routeForUrl(url: string): string | null {
+    assert(url.length > 0, "route URL must not be empty");
+    try {
+      const parsed = new URL(url, this.targetUrl);
+      return `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private assertRouteAllowed(url: string): void {
+    assert(url.length > 0, "route check needs URL");
+    if (this.isIgnoredRoute === null) return;
+    const route = this.routeForUrl(url);
+    if (route !== null && this.isIgnoredRoute(route)) {
+      throw new Error(`route ${route.slice(0, 200)} is ignored by profile`);
+    }
+  }
+
+  private async restoreIfIgnored(page: Page, forward: boolean): Promise<boolean> {
+    if (this.isIgnoredRoute === null) return false;
+    const route = this.routeForUrl(page.url());
+    if (route === null || !this.isIgnoredRoute(route)) return false;
+    try {
+      if (forward) {
+        await page.goForward({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      } else {
+        await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      }
+    } catch {
+      void 0;
+    }
+    throw new Error(`route ${route.slice(0, 200)} is ignored by profile`);
+  }
+
+  private async clickTarget(page: Page, target: ResolvedTarget): Promise<string> {
+    assert(target.ref.length > 0, "click target needs ref");
+    const href = await target.locator.getAttribute("href", { timeout: 1_000 }).catch(() => null);
+    if (typeof href === "string" && href.length > 0) {
+      const resolved = new URL(href, page.url());
+      if (resolved.origin === this.origin) this.assertRouteAllowed(resolved.toString());
+    }
+    const element = this.lastRefs.get(target.ref);
+    const label = element ? ` (${element.role} "${element.label}")` : "";
+    await target.locator.click({ timeout: CLICK_TIMEOUT_MS });
+    await this.settleAfterAction(page);
+    await this.restoreIfIgnored(page, false);
+    return `Clicked [${target.ref}]${label}`;
+  }
+
+  private async navigateTarget(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "navigate needs page");
+    const raw = this.readStringArg(args, "url", 2_000);
+    const resolved = new URL(raw, this.targetUrl);
+    if (resolved.origin !== this.origin) {
+      throw new Error("navigate is limited to the target origin");
+    }
+    this.assertRouteAllowed(resolved.toString());
+    await page.goto(resolved.toString(), {
+      waitUntil: "domcontentloaded",
+      timeout: NAV_TIMEOUT_MS,
+    });
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Navigated to ${resolved.toString()}`;
   }
 
   private async perform(name: string, args: Record<string, unknown>): Promise<string> {
     const page = this.requirePage();
-    if (name === "snapshot") {
-      return "Captured page snapshot";
-    }
+    if (name === "snapshot") return "Captured page snapshot";
     if (name === "click") {
-      const target = await this.resolveTarget(page, args);
-      const element = this.lastRefs.get(target.ref);
-      const label = element ? ` (${element.role} "${element.label}")` : "";
-      await target.locator.click({ timeout: CLICK_TIMEOUT_MS });
-      await this.settleAfterAction(page);
-      return `Clicked [${target.ref}]${label}`;
+      return this.clickTarget(page, await this.resolveTarget(page, args));
     }
     if (name === "type") {
       const text = this.readTextArg(args, "text", 2_000);
@@ -1121,70 +1234,55 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       const label = element ? ` (${element.role} "${element.label}")` : "";
       await target.locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
       await this.settleAfterAction(page);
+      await this.restoreIfIgnored(page, false);
       return `Typed into [${target.ref}]${label}: ${truncate(text, 80)}`;
     }
     if (name === "press") {
       const key = this.readStringArg(args, "key", 40);
-      if (!KEY_PATTERN.test(key)) {
-        throw new Error(`unsupported key "${key}"`);
-      }
+      if (!KEY_PATTERN.test(key)) throw new Error(`unsupported key "${key}"`);
       await page.keyboard.press(key);
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await this.settleAfterAction(page);
+      await this.restoreIfIgnored(page, false);
       return `Pressed ${key}`;
     }
-    if (name === "navigate") {
-      const raw = this.readStringArg(args, "url", 2_000);
-      const resolved = new URL(raw, this.targetUrl);
-      if (resolved.origin !== this.origin) {
-        throw new Error("navigate is limited to the target origin");
-      }
-      await page.goto(resolved.toString(), {
-        waitUntil: "domcontentloaded",
-        timeout: NAV_TIMEOUT_MS,
-      });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Navigated to ${resolved.toString()}`;
-    }
-    if (name === "scroll") {
-      const direction = this.readStringArg(args, "direction", 16);
-      const amountRaw = args["amount"];
-      const amount =
-        typeof amountRaw === "number" && Number.isFinite(amountRaw)
-          ? Math.max(50, Math.min(MAX_SCROLL_PX, Math.round(amountRaw)))
-          : 600;
-      const delta = this.scrollDelta(direction, amount);
-      await page.mouse.wheel(delta.x, delta.y);
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Scrolled ${direction} by ${amount}px`;
-    }
-    if (name === "resize") {
-      const width = this.readViewportArg(
-        args,
-        "width",
-        VIEWPORT_WIDTH_MIN,
-        VIEWPORT_WIDTH_MAX,
-      );
-      const height = this.readViewportArg(
-        args,
-        "height",
-        VIEWPORT_HEIGHT_MIN,
-        VIEWPORT_HEIGHT_MAX,
-      );
-      await page.setViewportSize({ width, height });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Resized viewport to ${width}x${height}`;
-    }
+    if (name === "navigate") return this.navigateTarget(page, args);
+    if (name === "scroll") return this.scrollPage(page, args);
+    if (name === "resize") return this.resizePage(page, args);
     if (name === "back") {
       await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
+      await this.restoreIfIgnored(page, true);
       return "Navigated back";
     }
     if (name === "reload") {
       await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
+      await this.restoreIfIgnored(page, false);
       return "Reloaded page";
     }
     throw new Error(`unknown tool "${name}"`);
+  }
+
+  private async scrollPage(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "scroll needs page");
+    const direction = this.readStringArg(args, "direction", 16);
+    const amountRaw = args["amount"];
+    const amount = typeof amountRaw === "number" && Number.isFinite(amountRaw)
+      ? Math.max(50, Math.min(MAX_SCROLL_PX, Math.round(amountRaw)))
+      : 600;
+    const delta = this.scrollDelta(direction, amount);
+    await page.mouse.wheel(delta.x, delta.y);
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Scrolled ${direction} by ${amount}px`;
+  }
+
+  private async resizePage(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "resize needs page");
+    const width = this.readViewportArg(args, "width", VIEWPORT_WIDTH_MIN, VIEWPORT_WIDTH_MAX);
+    const height = this.readViewportArg(args, "height", VIEWPORT_HEIGHT_MIN, VIEWPORT_HEIGHT_MAX);
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Resized viewport to ${width}x${height}`;
   }
 
   private scrollDelta(direction: string, amount: number): { x: number; y: number } {
@@ -1332,6 +1430,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       consoleErrors: [...this.consoleErrorDetails],
       pageErrors: [...this.pageErrorDetails],
       httpErrors: [...this.httpErrorDetails],
+      http4xxErrors: [...this.http4xxDetails],
       requestFailures: [...this.requestFailureDetails],
       layoutIssues: [...this.layoutIssueDetails],
     };

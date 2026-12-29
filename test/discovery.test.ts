@@ -425,6 +425,33 @@ describe("discovery agent loop", () => {
     });
     expect(routeResult.scenario.length).toBe(0);
     expect(routeEvents.some((event) => event.type === "navigation_blocked")).toBe(true);
+
+    const guardEvents: Array<{
+      readonly type: string;
+      readonly data: Record<string, unknown>;
+    }> = [];
+    const guardProfile = parseInvariantProfile({
+      version: 1,
+      scope: { destructiveActionGuardrails: ["save"] },
+    });
+    const guardModel = scriptedModel([
+      [toolCall("click", { ref: "e3", targetRole: "button", targetLabel: "Save" }, "call-1")],
+      [toolCall("finish", {
+        status: "passed",
+        summary: "destructive action skipped",
+        findings: [],
+      }, "call-2")],
+    ]);
+    const guardResult = await runAgent({
+      ...context(guardModel, {
+        browser: stubBrowser(SNAPSHOT),
+        discoveryEnabled: false,
+        invariantProfile: guardProfile,
+      }),
+      onEvent: (type, data) => guardEvents.push({ type, data }),
+    });
+    expect(guardResult.scenario.length).toBe(0);
+    expect(guardEvents.some((event) => event.type === "action_blocked")).toBe(true);
   });
 
   test("rejects a shell oracle immediately when shell is unavailable", async () => {

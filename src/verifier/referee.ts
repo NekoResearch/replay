@@ -62,6 +62,7 @@ import {
   type CandidateOutcome,
   type ClaimOutcome,
   type RefereeReport,
+  type ReproductionClassification,
   type Verdict,
 } from "./verdict.ts";
 
@@ -98,6 +99,8 @@ export interface RefereeOptions {
   readonly faultPlan?: string | null;
   readonly proxyUrl?: string | null;
   readonly timeoutMs?: number;
+  readonly shrink?: boolean;
+  readonly reproductionRetries?: number;
   readonly signal: AbortSignal;
 }
 
@@ -974,40 +977,62 @@ async function shrinkScenario(
   return { steps: current, attempts };
 }
 
+interface PolicyGateResult {
+  readonly failure: string | null;
+  readonly requiresFreshConfirmation: boolean;
+  readonly reason: string;
+}
+
 function invariantPolicyGate(
   options: RefereeOptions,
   candidate: CandidateFinding,
-): string | null {
+): PolicyGateResult {
   assert(candidate.id.length > 0, "policy gate needs candidate id");
-  if (candidate.invariantId === undefined) return null;
+  if (candidate.invariantId === undefined) {
+    return {
+      failure: null,
+      requiresFreshConfirmation: true,
+      reason: "unattributed candidate requires fresh deterministic confirmation",
+    };
+  }
   const invariant = (options.invariants ?? []).find((item) =>
     item.id === candidate.invariantId
   );
   if (invariant === undefined) {
-    return `candidate references unknown invariant ${candidate.invariantId}`;
+    return {
+      failure: `candidate references unknown invariant ${candidate.invariantId}`,
+      requiresFreshConfirmation: false,
+      reason: "unknown invariant",
+    };
   }
   const arm = options.arm ?? "black-box";
   const decision = findingPolicyForInvariant(invariant, arm);
   assert(decision.reason.length > 0, "policy decision needs reason");
-  if (!decision.allowed) return decision.reason;
-  return null;
+  return {
+    failure: decision.allowed ? null : decision.reason,
+    requiresFreshConfirmation: decision.requiresFreshConfirmation,
+    reason: decision.reason,
+  };
 }
 
-async function evaluateCandidate(
-  options: RefereeOptions,
-  context: TargetContext | null,
-  profile: VerificationProfile | null,
-  task: CandidateTask,
-  deadline: number,
-  budget: { exhausted: boolean },
-): Promise<CandidateEvaluation> {
-  const candidate = task.candidate;
-  const base: Pick<
-    Finding,
-    | "id" | "title" | "severity" | "expected" | "actual"
-    | "invariantId" | "oracleSignature"
-    | "profileId" | "profileRevision" | "profileHash"
-  > = {
+type CandidateBase = Pick<
+  Finding,
+  | "id" | "title" | "severity" | "expected" | "actual"
+  | "invariantId" | "oracleSignature"
+  | "profileId" | "profileRevision" | "profileHash"
+>;
+
+interface ReproductionOutcome {
+  readonly attempts: number;
+  readonly reproduced: number;
+  readonly blockedOrError: boolean;
+  readonly lastReason: string;
+  readonly extraEvidence: readonly string[];
+}
+
+function candidateBase(options: RefereeOptions, candidate: CandidateFinding): CandidateBase {
+  assert(candidate.id.length > 0 && candidate.title.length > 0, "candidate identity required");
+  return {
     id: candidate.id,
     title: candidate.title,
     severity: candidate.severity,
@@ -1019,22 +1044,28 @@ async function evaluateCandidate(
     profileRevision: options.invariantProfile?.revision ?? null,
     profileHash: options.invariantProfile?.hash ?? null,
   };
-  const steps = task.steps;
-  const stepsText = scenarioStepsText(steps);
-  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
-  const policyFailure = invariantPolicyGate(options, candidate);
-  if (policyFailure !== null) {
-    return quarantined(base, stepsText, evidencePaths, options, 0, 0, policyFailure);
-  }
-  if (context === null) {
-    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
-  }
+}
+
+async function reproduceCandidate(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<ReproductionOutcome> {
+  assert(task.candidate.id.length > 0, "reproduction task needs candidate id");
   let attempts = 0;
   let reproduced = 0;
   let blockedOrError = false;
   let lastReason = "oracle did not match";
   const extraEvidence: string[] = [];
-  for (let attempt = 0; attempt < MAX_REPRO_ATTEMPTS; attempt += 1) {
+  const retries = options.reproductionRetries === undefined
+    ? 1
+    : Math.min(1, Math.max(0, Math.trunc(options.reproductionRetries)));
+  const maxAttempts = Math.min(MAX_REPRO_ATTEMPTS, 1 + retries);
+  assert(maxAttempts >= 1 && maxAttempts <= MAX_REPRO_ATTEMPTS, "reproduction attempts bounded");
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (options.signal.aborted) {
       blockedOrError = true;
       lastReason = "session stopped";
@@ -1047,93 +1078,33 @@ async function evaluateCandidate(
       break;
     }
     attempts += 1;
-    const run = await runScenario(
-      options,
-      context,
-      profile,
-      null,
-      steps,
-      candidate.oracle,
-      `${candidate.id}-attempt-${attempts}`,
-    );
+    const run = await runScenario(options, context, profile, null, task.steps,
+      task.candidate.oracle, `${task.candidate.id}-attempt-${attempts}`);
     extraEvidence.push(...run.evidence);
     lastReason = run.reason;
     if (run.outcome === "pass") {
       reproduced += 1;
       continue;
     }
-    if (run.outcome === "blocked" || run.outcome === "error") {
-      blockedOrError = true;
-    }
-    if (run.outcome === "blocked") {
-      lastReason = `blocked: ${run.reason}`;
-    }
+    if (run.outcome === "blocked" || run.outcome === "error") blockedOrError = true;
+    if (run.outcome === "blocked") lastReason = `blocked: ${run.reason}`;
   }
-  const classification = classifyReproduction(
-    attempts,
-    reproduced,
-    blockedOrError,
-    task.regression,
-  );
-  const allEvidence = relevantEvidencePaths(steps, steps.length, extraEvidence);
-  const hashed = hashEvidence(options.artifactsDir, allEvidence);
-  if (classification.outcome === "confirmed") {
-    const shrunk = options.mode === "verified" && task.steps.length > 1 &&
-        context !== null
-      ? await shrinkScenario(options, context, profile, task, deadline)
-      : { steps, attempts: 0 };
-    const reproduction = {
-      attempts,
-      reproduced,
-      deterministic: classification.deterministic,
-      outcome: "confirmed" as const,
-      reason: lastReason,
-    };
-    const finding: Finding = {
-      ...base,
-      steps: scenarioStepsText(shrunk.steps),
-      evidence: hashed,
-      reproduction,
-    };
-    assert(shrunk.steps.length <= task.steps.length, "finding scenario must shrink or stay same");
-    return {
-      finding,
-      outcome: {
-        candidateId: candidate.id,
-        title: candidate.title,
-        severity: candidate.severity,
-        outcome: "confirmed",
-        attempts,
-        reproduced,
-        deterministic: classification.deterministic,
-        reason: lastReason,
-      },
-    };
-  }
-  if (classification.outcome === "passed") {
-    const outcome: CandidateOutcome = {
-      candidateId: candidate.id,
-      title: candidate.title,
-      severity: candidate.severity,
-      outcome: "passed",
-      attempts,
-      reproduced,
-      deterministic: classification.deterministic,
-      reason: lastReason,
-    };
-    assert(outcome.outcome === "passed", "regression miss must be reported as passed");
-    return { finding: null, outcome };
-  }
-  const quarantinedFinding = buildQuarantined(
-    base,
-    stepsText,
-    hashed,
-    attempts,
-    reproduced,
-    lastReason,
-  );
+  assert(reproduced <= attempts, "reproduced count bounded by attempts");
+  return { attempts, reproduced, blockedOrError, lastReason, extraEvidence };
+}
+
+function policyQuarantine(
+  candidate: CandidateFinding,
+  base: CandidateBase,
+  stepsText: string,
+  hashed: readonly FindingEvidence[],
+  attempts: number,
+  reproduced: number,
+): CandidateEvaluation {
+  assert(candidate.id.length > 0, "policy quarantine needs candidate");
+  const reason = "fresh deterministic confirmation required by invariant policy";
   return {
-    finding: quarantinedFinding,
+    finding: buildQuarantined(base, stepsText, hashed, attempts, reproduced, reason),
     outcome: {
       candidateId: candidate.id,
       title: candidate.title,
@@ -1142,7 +1113,127 @@ async function evaluateCandidate(
       attempts,
       reproduced,
       deterministic: false,
-      reason: lastReason,
+      reason,
+    },
+  };
+}
+
+async function confirmedCandidate(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  base: CandidateBase,
+  reproduction: ReproductionOutcome,
+  classification: ReproductionClassification,
+  hashed: readonly FindingEvidence[],
+  deadline: number,
+): Promise<CandidateEvaluation> {
+  assert(task.candidate.id.length > 0, "confirmed candidate needs identity");
+  assert(context !== null, "confirmed candidate needs fresh target context");
+  const shrunk = options.mode === "verified" && options.shrink !== false &&
+      task.steps.length > 1
+    ? await shrinkScenario(options, context, profile, task, deadline)
+    : { steps: task.steps, attempts: 0 };
+  const finding: Finding = {
+    ...base,
+    steps: scenarioStepsText(shrunk.steps),
+    evidence: hashed,
+    reproduction: {
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      outcome: "confirmed",
+      reason: reproduction.lastReason,
+    },
+  };
+  assert(shrunk.steps.length <= task.steps.length, "finding scenario must shrink or stay same");
+  return {
+    finding,
+    outcome: {
+      candidateId: task.candidate.id,
+      title: task.candidate.title,
+      severity: task.candidate.severity,
+      outcome: "confirmed",
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      reason: reproduction.lastReason,
+    },
+  };
+}
+
+function passedCandidate(
+  candidate: CandidateFinding,
+  reproduction: ReproductionOutcome,
+  classification: ReproductionClassification,
+): CandidateEvaluation {
+  assert(candidate.id.length > 0, "passed candidate needs identity");
+  return {
+    finding: null,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "passed",
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      reason: reproduction.lastReason,
+    },
+  };
+}
+
+async function evaluateCandidate(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<CandidateEvaluation> {
+  assert(task.candidate.id.length > 0, "candidate evaluation needs id");
+  const candidate = task.candidate;
+  const base = candidateBase(options, candidate);
+  const steps = task.steps;
+  const stepsText = scenarioStepsText(steps);
+  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
+  const policyGate = invariantPolicyGate(options, candidate);
+  if (policyGate.failure !== null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, policyGate.failure);
+  }
+  if (context === null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
+  }
+  const run = await reproduceCandidate(options, context, profile, task, deadline, budget);
+  const classification = classifyReproduction(
+    run.attempts, run.reproduced, run.blockedOrError, task.regression,
+  );
+  const allEvidence = relevantEvidencePaths(steps, steps.length, run.extraEvidence);
+  const hashed = hashEvidence(options.artifactsDir, allEvidence);
+  if (classification.outcome === "confirmed" && policyGate.requiresFreshConfirmation &&
+    !classification.deterministic) {
+    return policyQuarantine(candidate, base, stepsText, hashed, run.attempts, run.reproduced);
+  }
+  if (classification.outcome === "confirmed") {
+    return confirmedCandidate(options, context, profile, task, base, run, classification,
+      hashed, deadline);
+  }
+  if (classification.outcome === "passed") return passedCandidate(candidate, run, classification);
+  const quarantinedFinding = buildQuarantined(
+    base, stepsText, hashed, run.attempts, run.reproduced, run.lastReason,
+  );
+  return {
+    finding: quarantinedFinding,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "quarantined",
+      attempts: run.attempts,
+      reproduced: run.reproduced,
+      deterministic: false,
+      reason: run.lastReason,
     },
   };
 }
@@ -1356,6 +1447,7 @@ function buildCandidateTasks(
         actual: regression.actual,
         oracle: regression.oracle,
         stepCount: regression.steps.length,
+        invariantId: regression.invariantId ?? undefined,
       },
       steps: regression.steps,
       regression: true,

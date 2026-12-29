@@ -564,9 +564,11 @@ src/core/
   ...
 ```
 
-The core modules are pure TypeScript. They may import only other core modules
-and `src/manifest.ts`'s `assert` helper. They do not import `server`,
-`verifier`, `target`, Node filesystem, Docker, browser or network modules.
+The core modules are pure TypeScript. They may import only other core modules,
+the existing `zod` schema library used by core discovery/directions/profile
+validation, and `src/manifest.ts`'s `assert` helper. They do not import
+`server`, `verifier`, `target`, Node filesystem, Docker, browser or network
+modules.
 
 ### 9.2 Upper-layer adapters
 
@@ -777,22 +779,29 @@ The design is implemented in the following modules and adapters.
   projects them into the bounded discovery checklist, oracle guide and prompt.
 - `src/server/observers.ts` extracts typed symbols for DOM, ARIA, URL,
   storage, geometry, literal, network, JSON pointer and header extractors.
-  `BrowserSnapshot.symbols` carries those observations into the agent and
-  referee replay.
+  ARIA extraction uses explicit roles, native implicit roles, aria-labelledby,
+  titles and placeholders. `BrowserSnapshot.symbols` carries bounded,
+  truncated observations into the agent and referee replay. Network captures
+  are awaited before snapshots, bounded in flight and in body size.
 - `src/server/invariant-profile.ts` loads `.replay/target/invariant-profile.json`,
   validates and hashes it, and layers the per-session `invariantProfile`
-  override supplied through the session API.
+  override supplied through the session API. `replay invariant-profile
+  --root <dir> [--file <path>|--set <json>] [--json]` provides CLI authoring
+  through the same validated writer as the HTTP API.
 - `src/server/spec-extractor.ts` produces bounded spec-first source claims from
-  changed files for white-box derivation. Source claims remain white-box only.
+  changed files and diff hunks for white-box derivation. Source claims remain
+  white-box only and carry entry paths when known.
 - `src/server/manager.ts` builds the per-session software model and invariants,
-  records the profile id, revision and hash, writes `model.json` and
-  `invariants.json`, extends `coverage.json` with the invariant coverage
-  matrix, and passes the same invariants, probe plan and symbol extractors to
-  the agent and referee. After the agent run it applies online invariant
-  evaluations, infers trace hypotheses from real runtime observations, merges
-  state graph states and transitions, updates coverage from exercised and
-  falsified invariants, and records runtime evaluation summaries in
-  `invariants.json`.
+  validates them against the initial snapshot observation, records the profile
+  id, revision and hash, writes `model.json` and `invariants.json`, extends
+  `coverage.json` with the invariant coverage matrix, and passes the same
+  invariants, probe plan and symbol extractors to the agent and referee. Plans,
+  directions and reports are projected per arm. After the agent run it applies
+  online invariant evaluations, infers trace hypotheses from real runtime
+  observations, merges state graph states and transitions, updates coverage
+  from exercised and falsified invariants, records runtime evaluation summaries
+  in `invariants.json`, and refreshes cross-lens link artifacts for completed
+  group sessions.
 - The agent receives the prioritized probe plan, renders it in the initial and
   resume prompts, evaluates all target invariants after every browser action
   and at the initial state, emits bounded `invariant_evaluation` events,
@@ -805,7 +814,10 @@ The design is implemented in the following modules and adapters.
   into the software model with trace provenance.
 - `src/verifier/referee.ts` applies the invariant provenance policy before
   confirming a candidate tied to an invariant id and quarantines inadmissible
-  or unsupported candidates.
+  or unsupported candidates. Candidates requiring deterministic fresh
+  confirmation are quarantined unless both bounded attempts reproduce; missing
+  attribution and regression scenarios preserve profile and invariant
+  provenance fields.
 - `src/server/runtime-api.ts` exposes target invariant profile reads and writes
   through `/api/targets/:id/invariant-profile`.
 - `src/verifier/planner.ts` consumes prioritized probe and invariant plans when
@@ -829,27 +841,39 @@ The design is implemented in the following modules and adapters.
   content, forms, query, commerce, project-management and auth/admin
   archetypes. The calibration command reports precision, recall, per-archetype
   detections, clean false positives, estimated tokens and duration for that
-  corpus. It does not replace clean-versus-buggy application target runs for a
-  full benchmark report.
+  corpus. `evals/invariant-target-calibration.ts` and
+  `test/invariant-target-calibration.test.ts` exercise clean and bug-injected
+  local HTTP targets through Chromium across the same six archetypes and report
+  precision, clean false positives, recall, per-area hits, score, token cost and
+  duration. It is available as `bun run calibrate:invariant-targets`.
 - Invariants, probes and findings record profile identity, revision and hash.
   Profile enforcement covers `maxInvariants`, ignored-route filtering and
-  navigation blocking, guardrail/stop-condition prompt guidance, duplicate
-  grouping, severity mapping and active waivers. Profile aliases accept
-  `applies_when` contracts and validate extractor and contract-symbol limits at
-  the boundary.
-- Built-in templates carry executable expression or temporal predicates and
-  temporal templates are instantiated for runtime and validation capabilities.
-  Temporal `within`/`eventually` treat incomplete windows and missing symbols as
-  unverifiable; online evaluation never downgrades an earlier falsified result.
-  Custom template packs are additive; profile pack ids are checked for
-  duplicates, built-in collisions and pack-count bounds. Contract oracle kinds
-  and `boolean_false` comparison are honored, and lambda syntax is supported for
-  `unique`, `distinct`, `sorted` and `sorted_by`.
+  navigation blocking, destructive-action guardrails, exploration policy
+  budgets, action weights, shrink and retry policy, template pack priority and
+  confirmation policy, tolerances (rounding, debounce, eventual consistency and
+  collation), prompt guidance for environment and role credential references,
+  duplicate grouping, severity mapping and active waivers. Profile aliases
+  accept `applies_when` contracts, validate extractor and contract-symbol limits,
+  selectors, literal secrets and template pack collisions at the boundary, and
+  bound capability creation for large valid domain profiles.
+- Built-in templates carry executable expression, temporal, detector or layout
+  predicates. All built-in packs are instantiated where capabilities or field
+  metadata apply, including query, operation, role, temporal, metamorphic,
+  differential and visual templates. Temporal `within` evaluates the initial
+  state and future window and treats incomplete windows and missing symbols as
+  unverifiable; `eventually` treats missing symbols as unverifiable. Online
+  evaluation never downgrades an earlier falsified result. Custom template packs
+  are additive; profile pack ids are checked for duplicates, built-in collisions
+  and pack-count bounds. Contract oracle kinds, `compare` semantics (including
+  `boolean_false`), temporal `implies`, and lambda syntax for `unique`,
+  `distinct`, `sorted` and `sorted_by` are supported.
 - Session artifacts and directions are projected per arm, so black-box plans,
   reports and directions never include white-box source risks or source-derived
-  invariants. White-box fallback directions consume white-box probe priorities
+  invariants. White-box fallback directions prioritize source-derived probes
   independently from black-box directions. Deterministic check replay compiles
   profile invariants and passes them, with the arm, to the referee.
+- Shared check and referee replay honor profile `shrink` and `retry` policy;
+  unattributed and contract findings require deterministic fresh confirmation.
 - `web/src/components/SessionView.tsx` shows profile identity, invariant
   provenance, confidence, validation status and coverage counts from the
   session artifacts.
@@ -865,11 +889,16 @@ Settled open decisions:
   session. Secrets remain environment variable references only.
 - The bounded temporal evaluator supports non-nested `always`, `eventually`,
   `next`, `within` and `implies` over predicates. Nested temporal formulas are
-  reported as unverifiable rather than guessed.
+  reported as unverifiable rather than guessed. `within` includes the initial
+  observation in its bounded satisfaction window and returns unverifiable for
+  incomplete windows that have not yet held.
 - The UI exposes a compact target invariant model card plus artifact links
   instead of a dense full-matrix view.
 
 Verification is covered by `test/core-invariants.test.ts`, existing discovery,
-oracle and referee suites, and a live Chromium integration test that extracts
+oracle and referee suites, a live Chromium integration test that extracts
 custom DOM symbols, evaluates a custom expression contract, records an
-`invariant_expression` finding candidate and checks black-box prompt isolation.
+`invariant_expression` finding candidate and checks black-box prompt isolation,
+`test/referee-e2e.test.ts` for fresh replay of expression contracts and
+confirmation policy, and `bun run calibrate:invariant-targets` for clean versus
+bug-injected HTTP target calibration across six archetypes.

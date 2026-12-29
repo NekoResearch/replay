@@ -31,6 +31,11 @@ export interface RegressionScenario {
   readonly lastRevision: string | null;
   readonly verdictAtCapture: SessionVerdict;
   readonly deterministic: boolean;
+  readonly invariantId: string | null;
+  readonly oracleSignature: string | null;
+  readonly profileId: string | null;
+  readonly profileRevision: string | null;
+  readonly profileHash: string | null;
 }
 
 export interface RegressionStore {
@@ -48,6 +53,11 @@ export interface RegressionInput {
   readonly sourceSessionId: string;
   readonly lastRevision: string | null;
   readonly verdictAtCapture?: SessionVerdict;
+  readonly invariantId?: string | null;
+  readonly oracleSignature?: string | null;
+  readonly profileId?: string | null;
+  readonly profileRevision?: string | null;
+  readonly profileHash?: string | null;
 }
 
 export const REGRESSIONS_MAX = 200;
@@ -80,6 +90,14 @@ function regressionId(
   const id = `reg-${digest}`;
   assert(REGRESSION_ID_PATTERN.test(id), "regression id must be canonical");
   return id;
+}
+
+function boundedOptionalText(value: string | null | undefined, limit: number): string | null {
+  assert(limit >= 1 && limit <= 1_000, "optional text limit bounded");
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  return trimmed.slice(0, limit);
 }
 
 export function createRegressionScenario(input: RegressionInput): RegressionScenario {
@@ -115,6 +133,11 @@ export function createRegressionScenario(input: RegressionInput): RegressionScen
     lastRevision,
     verdictAtCapture: input.verdictAtCapture ?? "failed",
     deterministic: true,
+    invariantId: boundedOptionalText(input.invariantId, 80),
+    oracleSignature: boundedOptionalText(input.oracleSignature, 600),
+    profileId: boundedOptionalText(input.profileId, 64),
+    profileRevision: boundedOptionalText(input.profileRevision, 64),
+    profileHash: boundedOptionalText(input.profileHash, 64),
   };
   assert(scenario.id.length === 16, "regression id must be 16 characters");
   assert(scenario.steps.length <= SCENARIO_STEPS_MAX, "regression steps bounded");
@@ -134,6 +157,14 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
   const lastRevision = raw["lastRevision"];
   const verdict = raw["verdictAtCapture"];
   const deterministic = raw["deterministic"] === undefined ? true : raw["deterministic"];
+  const invariantId = raw["invariantId"] ?? null;
+  const oracleSignature = raw["oracleSignature"] ?? null;
+  const profileId = raw["profileId"] ?? null;
+  const profileRevision = raw["profileRevision"] ?? null;
+  const profileHash = raw["profileHash"] ?? null;
+  const optionalValid = [invariantId, oracleSignature, profileId, profileRevision, profileHash]
+    .every((value, index) => value === null ||
+      (typeof value === "string" && value.length <= [80, 600, 64, 64, 64][index]!));
   if (
     typeof id !== "string" || !REGRESSION_ID_PATTERN.test(id) ||
     typeof title !== "string" || title.trim().length === 0 || title.length > MAX_TITLE_CHARS ||
@@ -144,7 +175,7 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
     (lastRevision !== null &&
       (typeof lastRevision !== "string" || !REVISION_PATTERN.test(lastRevision))) ||
     typeof verdict !== "string" || !VERDICTS.includes(verdict as SessionVerdict) ||
-    typeof deterministic !== "boolean"
+    typeof deterministic !== "boolean" || !optionalValid
   ) {
     return null;
   }
@@ -174,6 +205,11 @@ function parseRegressionScenario(raw: unknown): RegressionScenario | null {
     lastRevision,
     verdictAtCapture: verdict as SessionVerdict,
     deterministic,
+    invariantId: invariantId as string | null,
+    oracleSignature: oracleSignature as string | null,
+    profileId: profileId as string | null,
+    profileRevision: profileRevision as string | null,
+    profileHash: profileHash as string | null,
   };
 }
 

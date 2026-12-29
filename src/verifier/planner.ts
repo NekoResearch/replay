@@ -183,6 +183,8 @@ function tokensForFiles(changedFiles: readonly string[]): string[] {
 }
 
 function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
+  assert(Array.isArray(tokens), "token match input must be an array");
+  assert(haystack.length <= 20_000, "token match haystack must be bounded");
   return tokens.some((token) => {
     const singular = token.endsWith("s") ? token.slice(0, -1) : token;
     return haystack.includes(token) || (singular.length >= 3 && haystack.includes(singular));
@@ -224,6 +226,8 @@ function impactedRegressionIds(
   scenarios: readonly RegressionScenario[],
   changedFiles: readonly string[],
 ): string[] {
+  assert(Array.isArray(scenarios), "impacted regressions need scenario list");
+  assert(changedFiles.length <= 30, "impacted regressions need bounded changed files");
   const tokens = tokensForFiles(changedFiles);
   if (tokens.length === 0) {
     return [];
@@ -243,6 +247,8 @@ function selectRegressions(
   impacted: readonly string[],
   tokens: readonly string[],
 ): string[] {
+  assert(Array.isArray(scenarios) && Array.isArray(impacted), "regression selection input valid");
+  assert(tokens.length <= 78, "regression token list must be bounded");
   const all = scenarios.map((scenario) => scenario.id);
   if (scenarios.length === 0) {
     return [];
@@ -277,6 +283,8 @@ function selectClaims(
   input: PlanInput,
   impacted: readonly string[],
 ): { readonly ids: string[]; readonly reason: string } {
+  assert(Array.isArray(impacted), "claim selection input must be an array");
+  assert(input.changedFiles.length <= 30, "claim selection changed files bounded");
   const claims = profile?.claims ?? [];
   const allIds = claims.map((claim) => claim.id);
   if (input.kind !== "commit" && input.kind !== "pr") {
@@ -421,9 +429,40 @@ function lensProbeBundles(
   return bundles;
 }
 
-function orderedLensIndices(bundles: readonly LensProbeBundle[]): number[] {
+function isSourceProvenance(invariant: Invariant | undefined): boolean {
+  assert(invariant === undefined || invariant.id.length > 0, "source provenance input valid");
+  return invariant !== undefined &&
+    (invariant.provenance === "source" || invariant.provenance === "diff" ||
+      invariant.provenance === "database");
+}
+
+function lensSourceScore(
+  bundle: LensProbeBundle,
+  byId: ReadonlyMap<string, Invariant>,
+): number {
+  assert(bundle.lensIndex >= 0, "lens bundle needs index");
+  let score = 0;
+  for (const task of bundle.tasks.slice(0, 128)) {
+    if (isSourceProvenance(byId.get(task.invariantId))) score += task.priority;
+  }
+  assert(score >= 0, "source lens score must be non-negative");
+  return score;
+}
+
+function orderedLensIndices(
+  bundles: readonly LensProbeBundle[],
+  arm: DiscoveryArm = "black-box",
+  invariants: readonly Invariant[] = [],
+): number[] {
   assert(bundles.length === EXPLORATION_LENSES.length, "lens order needs all bundles");
+  if (arm !== "white-box") {
+    return [...bundles].sort((left, right) =>
+      right.score - left.score || left.lensIndex - right.lensIndex
+    ).map((bundle) => bundle.lensIndex);
+  }
+  const byId = new Map(invariants.map((invariant) => [invariant.id, invariant]));
   return [...bundles].sort((left, right) =>
+    lensSourceScore(right, byId) - lensSourceScore(left, byId) ||
     right.score - left.score || left.lensIndex - right.lensIndex
   ).map((bundle) => bundle.lensIndex);
 }
@@ -482,6 +521,8 @@ function enrichRiskDirections(
   invariants: readonly Invariant[],
   arm: DiscoveryArm,
 ): PlannedDirection[] {
+  assert(Array.isArray(riskDirections), "risk directions must be an array");
+  assert(probes.length <= 128 && invariants.length <= 256, "risk enrichment input bounded");
   if (probes.length === 0) return [...riskDirections];
   const byId = new Map(invariants.map((invariant) => [invariant.id, invariant]));
   const visible = visibleProbeTasks(probes, invariants, arm);
@@ -573,7 +614,7 @@ function buildWorkDirections(
   const probes = input.probes ?? [];
   const invariants = input.invariants ?? [];
   const bundles = lensProbeBundles(probes, invariants, arm);
-  const lensOrder = orderedLensIndices(bundles);
+  const lensOrder = orderedLensIndices(bundles, arm, invariants);
   const directions: PlannedDirection[] = [];
   for (let index = 0; index < count; index += 1) {
     const lensIndex = lensOrder[index % lensOrder.length] ?? 0;
@@ -623,7 +664,7 @@ function buildArmLensDirections(
   assert(count >= 0 && count <= EXPLORATION_LENSES.length, "arm lens count bounded");
   assert(startIndex >= 0, "arm lens start index must be non-negative");
   const bundles = lensProbeBundles(probes, invariants, arm);
-  const lensOrder = orderedLensIndices(bundles);
+  const lensOrder = orderedLensIndices(bundles, arm, invariants);
   const source = arm === "black-box" ? "black-box-lens" : "white-box-lens";
   const directions: PlannedDirection[] = [];
   for (let offset = 0; offset < count; offset += 1) {
@@ -734,7 +775,7 @@ function buildDirections(
   const probes = input.probes ?? [];
   const invariants = input.invariants ?? [];
   const bundles = lensProbeBundles(probes, invariants, "black-box");
-  const lensOrder = orderedLensIndices(bundles);
+  const lensOrder = orderedLensIndices(bundles, "black-box", invariants);
   const directions: PlannedDirection[] = [];
   for (let index = 0; index < count; index += 1) {
     const lensIndex = lensOrder[index % lensOrder.length] ?? index;

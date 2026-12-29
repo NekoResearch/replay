@@ -28,6 +28,7 @@ import {
 } from "./invariant.ts";
 import {
   capabilityNameFromRole,
+  capabilitySatisfies,
   createCapability,
   createEntity,
   createField,
@@ -137,9 +138,12 @@ const OPERATION_CUES: readonly { readonly pattern: RegExp; readonly kind: Operat
 ];
 
 function slug(value: string, limit = 40): string {
+  assert(typeof value === "string", "slug input must be text");
+  assert(Number.isInteger(limit) && limit >= 1 && limit <= 200, "slug limit must be bounded");
   const normalized = value.toLowerCase().replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
   const bounded = normalized.slice(0, limit).replace(/-+$/g, "");
+  assert(bounded.length <= limit, "slug output must respect its limit");
   return bounded.length > 0 ? bounded : "item";
 }
 
@@ -159,6 +163,8 @@ function pushUniqueCapability(list: Capability[], capability: Capability): void 
 }
 
 function roleFromSnapshot(text: string): string[] {
+  assert(typeof text === "string", "role snapshot input must be text");
+  assert(text.length <= 2_000, "role snapshot input must be bounded");
   const roles: string[] = [];
   const pattern = /\b([a-z][a-z0-9_-]{1,20})\s*\/\s*[a-z0-9_-]{1,40}/gi;
   for (const match of text.slice(0, 1_000).matchAll(pattern)) {
@@ -170,6 +176,8 @@ function roleFromSnapshot(text: string): string[] {
 }
 
 function inferFieldType(label: string): Field["type"] {
+  assert(typeof label === "string", "field type label must be text");
+  assert(label.length <= 500, "field type label must be bounded");
   const lower = label.toLowerCase();
   if (lower.includes("email")) return "email";
   if (lower.includes("url") || lower.includes("link")) return "url";
@@ -265,6 +273,7 @@ function buildDomainModel(profile: InvariantProfile): {
   readonly entities: Entity[];
   readonly capabilities: Capability[];
 } {
+  assert(profile.version === 1, "domain model needs a valid profile");
   const entities: Entity[] = [];
   const capabilities: Capability[] = [];
   for (const entity of profile.domainPriors.entities.slice(0, 100)) {
@@ -275,6 +284,8 @@ function buildDomainModel(profile: InvariantProfile): {
       format: field.format ?? null,
       required: field.required,
       unique: field.unique,
+      monotonic: field.monotonic,
+      defaultValue: field.defaultValue ?? null,
       normalization: field.normalization,
       bounds: field.bounds,
       provenance: "profile",
@@ -332,6 +343,7 @@ function inferFormFields(
     readonly label: string }[],
   pageTitle: string,
 ): Entity | null {
+  assert(elements.length <= 500, "form inference needs bounded elements");
   const inputs = elements.filter((element) => {
     const role = element.role.toLowerCase();
     return role.includes("textbox") || role.includes("searchbox") ||
@@ -392,6 +404,7 @@ function addProfileRoles(
   profile: InvariantProfile,
   capabilities: Capability[],
 ): Role[] {
+  assert(profile.version === 1, "profile role derivation needs a valid profile");
   const roles: Role[] = [];
   for (const role of profile.roles.slice(0, 32)) {
     roles.push({
@@ -429,6 +442,7 @@ function addInferredRoles(
   capabilities: Capability[],
   roles: Role[],
 ): void {
+  assert(evidence.snapshot.elements.length <= 500, "inferred roles need bounded evidence");
   const login = LOGIN_CUE.test(
     `${evidence.targetDescription ?? ""}\n${evidence.snapshot.text.slice(0, 2_000)}`,
   );
@@ -595,7 +609,8 @@ function addModelCapabilities(
   operations: readonly Operation[],
   capabilities: Capability[],
 ): void {
-  assert(views.length <= 64 && operations.length <= 200, "capability inputs bounded");
+  assert(views.length <= 64, "view capability inputs bounded");
+  assert(operations.length <= 200, "operation capability inputs bounded");
   for (const operation of operations) {
     pushUniqueCapability(capabilities, createCapability(
       `operation.${operation.kind}`,
@@ -627,33 +642,50 @@ function addModelCapabilities(
 
 function modelStates(views: readonly View[]): State[] {
   assert(views.length <= 64, "state derivation needs bounded views");
+  assert(views.every((view) => view.route.length >= 0), "state routes must exist");
+  const selfCheck = parseExpression("page.ready == true");
   return views.map((view, index) => ({
     id: index === 0 ? "state.initial" : `state.view.${slug(view.id)}`,
     name: view.title,
     route: view.route,
-    selfCheck: null,
+    selfCheck,
     provenance: view.provenance,
   }));
+}
+
+function operationPostcondition(kind: Operation["kind"]): Expression {
+  assert(typeof kind === "string" && kind.length > 0, "operation kind must be present");
+  assert(kind.length <= 40, "operation kind must be bounded");
+  const text = kind === "create" ? "created_id in row_ids" :
+    kind === "update" ? "edit_actual == edit_expected" :
+      kind === "delete" ? "deleted_count == 0" :
+        kind === "submit" ? "duplicate_count <= 1" :
+          kind === "login" ? "unauthenticated_status >= 300" : "page.ready == true";
+  return parseExpression(text);
 }
 
 function modelTransitions(
   operations: readonly Operation[],
   states: readonly State[],
 ): Transition[] {
-  assert(operations.length <= 200 && states.length <= 128, "transition inputs bounded");
+  assert(operations.length <= 200, "transition operations bounded");
+  assert(states.length <= 128, "transition states bounded");
+  const precondition = parseExpression("page.ready == true");
   return operations.map((operation) => ({
     id: `transition.${operation.kind}`,
     description: `${operation.kind} ${operation.label}`,
     fromStateIds: states[0] === undefined ? [] : [states[0].id],
     toStateId: null,
     operationId: operation.id,
-    preconditions: [],
-    postconditions: [],
+    preconditions: [precondition],
+    postconditions: [operationPostcondition(operation.kind)],
     provenance: operation.provenance,
   }));
 }
 
 function symbolType(value: DataValue): Field["type"] {
+  assert(value !== undefined, "symbol value must exist");
+  assert(typeof value !== "function" && typeof value !== "symbol", "symbol value must be data");
   if (typeof value === "number") return "number";
   if (typeof value === "boolean") return "boolean";
   if (Array.isArray(value)) return "collection";
@@ -661,15 +693,42 @@ function symbolType(value: DataValue): Field["type"] {
   return "string";
 }
 
+function profileSymbolNames(profile: InvariantProfile): string[] {
+  assert(profile.version === 1, "symbol names need profile");
+  const names: string[] = [];
+  for (const name of Object.keys(profile.extractors)) {
+    if (names.length >= 256) break;
+    if (!names.includes(name)) names.push(name);
+  }
+  for (const contract of profile.contracts) {
+    for (const name of Object.keys(contract.symbols)) {
+      if (names.length >= 400) break;
+      if (!names.includes(name)) names.push(name);
+    }
+  }
+  assert(names.length <= 400, "profile symbol names bounded");
+  return names;
+}
+
 function modelSymbols(
   symbols: Readonly<Record<string, DataValue>> | undefined,
+  profile?: InvariantProfile,
 ): SoftwareModel["symbols"] {
   const entries = Object.entries(symbols ?? {}).slice(0, 500);
+  const names = new Set(entries.map(([name]) => name));
+  if (profile !== undefined) {
+    for (const name of profileSymbolNames(profile)) {
+      if (entries.length >= 500) break;
+      if (names.has(name)) continue;
+      names.add(name);
+      entries.push([name, null]);
+    }
+  }
   assert(entries.length <= 500, "model symbols bounded");
   return entries.map(([name, value], index) => ({
     id: `symbol.${slug(name)}.${index}`,
     name,
-    type: symbolType(value),
+    type: value === null ? "unknown" as const : symbolType(value),
     unit: null,
     value,
     provenance: "profile" as const,
@@ -681,6 +740,7 @@ function targetProfile(
   evidence: BlackBoxEvidence,
   profile: InvariantProfile,
 ): SoftwareModel["target"] {
+  assert(profile.version === 1, "target profile needs a valid profile");
   assert(evidence.targetId.length > 0 && evidence.targetName.length > 0, "target needs identity");
   return {
     id: evidence.targetId,
@@ -696,6 +756,12 @@ function targetProfile(
       height: viewport.height,
     })),
     observationSources: ["brief", "DOM"],
+    revision: null,
+    base: null,
+    diffLines: 0,
+    featureFlags: { ...profile.environment.featureFlags },
+    seedAssumptions: [...profile.environment.seedAssumptions],
+    resetHooks: [...profile.environment.resetHooks],
   };
 }
 
@@ -733,7 +799,7 @@ export function buildBlackBoxModel(
     roles: roleList,
     views,
     capabilities,
-    symbols: modelSymbols(evidence.snapshot.symbols),
+    symbols: modelSymbols(evidence.snapshot.symbols, profile),
     profile: stamp,
     missingCapabilities: missingCapabilitiesFor(profile, capabilities),
   });
@@ -806,7 +872,52 @@ function sourceClaimCapabilities(claims: readonly SourceClaim[]): Capability[] {
   return capabilities;
 }
 
+function diffClaims(evidence: WhiteBoxEvidence): SourceClaim[] {
+  assert(evidence.diff.length <= 2_000_000, "white-box diff bounded");
+  const lines = evidence.diff.split(/\r?\n/).slice(0, 4_000);
+  const perFile = new Map<string, { added: number; removed: number }>();
+  let current: string | null = null;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      const match = /b\/([^\s]{1,300})$/.exec(line);
+      current = match?.[1] ?? null;
+      if (current !== null && !perFile.has(current) && perFile.size < 16) {
+        perFile.set(current, { added: 0, removed: 0 });
+      }
+      continue;
+    }
+    if (current === null) continue;
+    const counts = perFile.get(current);
+    if (counts === undefined) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) counts.added += 1;
+    if (line.startsWith("-") && !line.startsWith("---")) counts.removed += 1;
+  }
+  const claims: SourceClaim[] = [];
+  for (const [path, counts] of perFile) {
+    if (claims.length >= 16) break;
+    const total = counts.added + counts.removed;
+    if (total === 0) continue;
+    claims.push({
+      id: `diff-${String(claims.length + 1).padStart(2, "0")}`,
+      kind: "diff",
+      subject: path,
+      statement: `Diff changes ${path} (${counts.added} added, ${counts.removed} removed) ` +
+        "must preserve intended runtime behavior.",
+      provenance: "diff",
+      path,
+      entryPath: null,
+      roleId: null,
+      templateId: "differential.base_head",
+      formulaText: null,
+      confidence: "hypothesis",
+    });
+  }
+  assert(claims.length <= 16, "diff claims bounded");
+  return claims;
+}
+
 function normalizeWhiteClaims(evidence: WhiteBoxEvidence): SourceClaim[] {
+  assert(Array.isArray(evidence.claims), "white-box claims must be a list");
   assert(evidence.claims.length <= MAX_SOURCE_CLAIMS, "white-box claims bounded");
   return evidence.claims.slice(0, MAX_SOURCE_CLAIMS).map((claim): SourceClaim => ({
     id: claim.id,
@@ -827,6 +938,7 @@ function normalizeWhiteClaims(evidence: WhiteBoxEvidence): SourceClaim[] {
 }
 
 function changedEntityFor(claims: readonly SourceClaim[]): Entity | null {
+  assert(claims.length <= MAX_SOURCE_CLAIMS, "changed entity claims must be bounded");
   const fields: Field[] = [];
   for (const claim of claims) {
     if (claim.kind !== "field" && claim.kind !== "schema" && claim.kind !== "database") {
@@ -860,7 +972,10 @@ export function buildWhiteBoxModel(
 ): SoftwareModel {
   assert(evidence.changedFiles.length <= 60, "changed files bounded");
   const base = buildBlackBoxModel(evidence.blackBox, profile, stamp);
-  const claims = normalizeWhiteClaims(evidence);
+  const claims = [
+    ...normalizeWhiteClaims(evidence),
+    ...diffClaims(evidence),
+  ].slice(0, MAX_SOURCE_CLAIMS);
   const capabilities = [...base.capabilities];
   for (const capability of sourceClaimCapabilities(claims)) {
     pushUniqueCapability(capabilities, capability);
@@ -870,8 +985,29 @@ export function buildWhiteBoxModel(
     "domain",
     `Changed files: ${evidence.changedFiles.length}`,
     "diff",
-    { details: { files: evidence.changedFiles.length } },
+    {
+      details: {
+        files: evidence.changedFiles.length,
+        lines: evidence.diff.split(/\r?\n/).length,
+      },
+    },
   ));
+  pushUniqueCapability(capabilities, createCapability(
+    "diff.revision",
+    "domain",
+    `Revision ${evidence.revision.slice(0, 80)}`,
+    "diff",
+    { details: { revision: evidence.revision.slice(0, 80) } },
+  ));
+  if (evidence.base !== null && evidence.base.length > 0) {
+    pushUniqueCapability(capabilities, createCapability(
+      "diff.base",
+      "domain",
+      `Base ${evidence.base.slice(0, 80)}`,
+      "diff",
+      { details: { base: evidence.base.slice(0, 80) } },
+    ));
+  }
   const entities = [...base.entities];
   if (!entities.some((entity) => entity.id === "entity.changed")) {
     const changed = changedEntityFor(claims);
@@ -884,7 +1020,13 @@ export function buildWhiteBoxModel(
   ]));
   const model = finalizeSoftwareModel({
     ...base,
-    target: { ...base.target, observationSources },
+    target: {
+      ...base.target,
+      observationSources,
+      revision: evidence.revision.slice(0, 100),
+      base: evidence.base === null ? null : evidence.base.slice(0, 100),
+      diffLines: Math.min(4_000, evidence.diff.split(/\r?\n/).length),
+    },
     entities,
     capabilities,
     missingCapabilities: missingCapabilitiesFor(profile, capabilities),
@@ -909,6 +1051,10 @@ function customTemplatePack(
     legacyOracleTemplate: item.legacyOracleTemplate,
     provenance: item.provenance,
     oracleKind: item.oracleKind,
+    temporalKind: item.temporal ?? null,
+    withinSteps: item.withinSteps ?? null,
+    priority: pack.priority,
+    confirmationPolicy: pack.confirmationPolicy,
     capabilityKinds: [...item.capabilityKinds],
     requiredCapabilities: [...item.requiredCapabilities],
     anyCapabilities: [...item.anyCapabilities],
@@ -962,6 +1108,7 @@ function registryFor(
 
 function templateProbe(template: InvariantTemplate, navigate: string | null): InvariantProbe {
   assert(template.id.length > 0, "template needs id for probe");
+  assert(navigate === null || navigate.length > 0, "template probe navigate must be valid");
   return {
     strategy: template.probe.strategy,
     navigate: navigate ?? template.probe.navigate,
@@ -973,10 +1120,12 @@ function templateProbe(template: InvariantTemplate, navigate: string | null): In
 
 function templateOracle(template: InvariantTemplate, tolerance: number): InvariantOracle {
   assert(template.id.length > 0, "template needs id for oracle");
+  assert(Number.isFinite(tolerance) && tolerance >= 0, "template oracle tolerance must be valid");
   if (template.oracleKind === "detector") {
     const detector = template.id.includes("console") ? "console_error" :
       template.id.includes("page_error") ? "page_error" :
         template.id.includes("http_5xx") ? "http_5xx" :
+          template.id.includes("http_4xx") ? "http_4xx" :
           template.id.includes("request_failure") ? "request_failure" : "any";
     return { kind: "detector", detector, tolerance: null };
   }
@@ -992,16 +1141,78 @@ function templateOracle(template: InvariantTemplate, tolerance: number): Invaria
   return { kind: "legacy", legacyKind: template.legacyOracleTemplate, tolerance };
 }
 
-function temporalForTemplate(templateId: string, predicateExpression: Expression): TemporalFormula {
-  assert(templateId.length > 0, "temporal template needs id");
-  const predicate = temporalPredicate(predicateExpression);
-  if (templateId.endsWith(".within")) return temporalWithin(3, predicate);
-  if (templateId.endsWith(".next")) return temporalNext(predicate);
-  if (templateId.endsWith(".eventually") || templateId.includes("loading_resolves") ||
-    templateId.includes("error_clears")) {
-    return temporalEventually(predicate);
+const DEFAULT_IMPLICATION_CONSEQUENT = "page.ready == true";
+
+function temporalFromOperator(
+  operator: TemporalFormula["kind"],
+  expression: Expression,
+  withinSteps: number | null | undefined,
+): TemporalFormula {
+  assert(operator.length > 0, "temporal operator must exist");
+  assert(expression.kind.length > 0, "temporal expression must exist");
+  if (operator === "implies") {
+    if (expression.kind === "binary" && expression.operator === "implies") {
+      return temporalImplies(
+        temporalPredicate(expression.left),
+        temporalPredicate(expression.right),
+      );
+    }
+    return temporalImplies(
+      temporalPredicate(expression),
+      temporalPredicate(parseExpression(DEFAULT_IMPLICATION_CONSEQUENT)),
+    );
   }
+  const predicate = temporalPredicate(expression);
+  if (operator === "within") return temporalWithin(withinSteps ?? 3, predicate);
+  if (operator === "next") return temporalNext(predicate);
+  if (operator === "eventually") return temporalEventually(predicate);
   return temporalAlways(predicate);
+}
+
+function temporalForTemplate(
+  template: InvariantTemplate,
+  predicateExpression: Expression,
+): TemporalFormula {
+  assert(template.id.length > 0, "temporal template needs id");
+  if (template.temporalKind !== null && template.temporalKind !== undefined) {
+    return temporalFromOperator(template.temporalKind, predicateExpression,
+      template.withinSteps);
+  }
+  if (template.id.endsWith(".implies")) {
+    return temporalFromOperator("implies", predicateExpression, null);
+  }
+  if (template.id.endsWith(".within")) {
+    return temporalFromOperator("within", predicateExpression, template.withinSteps);
+  }
+  if (template.id.endsWith(".next")) {
+    return temporalFromOperator("next", predicateExpression, null);
+  }
+  if (template.id.endsWith(".eventually") || template.id.includes("loading_resolves") ||
+    template.id.includes("error_clears")) {
+    return temporalFromOperator("eventually", predicateExpression, null);
+  }
+  return temporalFromOperator("always", predicateExpression, null);
+}
+
+function templateFormulaState(
+  template: InvariantTemplate,
+  formula: Expression | null,
+  temporal: TemporalFormula | null,
+): { readonly formula: Expression | null; readonly temporal: TemporalFormula | null } {
+  assert(template.id.length > 0, "template formula state needs template");
+  if (formula !== null || temporal !== null) return { formula, temporal };
+  if (template.formulaText === null || template.formulaText === undefined) {
+    if (template.oracleKind !== "temporal") return { formula: null, temporal: null };
+    const parsed = parseExpression("page.ready == true");
+    return { formula: null, temporal: temporalForTemplate(template, parsed) };
+  }
+  const parsed = parseExpression(template.formulaText);
+  if (template.oracleKind === "temporal") {
+    return { formula: null, temporal: temporalForTemplate(template, parsed) };
+  }
+  return template.oracleKind === "expression"
+    ? { formula: parsed, temporal: null }
+    : { formula: null, temporal: null };
 }
 
 function instantiateTemplate(
@@ -1031,17 +1242,11 @@ function instantiateTemplate(
   const confidence = input.confidence ?? defaultConfidenceFor(provenance);
   assert(isProvenanceAdmissible(provenance, "white-box") || provenance === "source" ||
     provenance === "diff" || provenance === "database", "provenance must be known");
-  let formula = input.formula ?? null;
-  let temporal = input.temporal ?? null;
-  if (formula === null && temporal === null && template.formulaText !== null &&
-    template.formulaText !== undefined) {
-    const parsed = parseExpression(template.formulaText);
-    if (template.oracleKind === "temporal") {
-      temporal = temporalForTemplate(template.id, parsed);
-    } else if (template.oracleKind === "expression") {
-      formula = parsed;
-    }
-  }
+  const parsed = templateFormulaState(
+    template,
+    input.formula ?? null,
+    input.temporal ?? null,
+  );
   const invariant = makeInvariant({
     id: input.id,
     title: template.title,
@@ -1049,8 +1254,8 @@ function instantiateTemplate(
     scope: input.scope ?? template.scope,
     statement: input.statement ??
       template.statement.replaceAll("{subject}", input.subject.slice(0, 120)),
-    formula,
-    temporal,
+    formula: parsed.formula,
+    temporal: parsed.temporal,
     appliesWhen: input.appliesWhen,
     provenance,
     confidence,
@@ -1067,7 +1272,12 @@ function instantiateTemplate(
     profileHash: input.profileHash,
     sourceRefs: [...input.sourceRefs],
     symbols: [...input.symbols],
-    tags: [...template.tags],
+    tags: [
+      ...template.tags,
+      `priority:${template.priority ?? 3}`,
+      `confirmation:${template.confirmationPolicy ?? "default"}`,
+      `collation:${input.profile.tolerances.collation}`,
+    ],
   });
   assert(invariant.templateId === template.id, "instantiated invariant keeps template id");
   return invariant;
@@ -1080,6 +1290,7 @@ function applicability(
   responsive: boolean | null,
 ): AppliesWhen {
   assert(template.id.length > 0, "applicability needs template");
+  assert(capabilities.length <= 256 && symbols.length <= 128, "applicability inputs bounded");
   return {
     ...emptyAppliesWhen(),
     allCapabilities: [...new Set([...template.requiredCapabilities, ...capabilities])],
@@ -1102,6 +1313,7 @@ function templateIsEnabled(
   disabledPacks: ReadonlySet<string>,
 ): boolean {
   assert(template.id.length > 0, "template enable check needs template");
+  assert(typeof disabledPacks.has === "function", "disabled packs must be a set");
   return !disabledPacks.has(template.packId);
 }
 
@@ -1149,6 +1361,8 @@ function templateInvariant(
     readonly oracle?: InvariantOracle;
   } = {},
 ): Invariant | null {
+  assert(input.model.version === 1, "template invariant needs a valid model");
+  assert(templateId.length > 0 && subject.length <= 500, "template invariant inputs bounded");
   const registry = registryFor(input);
   const template = registry.get(templateId);
   if (template === undefined) return null;
@@ -1181,57 +1395,122 @@ type InvariantAdder = (templateId: string, subject: string, extra?: {
   readonly formula?: Expression | null;
 }) => void;
 
-function capabilityBaseInvariants(
-  input: DerivationInput,
+function baseInvariantAdder(
   add: InvariantAdder,
-  capabilities: ReadonlySet<string>,
-  firstRoute: string | null,
-): void {
-  assert(input.model.capabilities.length <= 256, "base capability invariants bounded");
-  const withCap = (templateId: string, subject: string, capability: string): void => {
+): (templateId: string, subject: string, capability: string) => void {
+  assert(typeof add === "function", "base invariant adder must be callable");
+  return (templateId, subject, capability) => {
     add(templateId, subject, { capabilities: [capability] });
   };
-  const runtime = capabilities.has("runtime") ? "runtime" : "";
-  if (runtime.length > 0) {
-    withCap("temporal.loading_resolves", "Loading state", runtime);
-    withCap("temporal.error_clears_or_actionable", "Error recovery", runtime);
+}
+
+function runtimeBaseInvariants(
+  capabilities: ReadonlySet<string>,
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(capabilities instanceof Set, "runtime base needs capability set");
+  assert(capabilities.size <= 256, "runtime base capabilities bounded");
+  if (!capabilities.has("runtime")) return;
+  withCap("temporal.always", "Ready state", "runtime");
+  withCap("temporal.eventually", "Progress state", "runtime");
+  withCap("temporal.loading_resolves", "Loading state", "runtime");
+  withCap("temporal.error_clears_or_actionable", "Error recovery", "runtime");
+  withCap("temporal.implies", "Loading to ready", "runtime");
+  if (capabilities.has("control") || capabilities.has("control.submit") ||
+    capabilities.has("operation.submit")) {
+    withCap("temporal.next", "Next interaction state", "runtime");
+    withCap("temporal.within", "Bounded transition state", "runtime");
   }
   if (capabilities.has("form")) {
     withCap("field.required", "Form inputs", "form");
     withCap("field.format", "Form fields", "form");
     withCap("temporal.validation_preserves_input", "Validation input", "form");
   }
-  if (capabilities.has("control.submit")) {
-    withCap("operation.repeated_submit_idempotent", "Repeated form submission", "control.submit");
+}
+
+function operationWriteInvariants(
+  capabilities: ReadonlySet<string>,
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(capabilities instanceof Set, "operation write base needs capability set");
+  assert(capabilities.size <= 256, "operation write capabilities bounded");
+  if (capabilities.has("operation.update")) {
+    withCap("operation.edit_reflects", "Edited record", "operation.update");
+    withCap("operation.inverse_restores", "Inverse update", "operation.update");
+    withCap("operation.stale_record_rejected", "Stale update", "operation.update");
+  }
+  if (capabilities.has("operation.delete")) {
+    withCap("operation.delete_disappears", "Deleted record", "operation.delete");
+    withCap("operation.inverse_restores", "Inverse delete", "operation.delete");
+    withCap("operation.stale_record_rejected", "Stale delete", "operation.delete");
+  }
+  if (capabilities.has("operation.read")) {
+    withCap("operation.read_matches_write", "Read after write", "operation.read");
   }
   if (capabilities.has("operation.create")) {
     withCap("operation.create_appears", "Created record", "operation.create");
   }
-  if (capabilities.has("operation.update")) {
-    withCap("operation.edit_reflects", "Edited record", "operation.update");
-  }
-  if (capabilities.has("operation.delete")) {
-    withCap("operation.delete_disappears", "Deleted record", "operation.delete");
-  }
-  if (capabilities.has("operation.submit")) {
-    withCap("operation.repeated_submit_idempotent", "Submit", "operation.submit");
-  }
   if (capabilities.has("operation.login")) {
     withCap("role_security.protected_route_auth", "Login boundary", "operation.login");
   }
-  const linkCapability = input.model.capabilities.find((item) =>
+}
+
+function operationBaseInvariants(
+  capabilities: ReadonlySet<string>,
+  model: DerivationInput["model"],
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(model.version === 1, "operation base needs model");
+  assert(capabilities instanceof Set, "operation base needs capability set");
+  operationWriteInvariants(capabilities, withCap);
+  if (capabilities.has("control.submit")) {
+    withCap("operation.repeated_submit_idempotent", "Repeated submission", "control.submit");
+    withCap("operation.stale_dialog_handled", "Stale dialog", "control.submit");
+  }
+  if (capabilities.has("operation.submit")) {
+    withCap("operation.repeated_submit_idempotent", "Submit", "operation.submit");
+    withCap("operation.stale_dialog_handled", "Submit dialog", "operation.submit");
+  }
+  const linkCapability = model.capabilities.find((item) =>
     item.id === "control.link" || item.id.startsWith("control.link.")
   )?.id ?? "";
   if (linkCapability.length > 0) {
     withCap("operation.navigation_ok", "Visible navigation", linkCapability);
   }
-  if (capabilities.has("query")) {
-    withCap("collection.count_equals_rows", "List count and rows", "query");
-    withCap("collection.filter_subset", "Filtered results", "query");
-    withCap("collection.reload_stability", "Query state reload", "query");
-    withCap("metamorphic.filtering", "Query filter relation", "query");
-    withCap("metamorphic.pagination", "Query pagination relation", "query");
-  }
+}
+
+function queryBaseInvariants(
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(typeof withCap === "function", "query base needs adder");
+  const entries: readonly (readonly [string, string])[] = [
+    ["collection.count_equals_rows", "List count and rows"],
+    ["collection.membership", "Collection membership"],
+    ["collection.exclusion", "Collection exclusion"],
+    ["collection.uniqueness", "Row uniqueness"],
+    ["collection.ordering", "Result ordering"],
+    ["collection.filter_subset", "Filtered results"],
+    ["collection.conjunction_narrowing", "Conjunction narrowing"],
+    ["collection.sort_permutation", "Sort permutation"],
+    ["collection.pagination_partition", "Pagination partition"],
+    ["collection.page_size_limits", "Page size bounds"],
+    ["collection.reload_stability", "Query state reload"],
+    ["metamorphic.filtering", "Query filter relation"],
+    ["metamorphic.pagination", "Query pagination relation"],
+    ["differential.list_detail", "List detail parity"],
+    ["differential.summary_count_rows", "Summary count rows"],
+  ];
+  for (const [templateId, subject] of entries) withCap(templateId, subject, "query");
+  assert(entries.length <= 16, "query base entries bounded");
+}
+
+function domainBaseInvariants(
+  capabilities: ReadonlySet<string>,
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(capabilities instanceof Set, "domain base needs capability set");
+  assert(capabilities.size <= 256, "domain base capabilities bounded");
+  if (capabilities.has("query")) queryBaseInvariants(withCap);
   if (capabilities.has("api")) {
     withCap("differential.api_render", "API and rendered state", "api");
     withCap("metamorphic.api_ui_agreement", "API and UI agreement", "api");
@@ -1242,11 +1521,60 @@ function capabilityBaseInvariants(
     withCap("visual_layout.essential_text_not_clipped", "Essential text", "responsive");
     withCap("visual_layout.responsive_property", "Responsive layout", "responsive");
   }
-  const roleCapability = input.model.capabilities.find((item) => item.kind === "role")?.id ?? "";
-  if (roleCapability.length > 0) {
-    withCap("role_security.protected_route_auth", "Protected routes", roleCapability);
-    withCap("role_security.role_visibility", "Role-specific controls", roleCapability);
+  const controlCapability = [...capabilities].find((id) =>
+    id === "control" || id.startsWith("control.")
+  ) ?? "";
+  if (controlCapability.length > 0) {
+    withCap("visual_layout.accessible_role_label", "Accessible controls", controlCapability);
   }
+}
+
+function roleBaseInvariants(
+  model: DerivationInput["model"],
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(model.version === 1, "role base needs model");
+  const roleCapabilities = model.capabilities
+    .filter((item) => item.kind === "role")
+    .map((item) => item.id)
+    .slice(0, 8);
+  for (const roleCapability of roleCapabilities) {
+    const label = roleCapability.slice(0, 80);
+    withCap("role_security.protected_route_auth", `Protected routes ${label}`, roleCapability);
+    withCap("role_security.role_visibility", `Role controls ${label}`, roleCapability);
+    withCap("role_security.operation_permission", `Role operations ${label}`, roleCapability);
+    withCap("role_security.direct_url_boundary", `Direct URL ${label}`, roleCapability);
+    withCap("role_security.cross_tenant_boundary", `Tenant boundary ${label}`, roleCapability);
+    withCap("metamorphic.role_difference", `Role difference ${label}`, roleCapability);
+    withCap("differential.role_difference", `Role differential ${label}`, roleCapability);
+  }
+  assert(roleCapabilities.length <= 8, "role base capability subset bounded");
+}
+
+function diffBaseInvariants(
+  capabilities: ReadonlySet<string>,
+  withCap: (templateId: string, subject: string, capability: string) => void,
+): void {
+  assert(capabilities instanceof Set, "diff base needs capability set");
+  assert(capabilities.size <= 256, "diff base capabilities bounded");
+  if (!capabilities.has("diff.changed")) return;
+  withCap("differential.base_head", "Base and head behavior", "diff.changed");
+  withCap("differential.source_path", "Changed control-flow paths", "diff.changed");
+}
+
+function capabilityBaseInvariants(
+  input: DerivationInput,
+  add: InvariantAdder,
+  capabilities: ReadonlySet<string>,
+  firstRoute: string | null,
+): void {
+  assert(input.model.capabilities.length <= 256, "base capability invariants bounded");
+  const withCap = baseInvariantAdder(add);
+  runtimeBaseInvariants(capabilities, withCap);
+  operationBaseInvariants(capabilities, input.model, withCap);
+  domainBaseInvariants(capabilities, withCap);
+  roleBaseInvariants(input.model, withCap);
+  if (input.arm === "white-box") diffBaseInvariants(capabilities, withCap);
   assert(firstRoute === null || firstRoute.length > 0, "first route must be valid");
 }
 
@@ -1269,10 +1597,12 @@ function metamorphicInvariants(
   assert(output.length <= 130, "metamorphic output bounded after append");
 }
 
-function fieldDrivenInvariants(input: DerivationInput, output: Invariant[]): void {
+function fieldModelInvariants(input: DerivationInput, output: Invariant[]): void {
+  assert(input.model.version === 1, "field invariants need a valid model");
+  assert(output.length <= 230, "field invariant output must stay bounded");
   for (const entity of input.model.entities) {
     for (const field of entity.fields) {
-      if (output.length >= 150) break;
+      if (output.length >= 200) return;
       const subject = `${entity.name} ${field.name}`.trim();
       const caps = [`capability.field.${field.id}`];
       const addField = (templateId: string): void => {
@@ -1282,32 +1612,51 @@ function fieldDrivenInvariants(input: DerivationInput, output: Invariant[]): voi
       addField("field.equality");
       if (field.required) addField("field.required");
       if (field.unique) addField("field.uniqueness");
-      if (field.type === "email" || field.type === "url" || field.type === "date") {
-        addField("field.format");
+      if (field.type === "enum") {
+        addField("field.domain");
+        addField("field.finite_set");
       }
-      if (field.bounds.min !== null || field.bounds.max !== null ||
-        field.bounds.minLength !== null || field.bounds.maxLength !== null) {
+      if (field.format !== null || field.type === "email" || field.type === "url" ||
+        field.type === "date") addField("field.format");
+      if (field.defaultValue !== null) addField("field.default");
+      if (field.normalization.length > 0) addField("field.normalization");
+      if (field.monotonic) addField("field.monotonicity");
+      const numeric = field.type === "number" || field.type === "integer" ||
+        field.type === "money";
+      const hasRange = field.bounds.min !== null || field.bounds.max !== null;
+      if (hasRange || field.bounds.minLength !== null || field.bounds.maxLength !== null ||
+        field.bounds.pattern !== null) {
         addField("field.bounds");
+        if (numeric && hasRange) addField("field.range");
       }
     }
   }
-  assert(output.length <= 180, "field invariants bounded");
+}
+
+function fieldDrivenInvariants(input: DerivationInput, output: Invariant[]): void {
+  assert(input.model.version === 1, "field invariants need a model");
+  fieldModelInvariants(input, output);
+  assert(output.length <= 230, "field invariants bounded");
 }
 
 function customTemplateInvariants(input: DerivationInput, output: Invariant[]): void {
   const registry = registryFor(input);
   const builtinIds = new Set(BUILTIN_TEMPLATES.map((template) => template.id));
-  const capabilities = new Set(input.model.capabilities.map((capability) => capability.id));
+  const capabilities = input.model.capabilities;
   const firstRoute = input.model.views[0]?.route ?? null;
   for (const template of registry.values()) {
-    if (output.length >= 160 || builtinIds.has(template.id)) continue;
+    if (output.length >= 220 || builtinIds.has(template.id)) continue;
     const config = input.profile.templatePacks.find((pack) => pack.id === template.packId);
     if (config !== undefined && !config.enabled) continue;
-    if (template.requiredCapabilities.some((capability) => !capabilities.has(capability))) {
+    if (template.requiredCapabilities.some((capability) =>
+      !capabilities.some((item) => capabilitySatisfies(item, capability))
+    )) {
       continue;
     }
     if (template.anyCapabilities.length > 0 &&
-      !template.anyCapabilities.some((capability) => capabilities.has(capability))) {
+      !template.anyCapabilities.some((capability) =>
+        capabilities.some((item) => capabilitySatisfies(item, capability))
+      )) {
       continue;
     }
     const formula = template.formulaText === null || template.formulaText === undefined
@@ -1327,7 +1676,7 @@ function customTemplateInvariants(input: DerivationInput, output: Invariant[]): 
     });
     if (invariant !== null) output.push(invariant);
   }
-  assert(output.length <= 170, "custom template invariants bounded");
+  assert(output.length <= 230, "custom template invariants bounded");
 }
 
 function capabilityDrivenInvariants(input: DerivationInput): Invariant[] {
@@ -1336,7 +1685,7 @@ function capabilityDrivenInvariants(input: DerivationInput): Invariant[] {
   const capabilities = new Set(input.model.capabilities.map((item) => item.id));
   const firstRoute = input.model.views[0]?.route ?? null;
   const add: InvariantAdder = (templateId, subject, extra) => {
-    if (output.length >= 120) return;
+    if (output.length >= 180) return;
     const invariant = templateInvariant(input, templateId, subject, {
       navigate: firstRoute,
       capabilities: extra?.capabilities,
@@ -1348,7 +1697,7 @@ function capabilityDrivenInvariants(input: DerivationInput): Invariant[] {
   metamorphicInvariants(input, output, firstRoute);
   fieldDrivenInvariants(input, output);
   customTemplateInvariants(input, output);
-  assert(output.length <= 180, "capability invariants bounded");
+  assert(output.length <= 240, "capability invariants bounded");
   return output;
 }
 
@@ -1412,25 +1761,27 @@ function parseTemporalForContract(contract: ProfileContract): {
     return { formula: null, temporal: null };
   }
   const parsedExpression = parseExpression(contract.statement);
-  const expression = contract.oracle.compare === "boolean_false"
-    ? { kind: "unary" as const, operator: "not" as const, operand: parsedExpression }
-    : parsedExpression;
   const operator = contract.temporal;
   if (operator === null || operator === undefined) {
+    const expression = contract.oracle.compare === "boolean_false"
+      ? { kind: "unary" as const, operator: "not" as const, operand: parsedExpression }
+      : parsedExpression;
     return { formula: expression, temporal: null };
   }
-  const predicate = temporalPredicate(expression);
-  let temporal: TemporalFormula;
-  if (operator === "always") temporal = temporalAlways(predicate);
-  else if (operator === "eventually") temporal = temporalEventually(predicate);
-  else if (operator === "next") temporal = temporalNext(predicate);
-  else temporal = temporalWithin(contract.withinSteps ?? 3, predicate);
+  const comparable = contract.oracle.compare === "boolean_false"
+    ? { kind: "unary" as const, operator: "not" as const, operand: parsedExpression }
+    : parsedExpression;
+  const source = operator === "implies" && contract.oracle.compare === "boolean_true"
+    ? parsedExpression
+    : comparable;
+  const temporal = temporalFromOperator(operator, source, contract.withinSteps);
   assert(temporal.kind === operator, "contract temporal operator must match");
   return { formula: null, temporal };
 }
 
 function contractOracle(contract: ProfileContract, rounding: number): InvariantOracle {
   assert(contract.id.length > 0, "contract oracle needs contract id");
+  assert(Number.isFinite(rounding) && rounding >= 0, "contract rounding tolerance valid");
   const oracle = contract.oracle;
   if (oracle.kind === "detector") {
     return {
@@ -1466,6 +1817,7 @@ function contractOracle(contract: ProfileContract, rounding: number): InvariantO
 
 function contractAppliesWhen(contract: ProfileContract): AppliesWhen {
   assert(contract.id.length > 0, "contract applicability needs id");
+  assert(Array.isArray(contract.capabilities), "contract capabilities must be a list");
   const alias = contract.applies_when;
   const all = [...contract.capabilities, ...(alias?.capabilities ?? [])];
   if (contract.capability !== null && contract.capability !== undefined) {
@@ -1494,6 +1846,7 @@ function contractAppliesWhen(contract: ProfileContract): AppliesWhen {
 
 function contractProbe(contract: ProfileContract): InvariantProbe {
   assert(contract.id.length > 0, "contract probe needs id");
+  assert(contract.probe.actions.length <= 32, "contract probe actions bounded");
   const actions = contract.probe.actions.map((action) => probeAction(action.kind, {
     target: action.target ?? null,
     value: action.value ?? null,
@@ -1548,7 +1901,12 @@ function profileContractInvariants(
     profileHash: input.profileHash,
     sourceRefs: [`contract:${contract.id}`],
     symbols: Object.keys(contract.symbols).slice(0, MAX_CONTRACT_SYMBOLS),
-    tags: ["contract", "custom", `severity:${contract.severity}`],
+    tags: [
+      "contract",
+      "custom",
+      `severity:${contract.severity}`,
+      `collation:${input.profile.tolerances.collation}`,
+    ],
   });
   assert(invariant.id.length > 0, "contract invariant needs id");
   return invariant;
@@ -1651,7 +2009,9 @@ function sourceClaimInvariants(input: DerivationInput): Invariant[] {
 }
 
 function templateForKind(kind: SourceClaim["kind"]): InvariantTemplate | undefined {
+  assert(typeof kind === "string" && kind.length > 0, "source claim kind must exist");
   const registry = templateRegistry();
+  assert(registry.size >= BUILTIN_TEMPLATES.length, "template kind map needs built-ins");
   if (kind === "field") return registry.get("field.equality");
   if (kind === "schema") return registry.get("metamorphic.api_ui_agreement");
   if (kind === "role") return registry.get("role_security.operation_permission");
@@ -1773,6 +2133,7 @@ export function contractExtractors(
   contract: ProfileContract,
 ): Readonly<Record<string, SymbolExtractor>> {
   assert(contract.id.length > 0, "contract needs id");
+  assert(Object.keys(contract.symbols).length <= MAX_CONTRACT_SYMBOLS, "contract symbols bounded");
   return contract.symbols;
 }
 

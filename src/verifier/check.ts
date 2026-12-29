@@ -628,6 +628,8 @@ function refereeOptionsFor(
     faultPlan: input.faultPlan,
     proxyUrl,
     timeoutMs: input.timeoutMs,
+    shrink: input.invariantBinding.config.explorationPolicy.shrink,
+    reproductionRetries: input.invariantBinding.config.explorationPolicy.retry,
     signal: new AbortController().signal,
   };
   assert(options.mode === "verified", "check referee runs in verified mode");

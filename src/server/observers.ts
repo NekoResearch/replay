@@ -165,36 +165,67 @@ function pageAriaGeometryRunner(input: PageExtractionInput): Record<string, unkn
   const output: Record<string, unknown> = {};
   const coerce = (type: string, raw: unknown, node?: Element | null): unknown => {
     if (type === "boolean" && node instanceof HTMLInputElement) return node.checked;
-    const text = raw === null || raw === undefined ? "" : String(raw).trim();
+    const text = (raw === null || raw === undefined ? "" : String(raw)).trim().slice(0, 2_000);
     if (type === "number" || type === "integer" || type === "money") {
       const value = Number(text.replace(/[^0-9eE+.-]/g, ""));
       return Number.isFinite(value) ? value : undefined;
     }
-    if (type === "boolean") return text.toLowerCase() === "true";
-    return text;
+    return type === "boolean" ? text.toLowerCase() === "true" : text;
+  };
+  const implicitRole = (node: Element): string => {
+    const explicit = (node.getAttribute("role") ?? "").trim();
+    if (explicit.length > 0) return explicit;
+    const tag = node.tagName.toLowerCase();
+    const roles: Record<string, string> = {
+      button: "button", summary: "button", select: "combobox", textarea: "textbox",
+      nav: "navigation", main: "main", form: "form", table: "table",
+    };
+    const known = roles[tag];
+    if (known !== undefined) return known;
+    if (tag === "a") return node.hasAttribute("href") ? "link" : "";
+    if (tag === "img") return node.hasAttribute("alt") ? "img" : "";
+    if (tag !== "input") return "";
+    const type = (node.getAttribute("type") ?? "text").toLowerCase();
+    if (type === "checkbox" || type === "radio") return type;
+    return type === "submit" || type === "button" || type === "reset" ? "button" : "textbox";
+  };
+  const accessibleLabel = (node: Element): string => {
+    const aria = (node.getAttribute("aria-label") ?? "").trim();
+    if (aria.length > 0) return aria;
+    const labelledBy = (node.getAttribute("aria-labelledby") ?? "").trim();
+    if (labelledBy.length > 0) {
+      const label = labelledBy.split(/\s+/).slice(0, 4)
+        .map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim();
+      if (label.length > 0) return label;
+    }
+    const fallback = ["title", "placeholder"]
+      .map((attribute) => (node.getAttribute(attribute) ?? "").trim())
+      .find((value) => value.length > 0);
+    return fallback ?? (node.textContent ?? "").trim();
+  };
+  const geometry = (ex: PageExtractionInput["specs"][number]["extractor"]): unknown => {
+    const rect = document.querySelector(ex.selector ?? "")?.getBoundingClientRect();
+    return rect === undefined ? undefined
+      : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   };
   for (const spec of input.specs) {
     const ex = spec.extractor;
     if (ex.from === "geometry") {
-      const node = document.querySelector(ex.selector ?? "");
-      if (node === null) continue;
-      const rect = node.getBoundingClientRect();
-      output[spec.name] = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      const rect = geometry(ex);
+      if (rect !== undefined) output[spec.name] = rect;
       continue;
     }
     if (ex.from !== "aria") continue;
-    const nodes = Array.from(document.querySelectorAll("[role], [aria-label]")).slice(0, 500);
+    const selector = "[role], [aria-label], [aria-labelledby], button, a, input, select, " +
+      "textarea, img, nav, main, form, table";
+    const nodes = Array.from(document.querySelectorAll(selector)).slice(0, 500);
     const node = nodes.find((candidate) =>
-      (ex.role === undefined || ex.role === null ||
-        candidate.getAttribute("role") === ex.role) &&
+      (ex.role === undefined || ex.role === null || implicitRole(candidate) === ex.role) &&
       (ex.label === undefined || ex.label === null ||
-        (candidate.getAttribute("aria-label") ?? candidate.textContent ?? "").includes(ex.label))
+        accessibleLabel(candidate).includes(ex.label))
     );
     if (node === undefined) continue;
-    const attribute = ex.attribute;
-    const raw = attribute === null || attribute === undefined
-      ? node.textContent
-      : node.getAttribute(attribute);
+    const raw = ex.attribute == null ? node.textContent : node.getAttribute(ex.attribute);
     const value = coerce(ex.type, raw, node);
     if (value !== undefined) output[spec.name] = value;
   }
@@ -205,7 +236,8 @@ function pageDomRunner(input: PageExtractionInput): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   const coerce = (type: string, raw: unknown, node?: Element | null): unknown => {
     if (type === "boolean" && node instanceof HTMLInputElement) return node.checked;
-    const text = raw === null || raw === undefined ? "" : String(raw).trim();
+    const text = (raw === null || raw === undefined ? "" : String(raw)).trim()
+      .slice(0, 2_000);
     if (type === "number" || type === "integer" || type === "money") {
       const value = Number(text.replace(/[^0-9eE+.-]/g, ""));
       return Number.isFinite(value) ? value : undefined;
@@ -219,7 +251,7 @@ function pageDomRunner(input: PageExtractionInput): Record<string, unknown> {
     const nodes = Array.from(document.querySelectorAll(ex.selector)).slice(0, 500);
     if (nodes.length === 0) continue;
     const nodeValue = (node: Element): unknown => {
-      const names = Object.keys(ex.fields ?? {});
+      const names = Object.keys(ex.fields ?? {}).slice(0, 16);
       if (names.length === 0) {
         const attribute = ex.attribute;
         const raw = attribute === null || attribute === undefined

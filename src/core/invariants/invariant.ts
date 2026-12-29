@@ -84,6 +84,7 @@ export const DETECTOR_KIND_NAMES = [
   "page_error",
   "console_error",
   "http_5xx",
+  "http_4xx",
   "request_failure",
 ] as const;
 export type InvariantDetectorKind = (typeof DETECTOR_KIND_NAMES)[number];

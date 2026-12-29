@@ -149,6 +149,7 @@ function assertProvenance(provenance: string): InvariantProvenance {
 }
 
 export function provenancePolicy(provenance: InvariantProvenance): ProvenancePolicy {
+  assert(provenance.length > 0, "provenance must not be empty");
   const checked = assertProvenance(provenance);
   const policy = PROVENANCE_POLICIES[checked];
   assert(policy !== undefined, "provenance policy must exist");
@@ -160,6 +161,7 @@ export function isProvenanceAdmissible(
   provenance: InvariantProvenance,
   arm: DiscoveryArm,
 ): boolean {
+  assert(provenance.length > 0, "provenance must not be empty");
   assert(arm === "black-box" || arm === "white-box", "arm must be declared");
   const policy = provenancePolicy(provenance);
   return arm === "black-box" ? policy.blackBox : policy.whiteBox;
@@ -167,23 +169,32 @@ export function isProvenanceAdmissible(
 
 export function armVisibilityFor(provenance: InvariantProvenance): ArmScope {
   const policy = provenancePolicy(provenance);
+  assert(policy !== undefined, "visibility policy must exist");
   assert(policy.defaultVisibility === "both" || policy.defaultVisibility === "white-box",
     "visibility must be supported");
   return policy.defaultVisibility;
 }
 
 export function defaultConfidenceFor(provenance: InvariantProvenance): InvariantConfidence {
-  const confidence = provenancePolicy(provenance).defaultConfidence;
+  const policy = provenancePolicy(provenance);
+  assert(policy !== undefined, "default confidence policy must exist");
+  const confidence = policy.defaultConfidence;
   assert(confidence.length > 0, "default confidence must exist");
   return confidence;
 }
 
 export function isTraceOnly(provenance: InvariantProvenance): boolean {
-  return provenancePolicy(provenance).traceOnly;
+  assert(provenance.length > 0, "trace-only provenance must not be empty");
+  const policy = provenancePolicy(provenance);
+  assert(policy !== undefined, "trace-only policy must exist");
+  return policy.traceOnly;
 }
 
 export function isSourceDerived(provenance: InvariantProvenance): boolean {
-  return provenancePolicy(provenance).sourceDerived;
+  assert(provenance.length > 0, "source-derived provenance must not be empty");
+  const policy = provenancePolicy(provenance);
+  assert(policy !== undefined, "source-derived policy must exist");
+  return policy.sourceDerived;
 }
 
 export function invariantVisibleToArm(
@@ -191,6 +202,7 @@ export function invariantVisibleToArm(
   arm: DiscoveryArm,
 ): boolean {
   assert(invariant.id.length > 0, "invariant visibility needs id");
+  assert(invariant.armVisibility.length > 0, "invariant visibility needs arm scope");
   assert(arm === "black-box" || arm === "white-box", "invariant visibility needs arm");
   if (invariant.armVisibility === "both") {
     return isProvenanceAdmissible(invariant.provenance, arm);
@@ -255,6 +267,14 @@ export function findingPolicyForInvariant(
       allowed: true,
       requiresFreshConfirmation: true,
       reason: "falsified invariant requires fresh confirmation",
+    };
+  }
+  const confirmation = invariant.tags.find((tag) => tag.startsWith("confirmation:"));
+  if (confirmation === "confirmation:strict" || confirmation === "confirmation:fresh-only") {
+    return {
+      allowed: true,
+      requiresFreshConfirmation: true,
+      reason: "profile template pack requires fresh deterministic confirmation",
     };
   }
   const policy = provenancePolicy(invariant.provenance);

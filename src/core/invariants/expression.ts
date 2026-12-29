@@ -82,6 +82,7 @@ export interface ExpressionContext {
   readonly symbols: Readonly<Record<string, DataValue>>;
   readonly bindings?: Readonly<Record<string, DataValue>>;
   readonly tolerance?: number | null;
+  readonly collation?: string | null;
 }
 
 export interface ExpressionEvaluation {
@@ -151,18 +152,25 @@ const OPERATORS: Readonly<Record<string, OperatorInfo>> = {
 };
 
 function isDigit(char: string): boolean {
+  assert(typeof char === "string", "digit input must be text");
+  assert(char.length <= 2, "digit input must be bounded");
   return char >= "0" && char <= "9";
 }
 
 function isIdentStart(char: string): boolean {
+  assert(typeof char === "string", "identifier start must be text");
+  assert(char.length <= 2, "identifier start must be bounded");
   return (char >= "a" && char <= "z") || (char >= "A" && char <= "Z") || char === "_";
 }
 
 function isIdentPart(char: string): boolean {
+  assert(typeof char === "string", "identifier part must be text");
+  assert(char.length <= 2, "identifier part must be bounded");
   return isIdentStart(char) || isDigit(char);
 }
 
 function tokenizeNumber(input: string, start: number): { token: Token; next: number } {
+  assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "number token input must be bounded");
   assert(start >= 0 && start < input.length, "number token start must be inside input");
   let index = start;
   let dots = 0;
@@ -190,6 +198,7 @@ function tokenizeNumber(input: string, start: number): { token: Token; next: num
 }
 
 function tokenizeString(input: string, start: number): { token: Token; next: number } {
+  assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "string token input must be bounded");
   assert(start >= 0 && start < input.length, "string token start must be inside input");
   const quote = input[start] ?? "";
   let index = start + 1;
@@ -219,6 +228,7 @@ function tokenizeString(input: string, start: number): { token: Token; next: num
 }
 
 function tokenizeSymbol(input: string, start: number): { token: Token; next: number } {
+  assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "symbol token input must be bounded");
   assert(start >= 0 && start < input.length, "symbol token start must be inside input");
   let index = start;
   while (index < input.length) {
@@ -240,6 +250,7 @@ function tokenizeSymbol(input: string, start: number): { token: Token; next: num
 
 export function tokenizeExpression(input: string): readonly Token[] {
   assert(typeof input === "string", "expression input must be a string");
+  assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "expression input must be bounded");
   if (input.length === 0 || input.length > EXPRESSION_STRING_CHARS_MAX) {
     throw new ExpressionError(`expression must be 1 to ${EXPRESSION_STRING_CHARS_MAX} characters`);
   }
@@ -306,6 +317,7 @@ export function tokenizeExpression(input: string): readonly Token[] {
 }
 
 function normalizeTokens(tokens: readonly Token[]): Token[] {
+  assert(Array.isArray(tokens), "token normalization needs token array");
   assert(tokens.length > 0, "token normalization needs tokens");
   const output: Token[] = [];
   let index = 0;
@@ -350,6 +362,8 @@ function normalizeTokens(tokens: readonly Token[]): Token[] {
 }
 
 function isOperandEnd(token: Token): boolean {
+  assert(token !== null && token.kind.length > 0, "operand token must be valid");
+  assert(token.text.length >= 0, "operand token text must exist");
   return token.kind === "number" || token.kind === "string" || token.kind === "symbol" ||
     token.kind === "rparen";
 }
@@ -358,6 +372,7 @@ function popOperator(
   output: RpnToken[],
   operators: Array<OperatorInfo | ParseFrame>,
 ): void {
+  assert(Array.isArray(output), "operator output must be an array");
   assert(operators.length > 0, "operator stack must not be empty");
   const entry = operators.pop();
   if (entry === undefined || "kind" in entry) {
@@ -383,6 +398,7 @@ function reduceForOperator(
   operators: Array<OperatorInfo | ParseFrame>,
   incoming: OperatorInfo,
 ): void {
+  assert(incoming.precedence >= 0, "incoming operator precedence must exist");
   assert(operators.length >= 0, "operator stack must exist");
   while (operators.length > 0) {
     const top = operators[operators.length - 1];
@@ -401,6 +417,8 @@ function reduceForOperator(
 }
 
 function markTopFrame(operators: Array<OperatorInfo | ParseFrame>): void {
+  assert(Array.isArray(operators), "operator stack must be an array");
+  assert(operators.length <= 512, "operator stack must stay bounded");
   const top = operators[operators.length - 1];
   if (top !== undefined && "kind" in top) {
     top.hasValue = true;
@@ -412,6 +430,8 @@ function emitValue(
   operators: Array<OperatorInfo | ParseFrame>,
   token: RpnToken,
 ): void {
+  assert(Array.isArray(output), "RPN output must be an array");
+  assert(token.kind.length > 0, "emitted token must be valid");
   output.push(token);
   markTopFrame(operators);
 }
@@ -452,6 +472,7 @@ function handleComma(
   output: RpnToken[],
   operators: Array<OperatorInfo | ParseFrame>,
 ): void {
+  assert(Array.isArray(operators), "comma handling needs operator stack");
   assert(output.length >= 0, "RPN output must exist");
   while (operators.length > 0) {
     const top = operators[operators.length - 1];
@@ -502,6 +523,7 @@ function operatorForRpn(
   previous: Token | null,
 ): OperatorInfo {
   assert(token.kind === "operator", "operator helper needs operator token");
+  assert(token.text.length > 0, "operator token text must not be empty");
   const base = OPERATORS[token.text];
   if (base === undefined) throw new ExpressionError(`unknown operator: ${token.text}`);
   if (expectOperand) {
@@ -711,6 +733,7 @@ export function parseExpression(input: string): Expression {
 }
 
 export function temporalPredicate(expression: Expression): TemporalFormula {
+  assert(expression !== null, "temporal predicate expression must exist");
   validateExpression(expression);
   const formula: TemporalFormula = { kind: "predicate", expression };
   assert(formula.kind === "predicate", "predicate formula must be predicate kind");
@@ -719,16 +742,19 @@ export function temporalPredicate(expression: Expression): TemporalFormula {
 
 export function temporalAlways(operand: TemporalFormula): TemporalFormula {
   assert(operand !== null, "temporal operand must exist");
+  assert(operand.kind.length > 0, "temporal operand must be typed");
   return { kind: "always", operand };
 }
 
 export function temporalEventually(operand: TemporalFormula): TemporalFormula {
   assert(operand !== null, "temporal operand must exist");
+  assert(operand.kind.length > 0, "temporal operand must be typed");
   return { kind: "eventually", operand };
 }
 
 export function temporalNext(operand: TemporalFormula): TemporalFormula {
   assert(operand !== null, "temporal operand must exist");
+  assert(operand.kind.length > 0, "temporal operand must be typed");
   return { kind: "next", operand };
 }
 
@@ -737,6 +763,7 @@ export function temporalWithin(steps: number, operand: TemporalFormula): Tempora
     throw new ExpressionError("within steps must be a bounded positive integer");
   }
   assert(operand !== null, "temporal operand must exist");
+  assert(steps >= 1 && steps <= TEMPORAL_TRACE_LENGTH_MAX, "within steps bounded");
   return { kind: "within", steps, operand };
 }
 
@@ -745,6 +772,7 @@ export function temporalImplies(
   consequent: TemporalFormula,
 ): TemporalFormula {
   assert(antecedent !== null && consequent !== null, "temporal implication needs both sides");
+  assert(antecedent.kind.length > 0 && consequent.kind.length > 0, "implication typed");
   return { kind: "implies", antecedent, consequent };
 }
 
@@ -784,28 +812,74 @@ class EvaluationFailure extends Error {
 }
 
 function fail(message: string): never {
+  assert(typeof message === "string", "failure message must be text");
+  assert(message.length > 0, "failure message must not be empty");
   throw new EvaluationFailure(message);
 }
 
 function dataValue(value: InternalValue): DataValue {
+  assert(value !== null && value.kind.length > 0, "internal value must be valid");
+  assert(typeof value === "object", "internal value must be an object");
   if (value.kind !== "data") fail("lambda value cannot be used as data");
   return value.value;
 }
 
 function isRecordValue(value: DataValue): value is { readonly [key: string]: DataValue } {
+  assert(typeof value !== "function", "record check rejects functions");
+  assert(typeof value !== "symbol", "record check rejects symbols");
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function valueEqual(left: DataValue, right: DataValue): boolean {
+function collationNormalize(text: string, collation: string | null | undefined): string {
+  assert(typeof text === "string", "collation text must be a string");
+  assert(text.length <= 200_000, "collation text must be bounded");
+  if (collation === "case-insensitive") return text.toLowerCase();
+  if (collation === "trimmed") return text.trim();
+  return text;
+}
+
+function compareCollated(
+  left: string,
+  right: string,
+  collation: string | null | undefined,
+): number {
+  assert(typeof left === "string" && typeof right === "string", "collation values must be text");
+  assert(left.length <= 200_000 && right.length <= 200_000, "collation values bounded");
+  if (collation === "case-insensitive") {
+    return left.toLowerCase().localeCompare(right.toLowerCase());
+  }
+  if (collation === "numeric") {
+    return left.localeCompare(right, undefined, { numeric: true });
+  }
+  if (collation === "trimmed") {
+    return left.trim().localeCompare(right.trim());
+  }
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function valueEqual(
+  left: DataValue,
+  right: DataValue,
+  collation?: string | null,
+): boolean {
+  assert(left !== undefined && right !== undefined, "value equality inputs must exist");
+  assert(collation === undefined || collation === null || collation.length > 0,
+    "collation option must be valid");
   if (typeof left === "number" && typeof right === "number") {
     const tolerance = 1e-9;
     return Math.abs(left - right) <= tolerance;
+  }
+  if (typeof left === "string" && typeof right === "string") {
+    return collationNormalize(left, collation) === collationNormalize(right, collation);
   }
   if (typeof left === "object" && left !== null) {
     const leftText = JSON.stringify(left);
     const rightText = JSON.stringify(right);
     if (leftText.length > 100_000 || rightText.length > 100_000) {
       fail("comparison values are too large");
+    }
+    if (collation === "case-insensitive") {
+      return leftText.toLowerCase() === rightText.toLowerCase();
     }
     return leftText === rightText;
   }
@@ -855,7 +929,9 @@ function compareOrdered(
   operator: BinaryOperator,
   left: DataValue,
   right: DataValue,
+  collation?: string | null,
 ): boolean {
+  assert(left !== undefined && right !== undefined, "ordered comparison needs operands");
   assert(operator.length > 0, "comparison operator must exist");
   if (typeof left === "number" && typeof right === "number") {
     if (operator === "lt") return left < right;
@@ -865,10 +941,11 @@ function compareOrdered(
     fail("unsupported numeric comparison");
   }
   if (typeof left === "string" && typeof right === "string") {
-    if (operator === "lt") return left < right;
-    if (operator === "lte") return left <= right;
-    if (operator === "gt") return left > right;
-    if (operator === "gte") return left >= right;
+    const compared = compareCollated(left, right, collation);
+    if (operator === "lt") return compared < 0;
+    if (operator === "lte") return compared <= 0;
+    if (operator === "gt") return compared > 0;
+    if (operator === "gte") return compared >= 0;
     fail("unsupported string comparison");
   }
   fail(`cannot order ${typeof left} and ${typeof right}`);
@@ -879,6 +956,7 @@ function numericOperands(
   left: DataValue,
   right: DataValue,
 ): { readonly left: number; readonly right: number } {
+  assert(left !== undefined && right !== undefined, "numeric operands must exist");
   assert(operator.length > 0, "arithmetic operator must exist");
   if (typeof left !== "number" || typeof right !== "number") {
     fail(`operator ${operator} requires numbers`);
@@ -892,8 +970,11 @@ function binaryOperation(
   leftValue: DataValue,
   rightValue: DataValue,
   tolerance: number | null,
+  collation?: string | null,
 ): DataValue {
   assert(operator.length > 0, "binary operator must be valid");
+  assert(tolerance === null || (Number.isFinite(tolerance) && tolerance >= 0),
+    "binary tolerance must be valid");
   if (operator === "or") {
     if (typeof leftValue !== "boolean" || typeof rightValue !== "boolean") {
       fail("logical or requires booleans");
@@ -917,17 +998,17 @@ function binaryOperation(
     if (tolerance !== null && typeof leftValue === "number" && typeof rightValue === "number") {
       equal = Math.abs(leftValue - rightValue) <= tolerance;
     } else {
-      equal = valueEqual(leftValue, rightValue);
+      equal = valueEqual(leftValue, rightValue, collation);
     }
     return operator === "eq" ? equal : !equal;
   }
   if (operator === "in" || operator === "not_in") {
     if (!Array.isArray(rightValue)) fail("membership requires an array");
-    const found = rightValue.some((item) => valueEqual(item, leftValue));
+    const found = rightValue.some((item) => valueEqual(item, leftValue, collation));
     return operator === "in" ? found : !found;
   }
   if (operator === "lt" || operator === "lte" || operator === "gt" || operator === "gte") {
-    return compareOrdered(operator, leftValue, rightValue);
+    return compareOrdered(operator, leftValue, rightValue, collation);
   }
   const numbers = numericOperands(operator, leftValue, rightValue);
   if (operator === "add") return numbers.left + numbers.right;
@@ -945,6 +1026,7 @@ function binaryOperation(
 }
 
 function unaryOperation(operator: UnaryOperator, value: DataValue): DataValue {
+  assert(value !== undefined, "unary operand must exist");
   assert(operator.length > 0, "unary operator must exist");
   if (operator === "not") {
     if (typeof value !== "boolean") fail("logical not requires a boolean");
@@ -955,25 +1037,31 @@ function unaryOperation(operator: UnaryOperator, value: DataValue): DataValue {
 }
 
 function numericArg(value: DataValue): number {
+  assert(value !== undefined, "numeric argument must exist");
   if (typeof value !== "number" || !Number.isFinite(value)) fail("function needs a finite number");
   assert(Number.isFinite(value), "numeric argument must be finite");
   return value;
 }
 
 function stringArg(value: DataValue): string {
+  assert(typeof value !== "function" && typeof value !== "symbol", "string input must be data");
   if (typeof value !== "string") fail("function needs a string");
+  assert(value.length <= 200_000, "string argument must be bounded");
   return value;
 }
 
 const COLLECTION_MAX = 500;
 
 function collectionArg(value: DataValue): readonly DataValue[] {
+  assert(typeof value !== "function" && typeof value !== "symbol", "collection input valid");
   if (!Array.isArray(value)) fail("function needs an array");
   if (value.length > COLLECTION_MAX) fail("collection is too large");
+  assert(value.length <= COLLECTION_MAX, "collection argument must be bounded");
   return value;
 }
 
 function fieldValue(item: DataValue, field: string): DataValue {
+  assert(item !== undefined, "field lookup item must exist");
   assert(field.length > 0, "field name must not be empty");
   const segments = field.split(".");
   let current: DataValue = item;
@@ -991,6 +1079,7 @@ function lambdaItems(
   minCount: number,
 ): { readonly collection: readonly DataValue[]; readonly lambda: Extract<Expression,
   { readonly kind: "lambda" }> | null; readonly tail: readonly DataValue[] } {
+  assert(Array.isArray(args), "function arguments must be an array");
   assert(minCount >= 1, "function needs at least one argument");
   const first = args[0];
   if (first === undefined) fail("function missing arguments");
@@ -1010,6 +1099,7 @@ function invokeNumericFunction(
   name: string,
   args: readonly InternalValue[],
 ): DataValue | null {
+  assert(Array.isArray(args), "numeric function arguments must be an array");
   assert(name.length > 0, "numeric function needs a name");
   if (name === "len" || name === "length") {
     const value = args[0];
@@ -1057,6 +1147,7 @@ function invokeNumericFunction(
 }
 
 function collectionKey(item: DataValue, tail: readonly DataValue[]): DataValue {
+  assert(item !== undefined, "collection key item must exist");
   assert(Array.isArray(tail), "collection key tail must be an array");
   return tail.length === 0 ? item : fieldValue(item, stringArg(tail[0] ?? null));
 }
@@ -1064,7 +1155,9 @@ function collectionKey(item: DataValue, tail: readonly DataValue[]): DataValue {
 function invokeCollectionScalar(
   name: string,
   args: readonly InternalValue[],
+  collation: string | null,
 ): DataValue | null {
+  assert(Array.isArray(args), "collection function arguments must be an array");
   assert(name.length > 0, "collection function needs a name");
   if (name === "contains" || name === "includes") {
     const container = dataValue(args[0] ?? { kind: "data", value: null });
@@ -1072,7 +1165,7 @@ function invokeCollectionScalar(
     if (typeof container === "string") return container.includes(stringArg(needle));
     if (Array.isArray(container)) {
       if (container.length > COLLECTION_MAX) fail("collection is too large");
-      return container.some((item) => valueEqual(item, needle));
+      return container.some((item) => valueEqual(item, needle, collation));
     }
     fail("contains needs a string or array");
   }
@@ -1081,7 +1174,7 @@ function invokeCollectionScalar(
     const seen: DataValue[] = [];
     for (const item of collected.collection) {
       const key = collectionKey(item, collected.tail);
-      if (seen.some((entry) => valueEqual(entry, key))) return false;
+      if (seen.some((entry) => valueEqual(entry, key, collation))) return false;
       seen.push(key);
     }
     return true;
@@ -1096,8 +1189,8 @@ function invokeCollectionScalar(
       if (previousItem === undefined || currentItem === undefined) continue;
       const left = collectionKey(previousItem, collected.tail);
       const right = collectionKey(currentItem, collected.tail);
-      const ordered = direction === "asc" ? compareOrdered("lte", left, right)
-        : compareOrdered("gte", left, right);
+      const ordered = direction === "asc" ? compareOrdered("lte", left, right, collation)
+        : compareOrdered("gte", left, right, collation);
       if (!ordered) return false;
     }
     return true;
@@ -1113,9 +1206,9 @@ function invokeCollectionScalar(
     const left = collectionArg(dataValue(args[0] ?? { kind: "data", value: null }));
     const right = collectionArg(dataValue(args[1] ?? { kind: "data", value: null }));
     if (name === "subset") {
-      return left.every((item) => right.some((entry) => valueEqual(item, entry)));
+      return left.every((item) => right.some((entry) => valueEqual(item, entry, collation)));
     }
-    return left.every((item) => !right.some((entry) => valueEqual(item, entry)));
+    return left.every((item) => !right.some((entry) => valueEqual(item, entry, collation)));
   }
   return null;
 }
@@ -1124,6 +1217,7 @@ function invokeStringFunction(
   name: string,
   args: readonly InternalValue[],
 ): DataValue | null {
+  assert(Array.isArray(args), "string function arguments must be an array");
   assert(name.length > 0, "string function needs a name");
   if (name === "lower" || name === "upper" || name === "trim") {
     const text = stringArg(dataValue(args[0] ?? { kind: "data", value: null }));
@@ -1137,6 +1231,7 @@ function invokeStringFunction(
     if (name === "starts_with") return text.startsWith(pattern);
     if (name === "ends_with") return text.endsWith(pattern);
     if (pattern.length > 200) fail("regular expression is too long");
+    if (text.length > 100_000) fail("regular expression input is too large");
     let expression: RegExp;
     try {
       expression = new RegExp(pattern);
@@ -1152,7 +1247,12 @@ function invokeStringFunction(
   return null;
 }
 
-function invokePureFunction(name: string, args: readonly InternalValue[]): DataValue {
+function invokePureFunction(
+  name: string,
+  args: readonly InternalValue[],
+  collation: string | null,
+): DataValue {
+  assert(Array.isArray(args), "pure function arguments must be an array");
   assert(name.length > 0, "function name must not be empty");
   if (name === "count" && (args.length <= 1 || args[1]?.kind !== "lambda")) {
     const value = args[0];
@@ -1164,7 +1264,7 @@ function invokePureFunction(name: string, args: readonly InternalValue[]): DataV
   }
   const numeric = invokeNumericFunction(name, args);
   if (numeric !== null) return numeric;
-  const collection = invokeCollectionScalar(name, args);
+  const collection = invokeCollectionScalar(name, args, collation);
   if (collection !== null) return collection;
   const text = invokeStringFunction(name, args);
   if (text !== null) return text;
@@ -1178,6 +1278,7 @@ function startFold(
   context: ExpressionContext,
   tasks: EvalTask[],
 ): void {
+  assert(collection.length <= COLLECTION_MAX, "fold collection must be bounded");
   assert(name.length > 0, "fold needs a function name");
   if (collection.length > 500) fail("collection is too large");
   const initial: DataValue = name === "sum" ? 0 : name === "all" ? true : 0;
@@ -1199,6 +1300,8 @@ function invokeCollectionFunction(
   context: ExpressionContext,
   tasks: EvalTask[],
 ): boolean {
+  assert(name.length > 0, "collection function needs a name");
+  assert(collection.length <= COLLECTION_MAX, "collection function input bounded");
   const foldName = name === "count" ? "filter_count" : name;
   if (foldName === "all" || foldName === "any" || foldName === "sum" ||
       foldName === "map_count" || foldName === "filter_count") {
@@ -1209,6 +1312,8 @@ function invokeCollectionFunction(
 }
 
 function isKeyFoldFunction(name: string): boolean {
+  assert(typeof name === "string", "key fold function name must be text");
+  assert(name.length > 0, "key fold function name must not be empty");
   return name === "unique" || name === "distinct" || name === "sorted" ||
     name === "sorted_by";
 }
@@ -1221,6 +1326,7 @@ function startKeyFold(
   context: ExpressionContext,
   tasks: EvalTask[],
 ): void {
+  assert(lambda.kind === "lambda", "key fold lambda must be typed");
   assert(isKeyFoldFunction(name), "key fold needs collection key function");
   if (collection.length > COLLECTION_MAX) fail("collection is too large");
   if (name.startsWith("sorted") && direction !== "asc" && direction !== "desc") {
@@ -1243,6 +1349,7 @@ function handleKeyFold(
   task: Extract<EvalTask, { readonly kind: "keyFold" }>,
   tasks: EvalTask[],
 ): void {
+  assert(task.items.length <= COLLECTION_MAX, "key fold items must be bounded");
   assert(task.index >= 0 && task.index <= task.items.length, "key fold index bounded");
   if (task.index >= task.items.length) {
     tasks.push({
@@ -1274,6 +1381,7 @@ function handleKeyFoldAfter(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(task.items.length <= COLLECTION_MAX, "key fold items must be bounded");
   assert(task.nextIndex >= 1, "key fold next index must advance");
   const produced = values.pop();
   if (produced === undefined) fail("key fold produced no value");
@@ -1281,7 +1389,7 @@ function handleKeyFoldAfter(
   let nextSeen = task.seen;
   let nextPrevious = task.previous;
   if (task.name === "unique" || task.name === "distinct") {
-    if (task.seen.some((entry) => valueEqual(entry, key))) {
+    if (task.seen.some((entry) => valueEqual(entry, key, task.context.collation))) {
       tasks.push({
         kind: "eval",
         node: { kind: "literal", value: false },
@@ -1294,8 +1402,8 @@ function handleKeyFoldAfter(
   } else {
     if (task.previous !== null) {
       const ordered = task.direction === "asc"
-        ? compareOrdered("lte", task.previous, key)
-        : compareOrdered("gte", task.previous, key);
+        ? compareOrdered("lte", task.previous, key, task.context.collation)
+        : compareOrdered("gte", task.previous, key, task.context.collation);
       if (!ordered) {
         tasks.push({
           kind: "eval",
@@ -1325,6 +1433,7 @@ function handleInvoke(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(Array.isArray(tasks), "invoke needs task stack");
   assert(task.name.length > 0, "invoke needs a function name");
   if (values.length < task.count) fail("function argument stack underflow");
   const args = values.splice(values.length - task.count, task.count);
@@ -1346,13 +1455,17 @@ function handleInvoke(
     }
     fail(`function ${task.name} does not accept a lambda`);
   }
-  values.push({ kind: "data", value: invokePureFunction(task.name, args) });
+  values.push({
+    kind: "data",
+    value: invokePureFunction(task.name, args, task.context.collation ?? null),
+  });
 }
 
 function handleFold(
   task: Extract<EvalTask, { readonly kind: "fold" }>,
   tasks: EvalTask[],
 ): void {
+  assert(task.items.length <= COLLECTION_MAX, "fold items must be bounded");
   assert(task.index >= 0 && task.index <= task.items.length, "fold index must be bounded");
   if (task.index >= task.items.length) {
     tasks.push({
@@ -1386,6 +1499,7 @@ function handleFoldAfter(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(task.items.length <= COLLECTION_MAX, "fold items must be bounded");
   assert(task.nextIndex >= 1, "fold next index must advance");
   const produced = values.pop();
   if (produced === undefined) fail("fold produced no value");
@@ -1422,6 +1536,7 @@ function handleEval(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(Array.isArray(values), "eval value stack must exist");
   assert(task.node !== null, "eval node must exist");
   const node = task.node;
   if (node.kind === "literal") {
@@ -1468,6 +1583,8 @@ function runExpression(
   expression: Expression,
   context: ExpressionContext,
 ): InternalValue {
+  assert(context.symbols !== null && typeof context.symbols === "object",
+    "evaluation context needs symbols");
   assert(expression !== null, "evaluation needs an expression");
   const values: InternalValue[] = [];
   const tasks: EvalTask[] = [{ kind: "eval", node: expression, context }];
@@ -1492,6 +1609,7 @@ function runExpression(
         dataValue(left),
         dataValue(right),
         context.tolerance ?? null,
+        context.collation ?? null,
       );
       values.push({ kind: "data", value: result });
     } else if (task.kind === "invoke") {
@@ -1560,6 +1678,7 @@ export function evaluatePredicate(
 export interface TemporalObservation {
   readonly symbols: Readonly<Record<string, DataValue>>;
   readonly tolerance?: number | null;
+  readonly collation?: string | null;
   readonly stateId?: string | null;
 }
 
@@ -1574,6 +1693,7 @@ interface TemporalFrame {
 }
 
 function combineTruth(left: EvaluationStatus, right: EvaluationStatus): EvaluationStatus {
+  assert(typeof left === "string" && typeof right === "string", "truth values must be text");
   assert(left.length > 0 && right.length > 0, "truth values must exist");
   if (left === "unverifiable" || right === "unverifiable") return "unverifiable";
   if (left === "false" || right === "false") return "false";
@@ -1584,6 +1704,7 @@ function predicateAt(
   formula: TemporalFormula,
   observation: TemporalObservation | undefined,
 ): { readonly status: EvaluationStatus; readonly reason: string } {
+  assert(formula !== null, "predicate evaluator needs a formula");
   assert(formula.kind === "predicate", "predicate evaluator needs predicate formula");
   if (observation === undefined) {
     return { status: "unverifiable", reason: "temporal observation is missing" };
@@ -1591,6 +1712,7 @@ function predicateAt(
   const result = evaluatePredicate(formula.expression, {
     symbols: observation.symbols,
     tolerance: observation.tolerance ?? null,
+    collation: observation.collation ?? null,
   });
   return { status: result.status, reason: result.reason };
 }
@@ -1599,6 +1721,7 @@ function evaluateTemporalAlways(
   formula: Extract<TemporalFormula, { readonly kind: "always" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(Array.isArray(observations), "always helper needs observations");
   assert(formula.kind === "always", "always helper needs always formula");
   let unverifiableIndex: number | null = null;
   for (let index = 0; index < observations.length; index += 1) {
@@ -1624,6 +1747,7 @@ function evaluateTemporalEventually(
   formula: Extract<TemporalFormula, { readonly kind: "eventually" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(Array.isArray(observations), "eventually helper needs observations");
   assert(formula.kind === "eventually", "eventually helper needs eventually formula");
   let sawUnverifiable = false;
   for (let index = 0; index < observations.length; index += 1) {
@@ -1651,6 +1775,7 @@ function evaluateTemporalNext(
   formula: Extract<TemporalFormula, { readonly kind: "next" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(Array.isArray(observations), "next helper needs observations");
   assert(formula.kind === "next", "next helper needs next formula");
   if (observations.length < 2) {
     return {
@@ -1668,20 +1793,23 @@ function evaluateTemporalWithin(
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
   assert(formula.kind === "within", "within helper needs within formula");
+  assert(formula.steps >= 1, "within window must be positive");
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "within trace must be bounded");
+  const limit = Math.min(observations.length, formula.steps + 1);
+  let sawUnverifiable = false;
+  for (let index = 0; index < limit; index += 1) {
+    const result = predicateAt(formula.operand, observations[index]);
+    if (result.status === "true") {
+      return { status: "true", reason: "within predicate held", failedIndex: null };
+    }
+    if (result.status === "unverifiable") sawUnverifiable = true;
+  }
   if (observations.length < formula.steps + 1) {
     return {
       status: "unverifiable",
       reason: "within window is incomplete",
       failedIndex: null,
     };
-  }
-  let sawUnverifiable = false;
-  for (let index = 1; index <= formula.steps; index += 1) {
-    const result = predicateAt(formula.operand, observations[index]);
-    if (result.status === "true") {
-      return { status: "true", reason: "within predicate held", failedIndex: null };
-    }
-    if (result.status === "unverifiable") sawUnverifiable = true;
   }
   if (sawUnverifiable) {
     return {

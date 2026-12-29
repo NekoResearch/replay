@@ -19,6 +19,7 @@ export const DETECTOR_KINDS = [
   "page_error",
   "console_error",
   "http_5xx",
+  "http_4xx",
   "request_failure",
 ] as const;
 export type DetectorKind = (typeof DETECTOR_KINDS)[number];
@@ -178,6 +179,7 @@ export interface BrowserDetectors {
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
   readonly httpErrors: readonly string[];
+  readonly http4xxErrors?: readonly string[];
   readonly requestFailures: readonly string[];
   readonly layoutIssues?: readonly string[];
 }
@@ -187,6 +189,7 @@ export function emptyDetectors(): BrowserDetectors {
     consoleErrors: [],
     pageErrors: [],
     httpErrors: [],
+    http4xxErrors: [],
     requestFailures: [],
     layoutIssues: [],
   };
@@ -197,6 +200,7 @@ export function detectorIssueCount(detectors: BrowserDetectors): number {
     detectors.consoleErrors.length +
     detectors.pageErrors.length +
     detectors.httpErrors.length +
+    (detectors.http4xxErrors?.length ?? 0) +
     detectors.requestFailures.length
   );
 }
@@ -215,6 +219,9 @@ export function detectorIssuesFor(
   if (kind === "http_5xx") {
     return detectors.httpErrors;
   }
+  if (kind === "http_4xx") {
+    return detectors.http4xxErrors ?? [];
+  }
   if (kind === "request_failure") {
     return detectors.requestFailures;
   }
@@ -222,6 +229,7 @@ export function detectorIssuesFor(
     ...detectors.pageErrors,
     ...detectors.consoleErrors,
     ...detectors.httpErrors,
+    ...(detectors.http4xxErrors ?? []),
     ...detectors.requestFailures,
   ];
 }

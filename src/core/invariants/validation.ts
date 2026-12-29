@@ -12,7 +12,12 @@ import {
   type InvariantConfidence,
   type InvariantValidationResult,
 } from "./invariant.ts";
-import type { SoftwareModel, SymbolObservation } from "./model.ts";
+import {
+  capabilitySatisfies,
+  type Capability,
+  type SoftwareModel,
+  type SymbolObservation,
+} from "./model.ts";
 import {
   defaultConfidenceFor,
   findingPolicyForInvariant,
@@ -28,29 +33,64 @@ export interface ValidationContext {
   readonly observations?: readonly SymbolObservation[];
 }
 
-function capabilitySet(model: SoftwareModel): ReadonlySet<string> {
+function invariantCollation(invariant: Invariant): string | null {
+  assert(invariant.id.length > 0, "collation lookup needs invariant");
+  for (const tag of invariant.tags.slice(0, 32)) {
+    if (tag.startsWith("collation:")) return tag.slice("collation:".length) || null;
+  }
+  return null;
+}
+
+function modelCapabilities(model: SoftwareModel): readonly Capability[] {
   assert(model.version === 1, "capability set needs model");
-  const set = new Set(model.capabilities.map((capability) => capability.id));
-  assert(set.size === model.capabilities.length, "capability ids must be unique");
-  return set;
+  const ids = new Set(model.capabilities.map((capability) => capability.id));
+  assert(ids.size === model.capabilities.length, "capability ids must be unique");
+  return model.capabilities;
+}
+
+function availableSymbolSet(
+  model: SoftwareModel,
+  observations: readonly SymbolObservation[],
+): ReadonlySet<string> {
+  assert(model.version === 1, "symbol set needs model");
+  const names = new Set(model.symbols.map((symbol) => symbol.name));
+  for (const observation of observations.slice(0, 8)) {
+    for (const name of Object.keys(observation.symbols)) names.add(name);
+  }
+  assert(names.size <= 1_000, "available symbol names bounded");
+  return names;
+}
+
+function hasCapability(
+  capabilities: readonly Capability[],
+  required: string,
+): boolean {
+  assert(required.length > 0, "required capability must not be empty");
+  return capabilities.some((capability) => capabilitySatisfies(capability, required));
 }
 
 function applicabilityReason(
   invariant: Invariant,
-  capabilities: ReadonlySet<string>,
+  capabilities: readonly Capability[],
+  availableSymbols: ReadonlySet<string>,
 ): string | null {
   assert(invariant.id.length > 0, "applicability check needs invariant");
+  assert(capabilities.length <= 256, "applicability capability list must be bounded");
   for (const required of invariant.appliesWhen.allCapabilities) {
-    if (!capabilities.has(required)) return `missing capability ${required}`;
+    if (!hasCapability(capabilities, required)) return `missing capability ${required}`;
+  }
+  for (const required of invariant.appliesWhen.requiredSymbols) {
+    if (!availableSymbols.has(required)) return `missing required symbol ${required}`;
   }
   if (invariant.appliesWhen.anyCapabilities.length > 0 &&
-    !invariant.appliesWhen.anyCapabilities.some((id) => capabilities.has(id))) {
+    !invariant.appliesWhen.anyCapabilities.some((id) => hasCapability(capabilities, id))) {
     return "no matching any-capability";
   }
   for (const forbidden of invariant.appliesWhen.noneCapabilities) {
-    if (capabilities.has(forbidden)) return `excluded capability ${forbidden}`;
+    if (hasCapability(capabilities, forbidden)) return `excluded capability ${forbidden}`;
   }
-  if (invariant.appliesWhen.responsive === true && !capabilities.has("responsive")) {
+  if (invariant.appliesWhen.responsive === true &&
+    !hasCapability(capabilities, "responsive")) {
     return "responsive capability is absent";
   }
   return null;
@@ -125,6 +165,7 @@ function validateAgainstObservations(
     const result = evaluatePredicate(invariant.formula, {
       symbols: last.symbols,
       tolerance: invariant.oracle.tolerance,
+      collation: invariantCollation(invariant),
     });
     if (result.status === "true") {
       return invariantWithStatus(invariant, "held", clampConfidence(invariant));
@@ -139,6 +180,7 @@ function validateAgainstObservations(
       observations.map((observation) => ({
         symbols: observation.symbols,
         tolerance: invariant.oracle.tolerance,
+        collation: invariantCollation(invariant),
         stateId: observation.stateId,
       })));
     if (result.status === "true") {
@@ -157,8 +199,9 @@ export function validateInvariants(
 ): InvariantValidationResult {
   assert(candidates.length <= 512, "candidate invariant list must be bounded");
   assert(context.model.version === 1, "validation context needs model");
-  const capabilities = capabilitySet(context.model);
+  const capabilities = modelCapabilities(context.model);
   const observations = (context.observations ?? []).slice(0, 500);
+  const availableSymbols = availableSymbolSet(context.model, observations);
   const acceptedCandidates: Invariant[] = [];
   const rejected: Array<{ readonly id: string; readonly reason: string }> = [];
   const skipped: Array<{ readonly id: string; readonly reason: string }> = [];
@@ -179,7 +222,7 @@ export function validateInvariants(
       rejected.push({ id: candidate.id, reason: gate.reason });
       continue;
     }
-    const reason = applicabilityReason(candidate, capabilities);
+    const reason = applicabilityReason(candidate, capabilities, availableSymbols);
     if (reason !== null) {
       skipped.push({ id: candidate.id, reason });
       continue;
@@ -193,12 +236,12 @@ export function validateInvariants(
   }
   const crossed = crossValidate(acceptedCandidates);
   for (const invariant of crossed.accepted) {
-    if (invariant.validationStatus === "falsified") {
+    if (invariant.validationStatus === "falsified" && isTraceOnly(invariant.provenance)) {
       rejected.push({ id: invariant.id, reason: "contradicted by observed values" });
     }
   }
   const accepted = crossed.accepted.filter((invariant) =>
-    invariant.validationStatus !== "falsified"
+    invariant.validationStatus !== "falsified" || !isTraceOnly(invariant.provenance)
   );
   assert(accepted.length <= candidates.length, "accepted invariants cannot exceed input");
   assert(rejected.length + skipped.length + accepted.length <= candidates.length * 2,
@@ -206,95 +249,95 @@ export function validateInvariants(
   return { accepted, rejected: [...rejected, ...crossed.rejected], skipped };
 }
 
-export function evaluateInvariantSet(
-  invariants: readonly Invariant[],
-  observations: readonly SymbolObservation[],
-): readonly {
+export interface InvariantSetEvaluation {
   readonly invariant: Invariant;
   readonly status: "held" | "falsified" | "unverifiable";
   readonly reason: string;
-}[] {
-  assert(invariants.length <= 512, "invariant set must be bounded");
-  const boundedObservations = observations.slice(0, 500);
-  const output: Array<{
-    readonly invariant: Invariant;
-    readonly status: "held" | "falsified" | "unverifiable";
-    readonly reason: string;
-  }> = [];
-  for (const invariant of invariants) {
-    if (!invariantIsExecutable(invariant)) {
-      output.push({ invariant, status: "unverifiable", reason: "no executable predicate" });
-      continue;
-    }
-    if (invariant.formula !== null) {
-      const last = boundedObservations[boundedObservations.length - 1];
-      if (last === undefined) {
-        output.push({ invariant, status: "unverifiable", reason: "no observation available" });
-        continue;
-      }
-      const evaluated = evaluatePredicate(invariant.formula, {
-        symbols: last.symbols,
-        tolerance: invariant.oracle.tolerance,
-      });
-      const status = evaluated.status === "unverifiable"
-        ? "unverifiable"
-        : evaluated.status === "true" ? "held" : "falsified";
-      output.push({ invariant, status, reason: evaluated.reason });
-      continue;
-    }
-    if (invariant.temporal !== null) {
-      const evaluated = evaluateTemporalFormula(invariant.temporal,
-        boundedObservations.map((observation) => ({
-          symbols: observation.symbols,
-          tolerance: invariant.oracle.tolerance,
-          stateId: observation.stateId,
-        })));
-      const status = evaluated.status === "unverifiable"
-        ? "unverifiable"
-        : evaluated.status === "true" ? "held" : "falsified";
-      output.push({ invariant, status, reason: evaluated.reason });
-      continue;
-    }
-    if (invariant.oracle.kind === "detector") {
-      const last = boundedObservations[boundedObservations.length - 1];
-      if (last === undefined) {
-        output.push({ invariant, status: "unverifiable", reason: "no observation available" });
-        continue;
-      }
-      const detector = invariant.oracle.detector;
-      const matched = detector === "any"
-        ? last.detectorKinds.length > 0
-        : last.detectorKinds.includes(detector);
-      output.push({
-        invariant,
-        status: matched ? "falsified" : "held",
-        reason: matched ? `detector ${detector} observed` : "detector clean",
-      });
-      continue;
-    }
-    if (invariant.oracle.kind === "layout_issue") {
-      const last = boundedObservations[boundedObservations.length - 1];
-      if (last === undefined) {
-        output.push({ invariant, status: "unverifiable", reason: "no observation available" });
-        continue;
-      }
-      const warning = invariant.oracle.warning;
-      const warningMatched = warning === null
-        ? last.layoutWarnings.length > 0
-        : last.layoutWarnings.some((item) => item.includes(warning));
-      output.push({
-        invariant,
-        status: warningMatched ? "falsified" : "held",
-        reason: warningMatched ? "layout warning observed" : "layout clean",
-      });
-      continue;
-    }
-    output.push({
-      invariant,
-      status: "unverifiable",
-      reason: "legacy oracle requires runtime execution",
-    });
+}
+
+function statusFromTemporal(status: string): "held" | "falsified" | "unverifiable" {
+  assert(status.length > 0, "temporal status must exist");
+  if (status === "unverifiable") return "unverifiable";
+  return status === "true" ? "held" : "falsified";
+}
+
+function evaluateSetObservation(
+  invariant: Invariant,
+  observations: readonly SymbolObservation[],
+): InvariantSetEvaluation {
+  assert(invariant.id.length > 0, "set evaluation needs invariant id");
+  if (!invariantIsExecutable(invariant)) {
+    return { invariant, status: "unverifiable", reason: "no executable predicate" };
   }
+  const last = observations[observations.length - 1];
+  if (invariant.formula !== null) {
+    if (last === undefined) {
+      return { invariant, status: "unverifiable", reason: "no observation available" };
+    }
+    const evaluated = evaluatePredicate(invariant.formula, {
+      symbols: last.symbols,
+      tolerance: invariant.oracle.tolerance,
+      collation: invariantCollation(invariant),
+    });
+    return {
+      invariant,
+      status: statusFromTemporal(evaluated.status),
+      reason: evaluated.reason,
+    };
+  }
+  if (invariant.temporal !== null) {
+    const evaluated = evaluateTemporalFormula(invariant.temporal,
+      observations.map((observation) => ({
+        symbols: observation.symbols,
+        tolerance: invariant.oracle.tolerance,
+        collation: invariantCollation(invariant),
+        stateId: observation.stateId,
+      })));
+    return {
+      invariant,
+      status: statusFromTemporal(evaluated.status),
+      reason: evaluated.reason,
+    };
+  }
+  if (last === undefined) {
+    return { invariant, status: "unverifiable", reason: "no observation available" };
+  }
+  if (invariant.oracle.kind === "detector") {
+    const detector = invariant.oracle.detector;
+    const matched = detector === "any"
+      ? last.detectorKinds.length > 0
+      : last.detectorKinds.includes(detector);
+    return {
+      invariant,
+      status: matched ? "falsified" : "held",
+      reason: matched ? `detector ${detector} observed` : "detector clean",
+    };
+  }
+  if (invariant.oracle.kind === "layout_issue") {
+    const warning = invariant.oracle.warning;
+    const warningMatched = warning === null
+      ? last.layoutWarnings.length > 0
+      : last.layoutWarnings.some((item) => item.includes(warning));
+    return {
+      invariant,
+      status: warningMatched ? "falsified" : "held",
+      reason: warningMatched ? "layout warning observed" : "layout clean",
+    };
+  }
+  return { invariant, status: "unverifiable", reason: "legacy oracle requires runtime execution" };
+}
+
+export function evaluateInvariantSet(
+  invariants: readonly Invariant[],
+  observations: readonly SymbolObservation[],
+): readonly InvariantSetEvaluation[] {
+  assert(invariants.length <= 512, "invariant set must be bounded");
+  assert(observations.length <= 500, "invariant set observations must be bounded");
+  const boundedObservations = observations.slice(0, 500);
+  const output = invariants.map((invariant) =>
+    evaluateSetObservation(invariant, boundedObservations)
+  );
+  assert(output.length === invariants.length, "invariant set evaluation must cover all inputs");
   return output;
 }
 
@@ -302,6 +345,7 @@ export function validateObservationValues(
   observations: readonly SymbolObservation[],
 ): readonly SymbolObservation[] {
   assert(Array.isArray(observations), "observation validation needs array");
+  assert(observations.length <= 100_000, "observation validation input bounded");
   const checked = observations.slice(0, 500).map((observation) => {
     validateObservationSymbols(observation);
     return observation;
@@ -312,6 +356,7 @@ export function validateObservationValues(
 
 export function symbolValueCount(symbols: Readonly<Record<string, DataValue>>): number {
   assert(typeof symbols === "object" && symbols !== null, "symbol map must be an object");
+  assert(!Array.isArray(symbols), "symbol map must not be an array");
   const count = Object.keys(symbols).length;
   assert(count <= 500, "symbol map must stay bounded");
   return count;

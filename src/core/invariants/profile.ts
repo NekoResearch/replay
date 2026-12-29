@@ -54,6 +54,9 @@ const ALLOWED_SECRET_KEYS = new Set([
   "username_env",
   "credential_envs",
   "tokens",
+  "passwordEnv",
+  "usernameEnv",
+  "credentialEnvs",
 ]);
 const FIELD_TYPES = [
   "string", "number", "integer", "money", "boolean", "date", "datetime", "url", "email",
@@ -64,10 +67,13 @@ const EXTRACTOR_SOURCES = [
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
+  assert(typeof value !== "function", "record check rejects functions");
+  assert(typeof value !== "symbol", "record check rejects symbols");
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function assertNoSecrets(value: unknown, path: string): void {
+  assert(path.length > 0, "secret scan path must not be empty");
   const stack: Array<{
     readonly value: unknown;
     readonly path: string;
@@ -85,6 +91,9 @@ function assertNoSecrets(value: unknown, path: string): void {
       throw new InvariantProfileError(`${item.path} must not embed secret values`);
     }
     if (Array.isArray(item.value)) {
+      if (item.value.length > 20_000 || stack.length + item.value.length > 20_000) {
+        throw new InvariantProfileError("profile is too complex");
+      }
       for (const child of item.value) {
         stack.push({
           value: child,
@@ -110,6 +119,59 @@ function assertNoSecrets(value: unknown, path: string): void {
     }
   }
   assert(visited <= 20_000, "profile value count must stay bounded");
+}
+
+const SECRET_WORDS = /(secret|password|passwd|token|api[_-]?key|credential|hunter)/i;
+const SAFE_LITERAL_PATTERN = /^[A-Za-z0-9!@#$%^&*._-]{6,200}$/;
+
+function looksLikeEmbeddedSecret(value: string): boolean {
+  assert(typeof value === "string", "secret check value must be text");
+  assert(value.length >= 0, "secret check value length must be non-negative");
+  if (value.length > 2_000) return false;
+  if (SECRET_VALUE_PATTERN.test(value) || SECRET_WORDS.test(value)) return true;
+  if (!SAFE_LITERAL_PATTERN.test(value)) return false;
+  return /[A-Za-z]/.test(value) && /\d/.test(value) && !/^\d+$/.test(value);
+}
+
+function assertNoSecretQuotedLiterals(text: string, label: string): void {
+  assert(typeof text === "string", "secret literal text must be a string");
+  assert(label.length > 0, "secret literal check needs a label");
+  const literalPattern = /"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'/g;
+  let matches = 0;
+  for (const match of text.matchAll(literalPattern)) {
+    matches += 1;
+    if (matches > 64) break;
+    const value = match[1] ?? match[2] ?? "";
+    if (looksLikeEmbeddedSecret(value)) {
+      throw new InvariantProfileError(`${label} must not embed secret literals`);
+    }
+  }
+}
+
+function assertSafeLiteralStrings(profile: InvariantProfile): void {
+  assert(profile.version === 1, "literal secret check needs profile");
+  assert(Array.isArray(profile.contracts), "literal secret check needs contracts");
+  const extractors = [
+    ...Object.values(profile.extractors),
+    ...profile.contracts.flatMap((contract) => Object.values(contract.symbols)),
+  ];
+  for (const extractor of extractors) {
+    if (extractor.from !== "literal" || typeof extractor.value !== "string") continue;
+    if (looksLikeEmbeddedSecret(extractor.value)) {
+      throw new InvariantProfileError("literal extractor value must not embed secrets");
+    }
+  }
+  for (const contract of profile.contracts) {
+    assertNoSecretQuotedLiterals(contract.statement, `contract ${contract.id} statement`);
+  }
+  for (const pack of profile.templatePacks) {
+    for (const template of pack.templates) {
+      if (template.formula !== undefined && template.formula !== null) {
+        assertNoSecretQuotedLiterals(template.formula, `template ${template.id} formula`);
+      }
+      assertNoSecretQuotedLiterals(template.statement, `template ${template.id} statement`);
+    }
+  }
 }
 
 function utf8ByteLength(text: string): number {
@@ -161,6 +223,9 @@ const domainFieldSchema = z.object({
   format: z.string().max(100).nullable().optional(),
   required: z.boolean().default(false),
   unique: z.boolean().default(false),
+  monotonic: z.boolean().default(false),
+  defaultValue: z.union([z.string().max(200), z.number().finite(), z.boolean(), z.null()])
+    .optional(),
   normalization: z.array(z.string().max(80)).max(16).default([]),
   bounds: boundsSchema.default({}),
 }).strict();
@@ -213,8 +278,9 @@ const contractOracleSchema = z.object({
   kind: z.enum(["expression", "detector", "layout_issue", "legacy"]).default("expression"),
   compare: z.enum(["boolean_true", "boolean_false", "numeric_equals"]).default("boolean_true"),
   tolerance: toleranceSchema.default(1e-9),
-  detector: z.enum(["any", "page_error", "console_error", "http_5xx", "request_failure"])
-    .nullable().optional(),
+  detector: z.enum([
+    "any", "page_error", "console_error", "http_5xx", "http_4xx", "request_failure",
+  ]).nullable().optional(),
   warning: z.string().max(300).nullable().optional(),
   legacyKind: z.string().max(80).nullable().optional(),
 }).strict();
@@ -241,7 +307,8 @@ const contractSchema = z.object({
   }).strict().optional(),
   symbols: z.record(z.string(), extractorLeafSchema).default({}),
   statement: z.string().min(1).max(1_000),
-  temporal: z.enum(["always", "eventually", "next", "within"]).nullable().optional(),
+  temporal: z.enum(["always", "eventually", "next", "within", "implies"])
+    .nullable().optional(),
   withinSteps: z.number().int().min(1).max(500).nullable().optional(),
   probe: z.object({
     navigate: pathSchema.nullable().optional(),
@@ -297,6 +364,9 @@ const customTemplateSchema = z.object({
   anyCapabilities: stringListSchema,
   requiredSymbols: stringListSchema,
   formula: z.string().min(1).max(1_000).nullable().optional(),
+  temporal: z.enum(["always", "eventually", "next", "within", "implies"])
+    .nullable().optional(),
+  withinSteps: z.number().int().min(1).max(500).nullable().optional(),
   probe: z.object({
     strategy: z.string().min(1).max(300).default("Observe the relevant state."),
     navigate: pathSchema.nullable().optional(),
@@ -429,6 +499,7 @@ export type SymbolExtractor = z.infer<typeof extractorLeafSchema>;
 export type ProfileViewport = z.infer<typeof viewportSchema>;
 
 function formatZodError(error: z.ZodError): string {
+  assert(error instanceof z.ZodError, "zod error formatter needs a zod error");
   assert(error.issues.length > 0, "zod error must contain an issue");
   return error.issues.slice(0, 3).map((issue) => {
     const path = issue.path.length === 0 ? "profile" : issue.path.join(".");
@@ -436,9 +507,66 @@ function formatZodError(error: z.ZodError): string {
   }).join("; ").slice(0, 500);
 }
 
+function assertValidSelector(selector: string | null | undefined, label: string): void {
+  assert(typeof label === "string", "selector validation label must be text");
+  assert(label.length > 0, "selector validation needs a label");
+  if (selector === undefined || selector === null) return;
+  if (!SELECTOR_PATTERN.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has unsupported characters`);
+  }
+  let brackets = 0;
+  let parens = 0;
+  let quote: string | null = null;
+  for (let index = 0; index < selector.length; index += 1) {
+    const char = selector[index] ?? "";
+    if (quote !== null) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === "\"") {
+      quote = char;
+      continue;
+    }
+    if (char === "[") brackets += 1;
+    if (char === "]") brackets -= 1;
+    if (char === "(") parens += 1;
+    if (char === ")") parens -= 1;
+    if (brackets < 0 || parens < 0) {
+      throw new InvariantProfileError(`${label} selector has unbalanced brackets`);
+    }
+  }
+  if (quote !== null || brackets !== 0 || parens !== 0) {
+    throw new InvariantProfileError(`${label} selector is not balanced`);
+  }
+  if (/^[>+~,]|[>+~,]$/.test(selector.trim())) {
+    throw new InvariantProfileError(`${label} selector starts or ends with a combinator`);
+  }
+}
+
+function validateExtractorSelector(extractor: {
+  readonly from: string;
+  readonly selector?: string | null;
+  readonly fields?: Readonly<Record<string, { readonly selector?: string | null }>>;
+}, label: string): void {
+  assert(extractor !== null && typeof extractor === "object", "extractor must be an object");
+  assert(label.length > 0, "extractor validation needs a label");
+  if (extractor.from === "dom" &&
+    (extractor.selector === undefined || extractor.selector === null)) {
+    throw new InvariantProfileError(`${label} dom extractor needs selector`);
+  }
+  if (extractor.selector !== undefined && extractor.selector !== null) {
+    assertValidSelector(extractor.selector, label);
+  }
+  for (const [name, field] of Object.entries(extractor.fields ?? {}).slice(0, 32)) {
+    if (field.selector !== undefined && field.selector !== null) {
+      assertValidSelector(field.selector, `${label}.${name}`);
+    }
+  }
+}
+
 function validateTemplatePacks(profile: InvariantProfile): void {
-  const templateIds = new Set<string>();
-  const packIds = new Set<string>();
+  assert(Array.isArray(profile.templatePacks), "template pack validation needs list");
+  const templateIds = new Set<string>(); const packIds = new Set<string>();
   let customPacks = 0;
   for (const pack of profile.templatePacks) {
     if (packIds.has(pack.id)) {
@@ -481,12 +609,34 @@ function validateTemplatePacks(profile: InvariantProfile): void {
           throw error;
         }
       }
+      if (template.temporal === "within") {
+        const steps = template.withinSteps;
+        if (steps === undefined || steps === null || !Number.isInteger(steps) || steps < 1 ||
+          steps > 500) {
+          throw new InvariantProfileError(
+            `template ${template.id} within requires withinSteps in [1, 500]`,
+          );
+        }
+      }
+      if (template.oracleKind === "expression" &&
+        (template.formula === undefined || template.formula === null)) {
+        throw new InvariantProfileError(
+          `template ${template.id} expression oracle requires a formula`,
+        );
+      }
+      if (template.oracleKind === "temporal" &&
+        (template.temporal === undefined || template.temporal === null)) {
+        throw new InvariantProfileError(
+          `template ${template.id} temporal oracle requires a temporal operator`,
+        );
+      }
     }
   }
   assert(templateIds.size >= 0, "template id set must exist");
 }
 
 function validateContracts(profile: InvariantProfile): void {
+  assert(Array.isArray(profile.contracts), "contract validation needs contract list");
   for (const contract of profile.contracts) {
     if (contract.oracle.kind === "expression") {
       try {
@@ -517,11 +667,8 @@ function validateContracts(profile: InvariantProfile): void {
         `contract ${contract.id} has more than ${PROFILE_CONTRACT_SYMBOLS_MAX} symbols`,
       );
     }
-    for (const extractor of Object.values(contract.symbols)) {
-      if (extractor.from === "dom" &&
-        (extractor.selector === undefined || extractor.selector === null)) {
-        throw new InvariantProfileError(`contract ${contract.id} dom extractor needs selector`);
-      }
+    for (const [name, extractor] of Object.entries(contract.symbols)) {
+      validateExtractorSelector(extractor, `contract ${contract.id}.${name}`);
     }
   }
   assert(profile.contracts.length <= PROFILE_CONTRACTS_MAX, "contracts bounded");
@@ -541,11 +688,8 @@ function validateProfileIdentity(profile: InvariantProfile): void {
       `profile has more than ${PROFILE_EXTRACTORS_MAX} extractors`,
     );
   }
-  for (const extractor of Object.values(profile.extractors)) {
-    if (extractor.from === "dom" &&
-      (extractor.selector === undefined || extractor.selector === null)) {
-      throw new InvariantProfileError("dom extractor requires selector");
-    }
+  for (const [name, extractor] of Object.entries(profile.extractors)) {
+    validateExtractorSelector(extractor, `extractor ${name}`);
   }
   assert(Object.keys(profile.extractors).length <= PROFILE_EXTRACTORS_MAX, "extractors bounded");
   assert(contractIds.size === profile.contracts.length, "contract ids unique");
@@ -566,6 +710,7 @@ export function parseInvariantProfile(raw: unknown): InvariantProfile {
     throw new InvariantProfileError(`invalid invariant profile: ${formatZodError(parsed.error)}`);
   }
   validateProfileIdentity(parsed.data);
+  assertSafeLiteralStrings(parsed.data);
   validateTemplatePacks(parsed.data);
   validateContracts(parsed.data);
   assert(parsed.data.version === 1, "profile version must remain one");
@@ -575,6 +720,7 @@ export function parseInvariantProfile(raw: unknown): InvariantProfile {
 
 export function defaultInvariantProfile(): InvariantProfile {
   const profile = parseInvariantProfile({ version: 1 });
+  assert(profile.version === 1, "default profile version must be one");
   assert(profile.id === "default", "default profile id must be default");
   return profile;
 }

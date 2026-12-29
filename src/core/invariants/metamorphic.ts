@@ -1,5 +1,5 @@
 import { assert } from "../../manifest.ts";
-import type { Capability } from "./model.ts";
+import { capabilitySatisfies, type Capability } from "./model.ts";
 
 export type MetamorphicPattern =
   | "permutation"
@@ -143,11 +143,7 @@ export function metamorphicRelationById(id: string): MetamorphicRelation | null 
   return METAMORPHIC_RELATIONS.find((relation) => relation.id === id) ?? null;
 }
 
-export function capabilitySatisfies(capability: Capability, required: string): boolean {
-  assert(capability.id.length > 0 && required.length > 0, "capability match needs names");
-  return capability.id === required || capability.kind === required ||
-    capability.id.startsWith(`${required}.`) || capability.id.endsWith(`.${required}`);
-}
+export { capabilitySatisfies } from "./model.ts";
 
 export function metamorphicApplicable(
   relation: MetamorphicRelation,

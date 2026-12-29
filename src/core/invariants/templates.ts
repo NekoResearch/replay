@@ -25,6 +25,10 @@ export interface InvariantTemplate {
   readonly anyCapabilities: readonly string[];
   readonly requiredSymbols: readonly string[];
   readonly formulaText?: string | null;
+  readonly temporalKind?: "always" | "eventually" | "next" | "within" | "implies" | null;
+  readonly withinSteps?: number | null;
+  readonly priority?: number;
+  readonly confirmationPolicy?: "default" | "fresh-only" | "strict";
   readonly probe: InvariantProbe;
   readonly cost: { readonly actions: number; readonly tokens: number };
   readonly tags: readonly string[];
@@ -52,6 +56,10 @@ interface TemplateSpec {
   readonly requiredSymbols?: readonly string[];
   readonly provenance?: InvariantProvenance;
   readonly formula?: string | null;
+  readonly temporal?: "always" | "eventually" | "next" | "within" | "implies" | null;
+  readonly withinSteps?: number | null;
+  readonly priority?: number;
+  readonly confirmationPolicy?: "default" | "fresh-only" | "strict";
   readonly cost?: { readonly actions: number; readonly tokens: number };
   readonly tags?: readonly string[];
   readonly navigate?: string | null;
@@ -62,6 +70,7 @@ const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "implicit_runtime.blank_shell": "page.ready == true",
   "implicit_runtime.stuck_loading": "page.ready == true",
   "implicit_runtime.unresponsive_interaction": "page.ready == true",
+  "implicit_runtime.unexpected_4xx": "page.ready == true",
   "field.domain": "field.value in field.allowed",
   "field.range": "field.value >= field.min && field.value <= field.max",
   "field.format": "matches(field.value, field.pattern)",
@@ -101,6 +110,7 @@ const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "temporal.loading_resolves": "page.ready == true",
   "temporal.error_clears_or_actionable": "page.ready == true",
   "temporal.validation_preserves_input": "page.ready == true",
+  "temporal.implies": "page.loading == true",
   "metamorphic.input_permutation":
     "len(permuted) == len(rows) && subset(permuted, rows) && subset(rows, permuted)",
   "metamorphic.inclusion_exclusion": "len(restored) == len(rows)",
@@ -117,6 +127,7 @@ const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "differential.list_detail": "list_value == detail_value",
   "differential.summary_count_rows": "summary_count == len(rows)",
   "differential.api_render": "api_value == ui_value",
+  "differential.source_path": "path.failures == 0",
   "role_security.protected_route_auth": "unauthenticated_status >= 300",
   "role_security.role_visibility": "visible_forbidden_count == 0",
   "role_security.operation_permission": "unauthorized_status >= 400",
@@ -163,6 +174,10 @@ function template(pack: InvariantTemplatePack, spec: TemplateSpec): InvariantTem
     provenance: spec.provenance ?? "template_pack",
     oracleKind,
     formulaText,
+    temporalKind: spec.temporal ?? null,
+    withinSteps: spec.withinSteps ?? null,
+    priority: spec.priority ?? 3,
+    confirmationPolicy: spec.confirmationPolicy ?? "default",
     capabilityKinds: [...(spec.capabilityKinds ?? [])],
     requiredCapabilities: [...(spec.requiredCapabilities ?? [])],
     anyCapabilities: [...(spec.anyCapabilities ?? [])],
@@ -202,6 +217,10 @@ const RUNTIME_PACK = buildPack("implicit_runtime", "1", "Runtime anomaly invaria
     tags: ["runtime", "error"] },
   { id: "implicit_runtime.http_5xx", kind: "universal_runtime", scope: "global",
     title: "Unexpected server error", statement: "{subject} triggers no unexpected 5xx response.",
+    legacy: "load_clean", oracleKind: "detector", capabilityKinds: ["runtime", "api"],
+    tags: ["runtime", "http"] },
+  { id: "implicit_runtime.unexpected_4xx", kind: "universal_runtime", scope: "global",
+    title: "Unexpected client error", statement: "{subject} triggers no unexpected 4xx response.",
     legacy: "load_clean", oracleKind: "detector", capabilityKinds: ["runtime", "api"],
     tags: ["runtime", "http"] },
   { id: "implicit_runtime.request_failure", kind: "universal_runtime", scope: "global",
@@ -360,6 +379,10 @@ const TEMPORAL_PACK = buildPack("temporal", "1", "Temporal invariants", [
     statement: "{subject} error state clears after recovery or remains actionable.",
     legacy: "custom_observed", oracleKind: "temporal", capabilityKinds: ["runtime"],
     tags: ["temporal", "error"] },
+  { id: "temporal.implies", kind: "temporal", scope: "global",
+    title: "State implication", statement: "{subject} loading state implies readiness.",
+    legacy: "custom_observed", oracleKind: "temporal", temporal: "implies",
+    capabilityKinds: ["runtime"], tags: ["temporal", "implies"] },
   { id: "temporal.validation_preserves_input", kind: "temporal", scope: "field",
     title: "Validation preserves input",
     statement: "{subject} invalid submit preserves entered input and shows a recoverable error.",
@@ -426,7 +449,7 @@ const DIFFERENTIAL_PACK = buildPack("differential", "1", "Differential invariant
   { id: "differential.source_path", kind: "differential", scope: "operation",
     title: "Changed branch and path coverage",
     statement: "{subject} changed control-flow path must be exercised at runtime.",
-    legacy: "custom_observed", provenance: "diff", oracleKind: "legacy",
+    legacy: "custom_observed", provenance: "diff", oracleKind: "expression",
     capabilityKinds: ["domain"], tags: ["differential", "white-box", "branch"] },
 ]);
 

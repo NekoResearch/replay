@@ -51,6 +51,7 @@ import {
   buildCoverageMatrix,
   invariantCoverageGaps,
   planProbes,
+  planProbesForProfile,
 } from "../src/core/invariants/probe.ts";
 import { linkCrossLensFindings } from "../src/core/invariants/links.ts";
 import { directionPromptLines } from "../src/core/directions.ts";
@@ -70,6 +71,7 @@ import {
   renderResponsivePromptLinesForViewports,
 } from "../src/core/invariants/render.ts";
 import {
+  BUILTIN_TEMPLATES,
   legacyOracleTemplates,
   templateRegistry,
   templatesByPack,
@@ -308,7 +310,12 @@ describe("expression parser and evaluator", () => {
     const missing = [observationFromSymbols({})];
     expect(evaluateTemporalFormula(temporalAlways(ok), missing).status).toBe("unverifiable");
     expect(evaluateTemporalFormula(temporalEventually(ok), missing).status).toBe("unverifiable");
-    expect(evaluateTemporalFormula(temporalWithin(3, ok), trace).status).toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), trace).status).toBe("true");
+    const earlyTrue = [
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: true }),
+    ];
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), earlyTrue).status).toBe("true");
     const incomplete = [
       observationFromSymbols({ ok: false }),
       observationFromSymbols({ ok: false }),
@@ -316,10 +323,21 @@ describe("expression parser and evaluator", () => {
       observationFromSymbols({ ok: false }),
     ];
     expect(evaluateTemporalFormula(temporalWithin(3, ok), incomplete).status).toBe("false");
+    const incompleteWindow = [
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: false }),
+    ];
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), incompleteWindow).status)
+      .toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), missing).status).toBe("unverifiable");
     expect(evaluateTemporalFormula(temporalEventually(ok), [
       observationFromSymbols({}),
       observationFromSymbols({}),
     ]).status).toBe("unverifiable");
+    const collated = temporalAlways(temporalPredicate(parseExpression('name == "alpha"')));
+    expect(evaluateTemporalFormula(collated, [
+      { symbols: { name: "ALPHA" }, collation: "case-insensitive" },
+    ]).status).toBe("true");
   });
 });
 
@@ -382,6 +400,14 @@ describe("profile schema, hash, layering and files", () => {
     expect(() => parseInvariantProfile({
       version: 1,
       contracts: [{ id: "bad-extractor", symbols: { x: { from: "dom" } }, statement: "x == 1" }],
+    })).toThrow(/selector/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{
+        id: "bad-selector",
+        symbols: { x: { from: "dom", selector: "[", type: "string" } },
+        statement: "x == 1",
+      }],
     })).toThrow(/selector/);
     expect(defaultInvariantProfile().id).toBe("default");
   });
@@ -462,7 +488,12 @@ describe("profile schema, hash, layering and files", () => {
         symbols: { token: { from: "literal", value: "sk_live_1234567890abcdef", type: "string" } },
         statement: "token == true",
       }],
-    })).toThrow(/secret values/);
+    })).toThrow(/secret/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      extractors: { x: { from: "literal", value: "hunter2", type: "string" } },
+      contracts: [{ id: "leak", statement: 'x == "hunter2"' }],
+    })).toThrow(/secret/);
     expect(() => parseInvariantProfile({
       version: 1,
       contracts: [{
@@ -472,6 +503,16 @@ describe("profile schema, hash, layering and files", () => {
         oracle: { kind: "detector", detector: "any" },
       }],
     })).toThrow(/temporal operator requires expression oracle/);
+    const withRoles = parseInvariantProfile({
+      version: 1,
+      roles: [{
+        id: "admin",
+        usernameEnv: "ADMIN_USERNAME",
+        passwordEnv: "ADMIN_PASSWORD",
+        expectedCapabilities: ["role.manage"],
+      }],
+    });
+    expect(withRoles.roles[0]?.passwordEnv).toBe("ADMIN_PASSWORD");
   });
 
   test("reads, writes and layers invariant profile files with session override", () => {
@@ -562,6 +603,25 @@ describe("software model and invariant derivation", () => {
     expect(result.validated.accepted.filter((invariant) =>
       invariant.provenance !== "brief"
     ).every((invariant) => invariant.oracle.kind !== "legacy")).toBe(true);
+    expect(BUILTIN_TEMPLATES.every((template) => template.oracleKind !== "legacy")).toBe(true);
+    const acceptedTemplates = new Set(result.validated.accepted.map((item) => item.templateId));
+    for (const templateId of [
+      "implicit_runtime.unexpected_4xx",
+      "temporal.always",
+      "temporal.eventually",
+      "temporal.next",
+      "temporal.within",
+      "temporal.implies",
+      "temporal.loading_resolves",
+      "temporal.error_clears_or_actionable",
+      "temporal.validation_preserves_input",
+    ]) {
+      expect(acceptedTemplates.has(templateId)).toBe(true);
+    }
+    expect(result.model.states.every((state) => state.selfCheck !== null)).toBe(true);
+    expect(result.model.transitions.some((transition) =>
+      transition.preconditions.length > 0 && transition.postconditions.length > 0
+    )).toBe(true);
     expect(legacyOracleTemplates()).toContain("load_clean");
   });
 
@@ -576,6 +636,8 @@ describe("software model and invariant derivation", () => {
       templatePacks: [{
         id: "shop_pack",
         version: "2",
+        priority: 5,
+        confirmationPolicy: "strict",
         templates: [{
           id: "shop_pack.cart_total",
           kind: "contract",
@@ -605,6 +667,10 @@ describe("software model and invariant derivation", () => {
     expect(candidates.some((invariant) => invariant.templatePack === "implicit_runtime"))
       .toBe(true);
     expect(candidates.some((invariant) => invariant.templatePack === "field")).toBe(true);
+    expect(custom?.tags).toContain("priority:5");
+    expect(custom?.tags).toContain("confirmation:strict");
+    expect(findingPolicyForInvariant(custom as Invariant, "black-box").requiresFreshConfirmation)
+      .toBe(true);
     expect(() => parseInvariantProfile({
       version: 1,
       templatePacks: [{
@@ -618,6 +684,158 @@ describe("software model and invariant derivation", () => {
         }],
       }],
     })).toThrow(/pack id/);
+  });
+
+  test("instantiates field metadata templates and profile field hints", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      domainPriors: {
+        entities: [{
+          id: "item",
+          name: "Item",
+          fields: [
+            { name: "total", type: "money", bounds: { min: 0, max: 100 } },
+            { name: "code", type: "string", defaultValue: "none" },
+            { name: "count", type: "integer", monotonic: true },
+            { name: "status", type: "enum" },
+          ],
+        }],
+      },
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "Inspect fields",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const templateIds = new Set(candidates.map((item) => item.templateId));
+    for (const templateId of [
+      "field.range",
+      "field.default",
+      "field.monotonicity",
+      "field.finite_set",
+      "field.domain",
+    ]) {
+      expect(templateIds.has(templateId)).toBe(true);
+    }
+    const defaultField = model.entities.find((entity) => entity.id === "entity.item")
+      ?.fields.find((field) => field.name === "code");
+    expect(defaultField?.defaultValue).toBe("none");
+  });
+
+  test("honors profile contract oracle kinds, comparison and implies temporal", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      contracts: [
+        {
+          id: "detect",
+          statement: "Page error is a defect.",
+          oracle: { kind: "detector", detector: "page_error" },
+        },
+        {
+          id: "layout",
+          statement: "No overlap is a defect.",
+          oracle: { kind: "layout_issue", warning: "overlap" },
+        },
+        {
+          id: "legacy",
+          statement: "Legacy contract.",
+          oracle: { kind: "legacy", legacyKind: "load_clean" },
+        },
+        {
+          id: "false-check",
+          statement: "ok == true",
+          oracle: { kind: "expression", compare: "boolean_false" },
+        },
+        {
+          id: "impl-check",
+          statement: "loading implies ready",
+          temporal: "implies",
+          oracle: { kind: "expression", compare: "boolean_true" },
+        },
+      ],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const byId = new Map(candidates
+      .filter((item) => item.templateId === "profile.contract")
+      .map((item) => [item.id, item]));
+    const detect = byId.get("contract.detect");
+    const layout = byId.get("contract.layout");
+    const legacy = byId.get("contract.legacy");
+    const falseCheck = byId.get("contract.false-check");
+    const impl = byId.get("contract.impl-check");
+    expect(detect?.oracle.kind).toBe("detector");
+    expect(layout?.oracle.kind).toBe("layout_issue");
+    expect(legacy?.oracle.kind).toBe("legacy");
+    expect(falseCheck?.formula?.kind).toBe("unary");
+    expect(impl?.temporal?.kind).toBe("implies");
+    expect(detect).toBeDefined();
+    expect(layout).toBeDefined();
+    expect(legacy).toBeDefined();
+    expect(falseCheck).toBeDefined();
+    expect(impl).toBeDefined();
+    if (detect === undefined || layout === undefined || legacy === undefined ||
+      falseCheck === undefined || impl === undefined) return;
+    expect(evaluateInvariant(detect, {
+      observations: [observationFromSymbols({}, { detectorKinds: ["page_error"] })],
+    }).status).toBe("falsified");
+    expect(evaluateInvariant(layout, {
+      observations: [observationFromSymbols({}, { layoutWarnings: ["overlap"] })],
+    }).status).toBe("falsified");
+    expect(evaluateInvariant(legacy, {
+      observations: [observationFromSymbols({})],
+    }).status).toBe("unverifiable");
+    expect(evaluateInvariant(falseCheck, {
+      observations: [observationFromSymbols({ ok: true })],
+    }).status).toBe("falsified");
+    expect(evaluateInvariant(falseCheck, {
+      observations: [observationFromSymbols({ ok: false })],
+    }).status).toBe("held");
+    expect(evaluateInvariant(impl, {
+      observations: [observationFromSymbols({ loading: true, ready: false })],
+    }).status).toBe("falsified");
+    expect(evaluateInvariant(impl, {
+      observations: [observationFromSymbols({ loading: false, ready: false })],
+    }).status).toBe("held");
+  });
+
+  test("applies profile collation to derived contract invariants", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      tolerances: { collation: "case-insensitive" },
+      contracts: [{
+        id: "name-case",
+        statement: 'name == "alpha"',
+        symbols: { name: { from: "dom", selector: "#name", type: "string" } },
+      }],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const contract = candidates.find((item) => item.id === "contract.name-case");
+    expect(contract?.tags).toContain("collation:case-insensitive");
+    expect(contract).toBeDefined();
+    if (contract === undefined) return;
+    expect(evaluateInvariant(contract, {
+      observations: [observationFromSymbols({ name: "ALPHA" })],
+    }).status).toBe("held");
   });
 
   test("honors maxInvariants and ignored routes from the profile", () => {
@@ -665,6 +883,11 @@ describe("software model and invariant derivation", () => {
       claims: sourceClaims,
     }, contractProfile(), { id: "shop", revision: "r3", hash: "a".repeat(64) });
     expect(whiteModel.capabilities.map((item) => item.id)).toContain("diff.changed");
+    expect(whiteModel.capabilities.map((item) => item.id)).toContain("diff.revision");
+    expect(whiteModel.capabilities.map((item) => item.id)).toContain("diff.base");
+    expect(whiteModel.target.revision).toBe("abc1234");
+    expect(whiteModel.target.base).toBe("main");
+    expect(whiteModel.target.diffLines).toBeGreaterThan(0);
     const white = deriveInvariantCandidates({
       model: whiteModel,
       arm: "white-box",
@@ -759,6 +982,26 @@ describe("validation, probes, evaluation and rendering", () => {
       .toBe("skipped");
   });
 
+  test("skips invariants whose required symbols are not available", () => {
+    const result = deriveFor();
+    const missing = manualInvariant({
+      id: "contract.missing-symbol",
+      appliesWhen: {
+        allCapabilities: [],
+        anyCapabilities: [],
+        noneCapabilities: [],
+        requiredSymbols: ["not.extracted"],
+        responsive: null,
+      },
+    });
+    const validated = validateInvariants([missing], {
+      model: result.model,
+      arm: "black-box",
+    });
+    expect(validated.accepted.length).toBe(0);
+    expect(validated.skipped[0]?.reason).toContain("missing required symbol");
+  });
+
   test("ranks probes and produces a bounded coverage matrix", () => {
     const result = deriveFor();
     const tasks = planProbes(result.model, result.validated.accepted, {
@@ -775,6 +1018,32 @@ describe("validation, probes, evaluation and rendering", () => {
     expect(matrix.coveredCount + matrix.uncoveredCount).toBe(matrix.cells.length);
     expect(matrix.cells.some((cell) => cell.dimension === "capability")).toBe(true);
     expect(matrix.cells.some((cell) => cell.dimension === "invariant_kind")).toBe(true);
+    const formCell = matrix.cells.find((cell) => cell.key === "capability:form");
+    expect(formCell?.invariantIds.length).toBeGreaterThan(0);
+    const roleCell = matrix.cells.find((cell) => cell.key === "role:admin");
+    expect(roleCell?.invariantIds.length).toBeGreaterThan(0);
+    const operationCell = matrix.cells.find((cell) => cell.key === "operation:operation.create");
+    expect(operationCell?.invariantIds.length).toBeGreaterThan(0);
+    const entityCell = matrix.cells.find((cell) => cell.dimension === "entity");
+    expect(entityCell?.invariantIds.length).toBeGreaterThan(0);
+    const fieldCell = matrix.cells.find((cell) => cell.dimension === "field");
+    expect(fieldCell?.invariantIds.length).toBeGreaterThan(0);
+    const smallProfile = parseInvariantProfile({
+      version: 1,
+      explorationPolicy: {
+        breadth: 1,
+        depth: 2,
+        actionWeights: { snapshot: 5 },
+      },
+      contracts: [{
+        id: "budget",
+        statement: "value > 0",
+        symbols: { value: { from: "literal", value: 1, type: "number" } },
+      }],
+    });
+    const probes = planProbesForProfile(result.model, result.validated.accepted, smallProfile);
+    expect(probes.length).toBeLessThanOrEqual(8);
+    expect(probes.every((probe) => probe.cost.tokens > 0)).toBe(true);
   });
 
   test("renders invariant tasks without leaking source details into black-box prompts", () => {
@@ -1388,7 +1657,11 @@ describe("observer extraction and custom oracle integration", () => {
       shellAvailable: true,
       arm: "black-box",
     });
-    expect(context.invariants.some((item) => item.templateId === "profile.contract")).toBe(true);
+    const initialContract = context.invariants.find((item) =>
+      item.templateId === "profile.contract"
+    );
+    expect(initialContract).toBeDefined();
+    expect(initialContract?.validationStatus).toBe("falsified");
     expect(context.model.profile?.hash).toBe(binding.hash);
     expect(profileStamp(binding)).toMatchObject({ id: "shop", revision: "r3" });
     const dir = join(tempRoot, "session-artifacts");
@@ -1434,6 +1707,11 @@ describe("observer extraction and custom oracle integration", () => {
       lastRevision: null,
       verdictAtCapture: "failed" as const,
       deterministic: true,
+      invariantId: null,
+      oracleSignature: null,
+      profileId: null,
+      profileRevision: null,
+      profileHash: null,
     };
     expect(renderPlaywrightExport([scenario]))
       .toContain("invariant_expression oracle requires Replay");
@@ -1541,6 +1819,9 @@ function liveCartProfile() {
     domainPriors: {
       entities: [{ id: "cart", name: "Cart", fields: [{ name: "total", type: "money" }] }],
     },
+    extractors: {
+      "cart.submit": { from: "aria", role: "button", label: "Place order", type: "string" },
+    },
     contracts: [{
       id: "cart-total-matches-items",
       capability: "domain.entity.cart",
@@ -1578,7 +1859,8 @@ function liveCartPage(): Response {
   const html = "<html><head><title>Cart</title></head><body>" +
     "<div data-testid=\"cart-total\">999</div>" +
     "<div data-testid=\"cart-row\">" +
-    "<span data-price=\"2\" data-quantity=\"3\">x</span></div></body></html>";
+    "<span data-price=\"2\" data-quantity=\"3\">x</span></div>" +
+    "<button>Place order</button></body></html>";
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
@@ -1681,6 +1963,7 @@ describe("live replay browser integration", () => {
       const snapshot = await browser.launch();
       expect(snapshot.symbols?.["cart.total"]).toBe(999);
       expect(snapshot.symbols?.["cart.rows"]).toEqual([{ price: 2, quantity: 3 }]);
+      expect(snapshot.symbols?.["cart.submit"]).toBe("Place order");
       const result = await runAgent({
         sessionId: "s-live-12345678",
         instruction: "Test the cart",
@@ -1735,6 +2018,71 @@ describe("live replay browser integration", () => {
       server.stop(true);
     }
   }, 120_000);
+
+  test.skipIf(!chromiumStatus().installed)(
+    "blocks clicks and back navigation to profile-ignored routes",
+    async () => {
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/admin") {
+            return new Response("<html><body><h1>Admin</h1></body></html>", {
+              headers: { "content-type": "text/html; charset=utf-8" },
+            });
+          }
+          return new Response(
+            "<html><body><a href=\"/admin\">Admin</a>" +
+              "<button onclick=\"location.href='/admin'\">Go Admin</button>" +
+              "<p>Home</p></body></html>",
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        },
+      });
+      const artifactsDir = join(tempRoot, "ignored-route-browser");
+      mkdirSync(artifactsDir, { recursive: true });
+      const browser = new BrowserDriver({
+        targetUrl: `http://127.0.0.1:${server.port}/`,
+        sessionId: "s-ignored-12345678",
+        artifactsDir,
+        recording: "fast",
+        isIgnoredRoute: (route) => route === "/admin",
+        onLog: () => {},
+      });
+      try {
+        const snapshot = await browser.launch();
+        const link = snapshot.elements.find((element) => element.role === "link");
+        expect(link).toBeDefined();
+        const outcome = await browser.execute(
+          "click",
+          { ref: link?.ref ?? "e0", targetRole: link?.role, targetLabel: link?.label },
+          1,
+        );
+        expect(outcome.ok).toBe(false);
+        expect(outcome.error ?? "").toContain("ignored");
+        const denied = await browser.execute("navigate", { url: "/admin" }, 2);
+        expect(denied.ok).toBe(false);
+        expect(denied.error ?? "").toContain("ignored");
+        const goAdmin = snapshot.elements.find((element) =>
+          element.role === "button" && element.label.includes("Go Admin")
+        );
+        expect(goAdmin).toBeDefined();
+        const jsNav = await browser.execute(
+          "click",
+          { ref: goAdmin?.ref ?? "e0", targetRole: "button", targetLabel: goAdmin?.label },
+          3,
+        );
+        expect(jsNav.ok).toBe(false);
+        expect(jsNav.error ?? "").toContain("ignored");
+        expect(jsNav.snapshot?.url ?? "").not.toContain("/admin");
+      } finally {
+        await browser.close().catch(() => undefined);
+        server.stop(true);
+      }
+    },
+    120_000,
+  );
 });
 
 describe("invariant profile HTTP API", () => {

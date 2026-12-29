@@ -401,7 +401,45 @@ function profileGuardrailLines(profile: InvariantProfile): string[] {
     lines.push("- Stop and report when these conditions occur: " +
       boundedGuardrailList(profile.explorationPolicy.stopConditions, 6) + ".");
   }
-  assert(lines.length <= 3, "profile guardrail lines bounded");
+  const policy = profile.explorationPolicy;
+  lines.push(
+    `- Exploration policy: breadth ${policy.breadth}, depth ${policy.depth}, ` +
+      `shrink ${policy.shrink ? "on" : "off"}, retry ${policy.retry}.`,
+  );
+  const weights = Object.entries(policy.actionWeights).slice(0, 6)
+    .map(([key, value]) => `${key}=${value}`).join(", ");
+  if (weights.length > 0) lines.push(`- Action weights: ${weights.slice(0, 240)}.`);
+  const tolerances = profile.tolerances;
+  lines.push(
+    `- Tolerances: rounding ${tolerances.rounding}, debounce ${tolerances.debounceMs}ms, ` +
+      `eventual consistency ${tolerances.eventualConsistencyMs}ms, ` +
+      `collation ${tolerances.collation}.`,
+  );
+  const env = profile.environment;
+  const envParts: string[] = [];
+  if (env.modes.length > 0) envParts.push(`modes ${boundedGuardrailList(env.modes, 4)}`);
+  const flagParts = Object.entries(env.featureFlags).slice(0, 6)
+    .map(([key, enabled]) => `${key}=${enabled ? "on" : "off"}`);
+  if (flagParts.length > 0) envParts.push(`flags ${flagParts.join(", ")}`);
+  if (env.seedAssumptions.length > 0) {
+    envParts.push(`seeds ${boundedGuardrailList(env.seedAssumptions, 3)}`);
+  }
+  if (env.resetHooks.length > 0) {
+    envParts.push(`reset ${boundedGuardrailList(env.resetHooks, 3)}`);
+  }
+  if (envParts.length > 0) {
+    lines.push(`- Environment context: ${envParts.join("; ").slice(0, 380)}.`);
+  }
+  if (profile.roles.length > 0) {
+    const roles = profile.roles.slice(0, 6).map((role) => {
+      const refs = role.usernameEnv !== null && role.passwordEnv !== null
+        ? ` (env ${role.usernameEnv}/${role.passwordEnv})`
+        : "";
+      return `${role.id}${refs}`;
+    }).join(", ");
+    lines.push(`- Declared roles: ${roles.slice(0, 380)}.`);
+  }
+  assert(lines.length <= 9, "profile guardrail lines bounded");
   assert(lines.every((line) => line.length <= 500), "guardrail lines must stay bounded");
   return lines;
 }
@@ -1288,8 +1326,9 @@ function detectorKindsFor(browser: BrowserCapability): string[] {
   if (detectors.pageErrors.length > 0) kinds.push("page_error");
   if (detectors.consoleErrors.length > 0) kinds.push("console_error");
   if (detectors.httpErrors.length > 0) kinds.push("http_5xx");
+  if ((detectors.http4xxErrors?.length ?? 0) > 0) kinds.push("http_4xx");
   if (detectors.requestFailures.length > 0) kinds.push("request_failure");
-  assert(kinds.length <= 4, "detector kind list must stay bounded");
+  assert(kinds.length <= 5, "detector kind list must stay bounded");
   return kinds;
 }
 
@@ -1382,6 +1421,31 @@ function ignoredNavigation(
   return bounded;
 }
 
+function destructiveGuardrailViolation(
+  state: RunState,
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  const profile = state.ctx.invariantProfile;
+  assert(profile === undefined || profile.version === 1, "guardrail profile must be valid");
+  if (profile === undefined || name !== "click" && name !== "type" && name !== "press") {
+    return null;
+  }
+  const guardrails = profile.scope.destructiveActionGuardrails.slice(0, 12);
+  if (guardrails.length === 0) return null;
+  const snapshot = state.lastSnapshot;
+  const ref = typeof args["ref"] === "string" ? args["ref"] : null;
+  const element = snapshot?.elements.find((item) => item.ref === ref);
+  const value = typeof args["value"] === "string" ? args["value"] : "";
+  const text = `${element?.label ?? ""} ${element?.detail ?? ""} ${value}`.toLowerCase();
+  if (text.trim().length === 0) return null;
+  for (const guardrail of guardrails) {
+    const phrase = guardrail.trim().toLowerCase();
+    if (phrase.length >= 3 && text.includes(phrase)) return guardrail.slice(0, 80);
+  }
+  return null;
+}
+
 function stopAtActionLimit(state: RunState): string {
   assert(state.actions.value >= state.ctx.maxSteps, "action limit helper requires exhaustion");
   const result: AgentFinish = {
@@ -1427,6 +1491,11 @@ function createBrowserTool(
       if (ignored !== null) {
         state.ctx.onEvent("navigation_blocked", { url: ignored, reason: "ignored route" });
         return `Navigation blocked: ${ignored} is listed in profile scope.ignoredRoutes.`;
+      }
+      const guardrail = destructiveGuardrailViolation(state, name, args);
+      if (guardrail !== null) {
+        state.ctx.onEvent("action_blocked", { guardrail, reason: "destructive guardrail" });
+        return `Action blocked by profile destructive guardrail: ${guardrail}.`;
       }
       const seq = state.actions.value + 1;
       state.actions.value = seq;

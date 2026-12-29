@@ -21,6 +21,14 @@ export interface EvaluateInvariantInput {
   readonly applicable?: boolean;
 }
 
+function invariantCollation(invariant: Invariant): string | null {
+  assert(invariant.id.length > 0, "collation lookup needs invariant");
+  for (const tag of invariant.tags.slice(0, 32)) {
+    if (tag.startsWith("collation:")) return tag.slice("collation:".length) || null;
+  }
+  return null;
+}
+
 function detectorFailed(
   invariant: Invariant,
   observation: SymbolObservation,
@@ -85,6 +93,7 @@ export function validateObservationSymbols(observation: SymbolObservation): void
 }
 
 function finalObservation(observations: readonly SymbolObservation[]): SymbolObservation | null {
+  assert(Array.isArray(observations), "observation trace must be an array");
   assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "observation trace must be bounded");
   const last = observations[observations.length - 1];
   return last ?? null;
@@ -153,6 +162,7 @@ function evaluateFormulaInvariant(
   const evaluated = evaluatePredicate(invariant.formula, {
     symbols: last.symbols,
     tolerance: invariant.oracle.tolerance,
+    collation: invariantCollation(invariant),
   });
   if (evaluated.status === "unverifiable") {
     return unverifiableResult(invariant, evaluated.reason, invariant.symbols);
@@ -176,6 +186,7 @@ function evaluateTemporalInvariant(
     observations.map((observation) => ({
       symbols: observation.symbols,
       tolerance: invariant.oracle.tolerance,
+      collation: invariantCollation(invariant),
       stateId: observation.stateId,
     })));
   return {
@@ -232,6 +243,7 @@ export function evaluateInvariants(
 
 function validateObservationSymbolsIfPresent(observations: readonly SymbolObservation[]): void {
   assert(Array.isArray(observations), "observations must be an array");
+  assert(observations.length <= 100_000, "observation list must be bounded");
   for (const observation of observations.slice(0, 32)) {
     validateObservationSymbols(observation);
   }
@@ -241,6 +253,7 @@ export function validationStatusFromEvaluation(
   result: InvariantEvaluationResult,
 ): InvariantValidationStatus {
   assert(result.invariantId.length > 0, "evaluation result needs invariant id");
+  assert(typeof result.status === "string", "evaluation result status must be text");
   if (result.status === "held") return "held";
   if (result.status === "falsified") return "falsified";
   if (result.status === "skipped") return "quarantined";
@@ -251,6 +264,7 @@ export function evaluationSymbolSummary(
   results: readonly InvariantEvaluationResult[],
 ): Readonly<Record<string, number>> {
   assert(Array.isArray(results), "evaluation summary needs results");
+  assert(results.length <= 512, "evaluation summary result count must be bounded");
   const summary: Record<string, number> = { held: 0, falsified: 0, unverifiable: 0, skipped: 0 };
   for (const result of results) {
     summary[result.status] = (summary[result.status] ?? 0) + 1;
@@ -272,6 +286,7 @@ export function observationFromSymbols(
   },
 ): SymbolObservation {
   assert(typeof symbols === "object" && symbols !== null, "symbols must be object");
+  assert(options?.url === undefined || options.url.length > 0, "observation URL must be valid");
   const observation: SymbolObservation = {
     url: options?.url ?? "http://localhost/",
     title: options?.title ?? "",

@@ -2,6 +2,8 @@ import { isTargetCommand, main as runTargetCommand } from "./cli.ts";
 import { TargetError, CliError, UsageError } from "./errors.ts";
 import { runSkillCommand, runWebCommand } from "./local-cli.ts";
 import { assert, ManifestError } from "./manifest.ts";
+import { InvariantProfileError } from "./core/invariants/profile.ts";
+import { InvariantProfileFileError } from "./server/invariant-profile.ts";
 import { isWebCommand, main as runSessionCommand } from "./web-cli.ts";
 
 const MAX_ARGV_TOKENS = 256;
@@ -20,6 +22,7 @@ Target commands:
   exec      Run a command inside the instance: replay exec -- <cmd...>
   verify    Build, boot, probe, reset, probe, destroy and report timings
   check     Run deterministic claims and regressions from fresh state, without an agent
+  invariant-profile  Read or write the target invariant profile
 
 Session commands:
   health    Show server and model status
@@ -70,7 +73,8 @@ Session flags:
   --browser-engine chromium|firefox|webkit
   --shell|--no-shell --shell-driver target-exec|remote-http
   --fault-plan NAME
-  --arms black-box|white-box|both  Discovery arms (default by kind: explore/bootstrap black-box, commit white-box, pr both)
+  --arms black-box|white-box|both  Discovery arms
+                                   (default: explore/bootstrap black-box, commit white-box, pr both)
   --wait                   Wait for sessions to finish
   --timeout seconds        Wait timeout, 1 to 900
   --id <session-id>        Session id for stop
@@ -100,7 +104,8 @@ function reportError(error: unknown): number {
     process.stderr.write(`error: ${error.message}\n\n${USAGE}`);
     return 2;
   }
-  if (error instanceof ManifestError || error instanceof TargetError) {
+  if (error instanceof ManifestError || error instanceof TargetError ||
+    error instanceof InvariantProfileError || error instanceof InvariantProfileFileError) {
     process.stderr.write(`error: ${error.message}\n`);
     return 1;
   }

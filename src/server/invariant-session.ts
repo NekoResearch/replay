@@ -12,6 +12,7 @@ import {
 import type { Invariant } from "../core/invariants/invariant.ts";
 import {
   evaluationSymbolSummary,
+  observationFromSymbols,
   type InvariantEvaluationResult,
 } from "../core/invariants/eval.ts";
 import {
@@ -142,7 +143,17 @@ export function buildSessionInvariants(args: {
     profileHash: binding.hash,
     sourceClaims,
   });
-  const validation = validateInvariants(candidates, { model, arm });
+  const initialObservation = observationFromSymbols({ ...(snapshot.symbols ?? {}) }, {
+    url: snapshot.url,
+    title: snapshot.title,
+    stateId: "state.initial",
+    layoutWarnings: (snapshot.layout ?? []).slice(0, 24),
+  });
+  const validation = validateInvariants(candidates, {
+    model,
+    arm,
+    observations: [initialObservation],
+  });
   const probes = planProbesForProfile(model, validation.accepted, binding.config);
   const context: SessionInvariantContext = {
     model,
@@ -236,7 +247,11 @@ export function applyRuntimeInvariants(args: {
   });
   const validatedTrace = traceCandidates.length === 0
     ? []
-    : validateInvariants(traceCandidates, { model: args.model, arm: args.arm }).accepted;
+    : validateInvariants(traceCandidates, {
+      model: args.model,
+      arm: args.arm,
+      observations: args.observations,
+    }).accepted;
   const existing = new Set(updated.map((invariant) => invariant.id));
   const maxInvariants = Math.min(256, args.binding.config.explorationPolicy.maxInvariants);
   assert(maxInvariants >= 1, "runtime invariant cap must be positive");

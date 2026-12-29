@@ -15,6 +15,12 @@ import {
 import { type CandidateFinding } from "../src/verifier/findings.ts";
 import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
+import {
+  hashInvariantProfile,
+  parseInvariantProfile,
+} from "../src/core/invariants/profile.ts";
+import { profileExtractors } from "../src/core/invariants/derivation.ts";
+import { buildPlanningInvariants } from "../src/server/invariant-session.ts";
 import { runReferee } from "../src/verifier/referee.ts";
 
 const dockerProbe = Bun.spawnSync(["docker", "info", "--format", "{{.ServerVersion}}"], {
@@ -138,6 +144,126 @@ describe("referee fresh-state reproduction e2e", () => {
       expect(evidence[0]?.sha256.length).toBe(64);
       expect(evidence[0]?.bytes).toBeGreaterThan(0);
       expect(confirmed.scenarioJson).toContain("BUG_MARKER");
+
+      const invariantProfile = parseInvariantProfile({
+        version: 1,
+        id: "referee-invariant",
+        revision: "r1",
+        contracts: [{
+          id: "marker-contract",
+          symbols: {
+            marker: { from: "dom", selector: "body", type: "string" },
+          },
+          statement: 'contains(marker, "BUG_MARKER")',
+          probe: { actions: [{ kind: "snapshot" }] },
+        }],
+      });
+      const binding = {
+        id: invariantProfile.id,
+        revision: invariantProfile.revision,
+        hash: hashInvariantProfile(invariantProfile),
+        config: invariantProfile,
+        source: "file" as const,
+      };
+      const invariantContext = buildPlanningInvariants({
+        binding,
+        arm: "black-box",
+        targetId: "referee-e2e-fixture",
+        targetName: "Referee E2E fixture",
+        targetDescription: null,
+        targetUrl: up.state.entryUrl,
+        instruction: "",
+        source: null,
+        revision: null,
+        base: null,
+      });
+      const contractInvariant = invariantContext.invariants.find((invariant) =>
+        invariant.templateId === "profile.contract"
+      );
+      expect(contractInvariant).toBeDefined();
+      const contractChecked = await runReferee({
+        sessionId: "s-referee-12345682",
+        artifactsDir: join(artifactsDir, "invariant-contract"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: null,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [{
+          id: "cand-03",
+          title: "Marker contract fails",
+          severity: "major",
+          expected: "marker absent",
+          actual: "marker present",
+          oracle: {
+            kind: "invariant_expression",
+            invariantId: contractInvariant?.id ?? "contract.marker",
+            expression: 'contains(marker, "BUG_MARKER")',
+            tolerance: 0.01,
+          },
+          stepCount: 0,
+          invariantId: contractInvariant?.id,
+        }],
+        invariants: invariantContext.invariants,
+        arm: "black-box",
+        symbolExtractors: profileExtractors(invariantProfile),
+        invariantProfile: {
+          id: binding.id,
+          revision: binding.revision,
+          hash: binding.hash,
+        },
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(contractChecked.verdict).toBe("failed");
+      expect(contractChecked.report.confirmedFindings).toBe(1);
+      expect(contractChecked.findings[0]?.invariantId).toBe(contractInvariant?.id);
+      expect(contractChecked.findings[0]?.profileHash).toBe(binding.hash);
+      expect(contractChecked.findings[0]?.reproduction?.deterministic).toBe(true);
+
+      const retryZero = await runReferee({
+        sessionId: "s-referee-12345683",
+        artifactsDir: join(artifactsDir, "invariant-contract-retry-zero"),
+        mode: "verified",
+        target: { root: fixtureRoot, instance: up.state.name },
+        profile: null,
+        scenario: [],
+        scenarioOverflow: false,
+        candidates: [{
+          id: "cand-04",
+          title: "Marker contract requires deterministic confirmation",
+          severity: "major",
+          expected: "marker absent",
+          actual: "marker present",
+          oracle: {
+            kind: "invariant_expression",
+            invariantId: contractInvariant?.id ?? "contract.marker",
+            expression: 'contains(marker, "BUG_MARKER")',
+            tolerance: 0.01,
+          },
+          stepCount: 0,
+          invariantId: contractInvariant?.id,
+        }],
+        invariants: invariantContext.invariants,
+        arm: "black-box",
+        symbolExtractors: profileExtractors(invariantProfile),
+        invariantProfile: {
+          id: binding.id,
+          revision: binding.revision,
+          hash: binding.hash,
+        },
+        reproductionRetries: 0,
+        legacyFindings: [],
+        detectors: emptyDetectors(),
+        budgetExhausted: false,
+        signal,
+      });
+      expect(retryZero.report.confirmedFindings).toBe(0);
+      expect(retryZero.report.quarantinedFindings).toBe(1);
+      expect(retryZero.quarantinedFindings[0]?.reproduction?.reason)
+        .toContain("fresh deterministic confirmation");
 
       const mixed = await runReferee({
         sessionId: "s-referee-12345681",

@@ -1,6 +1,6 @@
 import { assert } from "../../manifest.ts";
 import type { Invariant, InvariantProbe, InvariantValidationStatus } from "./invariant.ts";
-import type { SoftwareModel } from "./model.ts";
+import { capabilityMatchesId, type SoftwareModel } from "./model.ts";
 import { PROBE_TASKS_MAX } from "./limits.ts";
 import type { InvariantProfile } from "./profile.ts";
 
@@ -49,6 +49,7 @@ export interface ProbePlanOptions {
   readonly maxProbes?: number;
   readonly maxActions?: number;
   readonly riskWeights?: Readonly<Record<string, number>>;
+  readonly actionWeights?: Readonly<Record<string, number>>;
 }
 
 function statusCovers(status: InvariantValidationStatus): boolean {
@@ -84,10 +85,13 @@ function invariantIdsForCapability(
   capabilityId: string,
 ): string[] {
   assert(capabilityId.length > 0, "capability id must exist");
-  return invariants.filter((invariant) =>
-    invariant.appliesWhen.allCapabilities.includes(capabilityId) ||
-    invariant.appliesWhen.anyCapabilities.includes(capabilityId)
-  ).map((invariant) => invariant.id);
+  return invariants.filter((invariant) => {
+    const required = [
+      ...invariant.appliesWhen.allCapabilities,
+      ...invariant.appliesWhen.anyCapabilities,
+    ];
+    return required.some((id) => capabilityMatchesId(capabilityId, id));
+  }).map((invariant) => invariant.id);
 }
 
 function capabilityCells(
@@ -110,6 +114,52 @@ function capabilityCells(
   return cells;
 }
 
+function invariantIdsForCapabilities(
+  invariants: readonly Invariant[],
+  capabilityIds: readonly string[],
+): string[] {
+  assert(capabilityIds.length <= 256, "coverage capability set must be bounded");
+  if (capabilityIds.length === 0) return [];
+  const wanted = [...capabilityIds];
+  const ids: string[] = [];
+  for (const invariant of invariants) {
+    const applies = [...invariant.appliesWhen.allCapabilities,
+      ...invariant.appliesWhen.anyCapabilities];
+    if (applies.some((required) =>
+      wanted.some((actual) => capabilityMatchesId(actual, required))
+    )) ids.push(invariant.id);
+  }
+  assert(ids.length <= invariants.length, "capability links cannot exceed invariants");
+  return ids;
+}
+
+function capabilityIdsForEntity(model: SoftwareModel, entityId: string): string[] {
+  assert(entityId.length > 0, "entity id must be present");
+  return model.capabilities
+    .filter((capability) => capability.entityId === entityId ||
+      capability.id === `domain.entity.${entityId}`)
+    .map((capability) => capability.id)
+    .slice(0, 256);
+}
+
+function capabilityIdsForOperation(model: SoftwareModel, operationId: string): string[] {
+  assert(operationId.length > 0, "operation id must be present");
+  return model.capabilities
+    .filter((capability) => capability.operationId === operationId ||
+      capability.id.startsWith(`operation.${operationId}`))
+    .map((capability) => capability.id)
+    .slice(0, 256);
+}
+
+function capabilityIdsForRole(model: SoftwareModel, roleId: string): string[] {
+  assert(roleId.length > 0, "role id must be present");
+  return model.capabilities
+    .filter((capability) => capability.roleId === roleId ||
+      capability.id === `role.${roleId}`)
+    .map((capability) => capability.id)
+    .slice(0, 256);
+}
+
 function modelCells(
   model: SoftwareModel,
   invariants: readonly Invariant[],
@@ -118,33 +168,48 @@ function modelCells(
   assert(model.version === 1, "model cells need model");
   const cells: CoverageCell[] = [];
   for (const entity of model.entities) {
-    const ids = invariants.filter((invariant) =>
-      invariant.id.includes(entity.id) || invariant.scope === "entity"
-    ).map((invariant) => invariant.id);
-    cells.push(cellFor("entity", entity.id, entity.name, ids, statuses));
+    const entityCaps = capabilityIdsForEntity(model, entity.id);
+    cells.push(cellFor(
+      "entity",
+      entity.id,
+      entity.name,
+      invariantIdsForCapabilities(invariants, entityCaps),
+      statuses,
+    ));
     for (const field of entity.fields) {
-      const fieldIds = invariants.filter((invariant) =>
-        invariant.scope === "field" && invariant.id.includes(field.name.toLowerCase())
-      ).map((invariant) => invariant.id);
-      cells.push(cellFor("field", field.id, field.name, fieldIds, statuses));
+      const fieldCaps = entityCaps.filter((id) => id === `capability.field.${field.id}`);
+      cells.push(cellFor(
+        "field",
+        field.id,
+        field.name,
+        invariantIdsForCapabilities(invariants, fieldCaps),
+        statuses,
+      ));
     }
   }
   for (const operation of model.operations) {
-    const ids = invariants.filter((invariant) =>
-      invariant.scope === "operation" || invariant.kind === "operation"
-    ).map((invariant) => invariant.id);
-    cells.push(cellFor("operation", operation.id, operation.label, ids, statuses));
+    const opCaps = capabilityIdsForOperation(model, operation.id);
+    const linked = invariantIdsForCapabilities(invariants, opCaps);
+    cells.push(cellFor("operation", operation.id, operation.label, linked, statuses));
   }
   for (const role of model.roles) {
-    const ids = invariants.filter((invariant) =>
-      invariant.scope === "role" && invariant.id.includes(role.id)
-    ).map((invariant) => invariant.id);
-    cells.push(cellFor("role", role.id, role.name, ids, statuses));
+    const roleCaps = capabilityIdsForRole(model, role.id);
+    cells.push(cellFor(
+      "role",
+      role.id,
+      role.name,
+      invariantIdsForCapabilities(invariants, roleCaps),
+      statuses,
+    ));
   }
   for (const transition of model.transitions) {
-    const ids = invariants.filter((invariant) =>
-      invariant.scope === "transition" || invariant.kind === "transition"
-    ).map((invariant) => invariant.id);
+    const caps = transition.operationId === null
+      ? []
+      : capabilityIdsForOperation(model, transition.operationId);
+    const linked = invariantIdsForCapabilities(invariants, caps);
+    const ids = linked.length > 0 ? linked : invariants
+      .filter((invariant) => invariant.scope === "transition" || invariant.kind === "transition")
+      .map((invariant) => invariant.id);
     cells.push(cellFor("transition", transition.id, transition.description, ids, statuses));
   }
   const kinds = new Set(invariants.map((invariant) => invariant.kind));
@@ -192,6 +257,32 @@ export function buildCoverageMatrix(
   return matrix;
 }
 
+function tagNumber(tags: readonly string[], prefix: string, fallback: number): number {
+  assert(Array.isArray(tags), "tag list must be an array");
+  assert(prefix.length > 0, "tag prefix must exist");
+  for (const tag of tags.slice(0, 32)) {
+    if (!tag.startsWith(prefix)) continue;
+    const value = Number(tag.slice(prefix.length));
+    if (Number.isFinite(value)) return value;
+  }
+  return fallback;
+}
+
+function actionWeightFor(
+  invariant: Invariant,
+  weights: Readonly<Record<string, number>> | undefined,
+): number {
+  assert(invariant.id.length > 0, "action weight needs invariant");
+  assert(Array.isArray(invariant.probe.actions), "action weight probe actions must exist");
+  if (weights === undefined) return 1;
+  let total = 0;
+  for (const action of invariant.probe.actions.slice(0, 16)) {
+    const weight = weights[action.kind];
+    total += typeof weight === "number" && Number.isFinite(weight) && weight >= 0 ? weight : 1;
+  }
+  return Math.min(32, total);
+}
+
 function priorityFor(
   invariant: Invariant,
   options: ProbePlanOptions,
@@ -204,9 +295,12 @@ function priorityFor(
     ? 4 : invariant.provenance === "source" || invariant.provenance === "diff" ||
       invariant.provenance === "database" ? 3 : invariant.provenance === "trace" ? 1 : 2;
   const weight = options.riskWeights?.[invariant.kind] ?? 1;
+  const packPriority = tagNumber(invariant.tags, "priority:", 3);
   const gain = coverage.get(invariant.id) ?? 0;
-  const costPenalty = Math.min(10, invariant.cost.actions * 0.2);
-  const priority = confidence + provenance + weight * 2 + Math.min(8, gain) - costPenalty;
+  const actionWeight = actionWeightFor(invariant, options.actionWeights);
+  const costPenalty = Math.min(10, invariant.cost.actions * 0.2 + actionWeight * 0.1);
+  const priority = confidence + provenance + weight * 2 + (packPriority - 3) +
+    Math.min(6, gain) - costPenalty;
   assert(Number.isFinite(priority), "probe priority must be finite");
   return Math.round(priority * 100) / 100;
 }
@@ -215,9 +309,10 @@ function coverageKeysFor(invariant: Invariant, matrix: InvariantCoverageMatrix):
   assert(invariant.id.length > 0, "probe coverage needs invariant");
   const keys = matrix.cells
     .filter((cell) => cell.invariantIds.includes(invariant.id))
-    .map((cell) => cell.key);
-  assert(keys.length <= 64, "probe coverage keys must stay bounded");
-  return keys.slice(0, 32);
+    .map((cell) => cell.key)
+    .slice(0, 32);
+  assert(keys.length <= 32, "probe coverage keys must stay bounded");
+  return keys;
 }
 
 export function planProbes(
@@ -285,10 +380,22 @@ export function planProbesForProfile(
   options: ProbePlanOptions = {},
 ): readonly ProbeTask[] {
   assert(profile.version === 1, "probe profile must be valid");
+  const policy = profile.explorationPolicy;
+  const breadthDepthBudget = Math.max(1, Math.min(64_000, policy.breadth * policy.depth * 4));
+  const maxProbes = Math.min(
+    options.maxProbes ?? policy.maxProbes,
+    128,
+    breadthDepthBudget,
+  );
+  const maxActions = Math.min(
+    120,
+    Math.max(1, options.maxActions ?? breadthDepthBudget),
+  );
   return planProbes(model, invariants, {
-    maxProbes: Math.min(options.maxProbes ?? profile.explorationPolicy.maxProbes, 128),
-    maxActions: options.maxActions ?? 120,
-    riskWeights: options.riskWeights ?? profile.explorationPolicy.riskWeights,
+    maxProbes,
+    maxActions,
+    riskWeights: options.riskWeights ?? policy.riskWeights,
+    actionWeights: options.actionWeights ?? policy.actionWeights,
   });
 }
 

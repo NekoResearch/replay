@@ -81,7 +81,11 @@ import {
   type ProbeTask,
 } from "../core/invariants/probe.ts";
 import type { Invariant } from "../core/invariants/invariant.ts";
-import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
+import {
+  isIgnoredRoute,
+  type InvariantProfile,
+  type InvariantProfileBinding,
+} from "../core/invariants/profile.ts";
 import {
   applyReviewPolicy,
   applyRuntimeInvariants,
@@ -1048,6 +1052,34 @@ function writeDirectionsArtifact(
   return "directions.json";
 }
 
+function writeCrossLensArtifact(
+  artifactsDir: string,
+  sessionId: string,
+  groupId: string,
+  arm: DiscoveryArm,
+  links: readonly import("../core/invariants/links.ts").CrossLensLink[],
+): void {
+  assert(artifactsDir.length > 0 && sessionId.length > 0, "cross-lens artifact needs identity");
+  assert(groupId.length > 0 && arm.length > 0, "cross-lens artifact needs group and arm");
+  const text = `${JSON.stringify({
+    version: 1,
+    sessionId,
+    groupId,
+    arm,
+    links,
+  }, null, 2)}\n`;
+  assert(text.length > 0 && text.length <= MAX_REPORT_ARTIFACT_CHARS,
+    "cross-lens artifact bounded");
+  writeFileSync(join(artifactsDir, "cross-lens-links.json"), text);
+  assert(existsSync(join(artifactsDir, "cross-lens-links.json")),
+    "cross-lens artifact written");
+}
+
+function isTerminalStatus(status: SessionStatus): boolean {
+  assert(status.length > 0, "session status must exist");
+  return status === "completed" || status === "failed" || status === "stopped";
+}
+
 function persistConfirmedRegressions(
   root: string,
   sessionId: string,
@@ -1079,6 +1111,11 @@ function persistConfirmedRegressions(
           sourceSessionId: sessionId,
           lastRevision: revision,
           verdictAtCapture: verdict,
+          invariantId: finding.invariantId ?? null,
+          oracleSignature: finding.oracleSignature ?? null,
+          profileId: finding.profileId ?? null,
+          profileRevision: finding.profileRevision ?? null,
+          profileHash: finding.profileHash ?? null,
         }),
       );
     } catch {
@@ -1625,6 +1662,7 @@ export class SessionManager {
       string,
       import("../core/invariants/profile.ts").SymbolExtractor
     >>,
+    invariantProfile: InvariantProfile,
   ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
@@ -1640,6 +1678,9 @@ export class SessionManager {
         record.verification?.driverConfig.faults.plan ?? null,
       ),
       symbolExtractors,
+      actionWaitMs: invariantProfile.tolerances.debounceMs,
+      eventualConsistencyMs: invariantProfile.tolerances.eventualConsistencyMs,
+      isIgnoredRoute: (route) => isIgnoredRoute(invariantProfile, route),
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
     const browser = new SerializedBrowser(driver);
@@ -2015,6 +2056,7 @@ export class SessionManager {
         profile,
         browserTargetUrl,
         symbolExtractors,
+        invariantBinding.config,
       );
       browser = launched.browser;
       if (controller.signal.aborted) {
@@ -2216,6 +2258,8 @@ export class SessionManager {
           faultPlan: record.verification?.driverConfig.faults.plan ?? null,
           proxyUrl: proxy?.entryUrl ?? null,
           timeoutMs: Math.min(1_800_000, Math.max(300_000, record.maxSteps * 5_000)),
+          shrink: invariantBinding.config.explorationPolicy.shrink,
+          reproductionRetries: invariantBinding.config.explorationPolicy.retry,
           signal: controller.signal,
         });
       } finally {
@@ -2242,26 +2286,27 @@ export class SessionManager {
         emit("findings_waived", { count: reviewed.waived });
       }
       if (record.groupId !== undefined && record.groupId !== null && record.groupId.length > 0) {
+        const groupId = record.groupId;
+        const arm = record.arm ?? direction.arm;
         const others = this.store.list().filter((session) =>
-          session.groupId === record.groupId && session.id !== id
+          session.groupId === groupId && session.id !== id
         );
         const current: SessionRecord = {
           ...record,
-          arm: record.arm ?? direction.arm,
+          arm,
           findings: state.findings,
         };
-        const links = buildCrossLensLinks([...others, current], record.groupId);
-        const linksText = `${JSON.stringify({
-          version: 1,
-          sessionId: id,
-          groupId: record.groupId,
-          arm: record.arm ?? direction.arm,
-          links,
-        }, null, 2)}\n`;
-        assert(linksText.length <= MAX_REPORT_ARTIFACT_CHARS, "cross-lens artifact bounded");
-        writeFileSync(join(this.store.artifactsDir(id), "cross-lens-links.json"), linksText);
+        const links = buildCrossLensLinks([...others, current], groupId);
+        writeCrossLensArtifact(this.store.artifactsDir(id), id, groupId, arm, links);
+        for (const session of others) {
+          if (!isTerminalStatus(session.status) || session.arm === null ||
+            session.arm === undefined) continue;
+          const dir = this.store.artifactsDir(session.id);
+          if (!existsSync(dir)) continue;
+          writeCrossLensArtifact(dir, session.id, groupId, session.arm, links);
+        }
         state.artifacts = { ...state.artifacts, crossLensLinks: "cross-lens-links.json" };
-        emit("cross_lens_links", { groupId: record.groupId, links: links.length });
+        emit("cross_lens_links", { groupId, links: links.length });
       }
       const finalInvariants = finalizeInvariants(
         runtimeFeedback.invariants,

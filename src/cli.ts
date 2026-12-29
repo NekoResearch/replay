@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   buildTarget,
   downTarget,
@@ -12,6 +13,14 @@ import { TargetError, UsageError } from "./errors.ts";
 import { assert, ManifestError } from "./manifest.ts";
 import { targetPaths, readManifest } from "./state.ts";
 import { closeSharedBrowsers } from "./server/browser.ts";
+import {
+  InvariantProfileFileError,
+  invariantProfilePath,
+  readInvariantProfileLayer,
+  resolveInvariantProfile,
+  writeInvariantProfileFile,
+} from "./server/invariant-profile.ts";
+import { InvariantProfileError } from "./core/invariants/profile.ts";
 import { checkExitCode, runCheck as runDeterministicCheck } from "./verifier/check.ts";
 import { assertBrowserEngine, type ShellBackend } from "./verifier/contracts.ts";
 import {
@@ -53,6 +62,7 @@ Target commands:
   exec    Run a command inside the instance: exec -- <cmd...>
   verify  Build, boot, probe, reset, probe, destroy and report timings
   check   Run deterministic claims and regressions from fresh state, without an agent
+  invariant-profile  Read or write the target invariant profile
 
 Flags:
   --root <dir>      Project root containing .replay/target.json (default: cwd)
@@ -77,6 +87,11 @@ Check flags:
   --browser-engine <engine>  chromium, firefox or webkit (default chromium)
   --shell-driver <driver>    target-exec or remote-http (default target-exec)
   --fault-plan <name>        Fault plan from the verification profile
+
+Invariant profile flags:
+  --file <path>              Write an invariant profile from a JSON file
+  --set <json>               Write an invariant profile from inline JSON
+  --json                     Machine-readable output
 `;
 
 function assertArgvBounded(argv: readonly string[]): void {
@@ -557,6 +572,58 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
   process.exitCode = checkExitCode(result);
 }
 
+function parseInvariantProfileJson(text: string, label: string): Record<string, unknown> {
+  assert(label.length > 0, "profile json input needs a label");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new UsageError(`${label} must be valid JSON`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new UsageError(`${label} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function runInvariantProfile(flags: Flags, rest: string[]): Promise<void> {
+  assert(flags !== undefined, "invariant profile flags required");
+  assert(rest.length === 0, "invariant-profile takes no positional args");
+  const root = stringFlag(flags, "root", process.cwd());
+  const file = optionalStringFlag(flags, "file");
+  const set = optionalStringFlag(flags, "set");
+  if (file !== null && set !== null) {
+    throw new UsageError("use either --file or --set for invariant-profile");
+  }
+  if (file !== null) {
+    if (file.length > 1_000) throw new UsageError("--file path is too long");
+    writeInvariantProfileFile(root, parseInvariantProfileJson(
+      readFileSync(file, "utf8"),
+      "--file",
+    ));
+  } else if (set !== null) {
+    writeInvariantProfileFile(root, parseInvariantProfileJson(set, "--set"));
+  }
+  const layer = readInvariantProfileLayer(root);
+  const binding = resolveInvariantProfile(root, null);
+  if (boolFlag(flags, "json")) {
+    printJson({
+      path: invariantProfilePath(root),
+      profile: layer,
+      effective: binding.config,
+      id: binding.id,
+      revision: binding.revision,
+      hash: binding.hash,
+      source: binding.source,
+    });
+    return;
+  }
+  printLine(
+    `invariant profile ${binding.id} rev=${binding.revision} hash=${binding.hash.slice(0, 12)} ` +
+      `source=${binding.source} path=${invariantProfilePath(root)}`,
+  );
+}
+
 const COMMANDS: Record<string, CommandSpec> = {
   build: { flags: { ...COMMON_FLAGS }, handler: runBuild },
   up: {
@@ -602,6 +669,10 @@ const COMMANDS: Record<string, CommandSpec> = {
     },
     handler: runCheck,
   },
+  "invariant-profile": {
+    flags: { ...COMMON_FLAGS, file: "string", set: "string" },
+    handler: runInvariantProfile,
+  },
 };
 
 export function isTargetCommand(command: string): boolean {
@@ -636,7 +707,8 @@ if (import.meta.main) {
       process.exitCode = 2;
       return;
     }
-    if (error instanceof ManifestError || error instanceof TargetError) {
+    if (error instanceof ManifestError || error instanceof TargetError ||
+      error instanceof InvariantProfileError || error instanceof InvariantProfileFileError) {
       process.stderr.write(`error: ${error.message}\n`);
       process.exitCode = 1;
       return;
