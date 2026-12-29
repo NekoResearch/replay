@@ -2589,11 +2589,22 @@ describe("live replay browser integration", () => {
       const server = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
-        fetch() {
-          return new Response(
-            "<html><body><div role=\"progressbar\" aria-label=\"Loading\"></div></body></html>",
-            { headers: { "content-type": "text/html; charset=utf-8" } },
-          );
+        fetch(request) {
+          const path = new URL(request.url).pathname;
+          const progressbars = Array.from({ length: 95 }, (_, index) =>
+            `<div role="progressbar" aria-label="Loading ${index}"></div>`
+          ).join("");
+          const body = path === "/hidden"
+            ? "<main>Ready content</main><div style=\"display:none\">" +
+              "<div role=\"progressbar\" aria-label=\"Loading\"></div></div>"
+            : path === "/many"
+              ? progressbars + "<button>Save</button>"
+              : path === "/busy"
+                ? "<div aria-busy=\"true\">Fetching data...</div>"
+                : "<div role=\"progressbar\" aria-label=\"Loading\"></div>";
+          return new Response(`<html><body>${body}</body></html>`, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
         },
       });
       const artifactsDir = join(tempRoot, "progressbar-snapshot");
@@ -2611,6 +2622,23 @@ describe("live replay browser integration", () => {
         expect(snapshot.symbols?.["page.loading"]).toBe(true);
         expect(snapshot.symbols?.["page.ready"]).toBe(false);
         expect(snapshot.symbols?.["page.content"]).toBe(false);
+        const hidden = await browser.execute("navigate", {
+          url: `http://127.0.0.1:${server.port}/hidden`,
+        }, 1);
+        expect(hidden.snapshot?.symbols?.["page.loading"]).toBe(false);
+        expect(hidden.snapshot?.symbols?.["page.ready"]).toBe(true);
+        expect(hidden.snapshot?.symbols?.["page.content"]).toBe(true);
+        const many = await browser.execute("navigate", {
+          url: `http://127.0.0.1:${server.port}/many`,
+        }, 2);
+        expect(many.snapshot?.elements.some((element) => element.label === "Save")).toBe(true);
+        expect(many.snapshot?.elements.filter((element) => element.role === "progressbar").length)
+          .toBeLessThanOrEqual(8);
+        const busy = await browser.execute("navigate", {
+          url: `http://127.0.0.1:${server.port}/busy`,
+        }, 3);
+        expect(busy.snapshot?.symbols?.["page.loading"]).toBe(true);
+        expect(busy.snapshot?.symbols?.["page.ready"]).toBe(false);
       } finally {
         await browser.close().catch(() => undefined);
         server.stop(true);

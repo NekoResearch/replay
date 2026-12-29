@@ -884,8 +884,9 @@ The design is implemented in the following modules and adapters.
 - Built-in templates carry executable expression, temporal, detector or layout
   predicates. Runtime snapshots automatically provide generic `page.ready`
   (rendered non-loading content present and not loading), `page.loading`
-  (structural loading roles including progressbar/status/alert/aria-busy captured
-  even for zero-size indicators, or exact loading/please-wait labels and messages)
+  (structural progressbar roles and aria-busy containers captured even for
+  zero-size indicators without displacing interactive controls, with hidden
+  ancestors excluded, or exact loading/please-wait labels and messages)
   and `page.content` (rendered non-loading content present) symbols, so
   implicit runtime, temporal and navigation templates execute without profile
   authoring rather than remaining unconditionally true; loading resolution

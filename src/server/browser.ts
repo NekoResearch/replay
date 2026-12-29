@@ -211,7 +211,8 @@ function snapshotLoadingElement(element: BrowserSnapshot["elements"][number]): b
   assert(element !== null && typeof element === "object", "loading element must be an object");
   assert(typeof element.role === "string" && typeof element.label === "string",
     "loading element role and label must be text");
-  return /^(loading|spinner|progressbar)$/i.test(element.role) ||
+  const ariaBusy = typeof element.detail === "string" && element.detail.includes("aria-busy=true");
+  return /^(loading|spinner|progressbar|status|alert)$/i.test(element.role) || ariaBusy ||
     /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(element.label.trim());
 }
 
@@ -236,6 +237,11 @@ export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements
 const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
+const MAX_LOADING_ELEMENTS = 8;
+const LOADING_SELECTORS = [
+  '[role="progressbar"]',
+  '[aria-busy="true"]',
+];
 const ACTION_WAIT_MS = 250;
 const CLICK_TIMEOUT_MS = 12_000;
 const SEMANTIC_WAIT_MS = 1_500;
@@ -284,10 +290,6 @@ const ELEMENT_SELECTORS = [
   '[role="checkbox"]',
   '[role="switch"]',
   '[role="radio"]',
-  '[role="progressbar"]',
-  '[role="status"]',
-  '[role="alert"]',
-  '[aria-busy="true"]',
   '[contenteditable="true"]',
   "[onclick]",
 ];
@@ -366,32 +368,39 @@ const CURSOR_OVERLAY_SCRIPT = String.raw`(() => {
 
 const SNAPSHOT_SCRIPT = String.raw`(() => {
   const SELECTOR = ${JSON.stringify(ELEMENT_SELECTORS.join(","))};
+  const LOADING_SELECTOR = ${JSON.stringify(LOADING_SELECTORS.join(","))};
   const norm = (value) => (value || "").replace(/\s+/g, " ").trim();
+  const ancestorHidden = (node) => {
+    let ancestor = node.parentElement;
+    for (let depth = 0; depth < 12 && ancestor; depth += 1) {
+      const style = getComputedStyle(ancestor);
+      if (style.display === "none" || style.visibility === "hidden" ||
+          Number(style.opacity) === 0) {
+        return true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+    return false;
+  };
   document.querySelectorAll("[data-replay-ref]").forEach((node) => {
     node.removeAttribute("data-replay-ref");
   });
   const elements = [];
   const seen = new Set();
   let index = 1;
-  for (const node of document.querySelectorAll(SELECTOR)) {
-    if (index > ${MAX_ELEMENTS}) {
-      break;
-    }
-    if (seen.has(node)) {
-      continue;
-    }
+  const captureNode = (node, forceLoading) => {
+    if (index > ${MAX_ELEMENTS}) return;
+    if (seen.has(node)) return;
     seen.add(node);
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
     const explicitRole = (node.getAttribute("role") || "").toLowerCase();
-    const structuralLoading = explicitRole === "progressbar" || explicitRole === "status" ||
-      explicitRole === "alert" || node.getAttribute("aria-busy") === "true";
+    const structuralLoading = explicitRole === "progressbar" ||
+      node.getAttribute("aria-busy") === "true";
     const invisible = style.visibility === "hidden" || style.display === "none" ||
-      Number(style.opacity) === 0;
+      Number(style.opacity) === 0 || ancestorHidden(node);
     const zeroSize = rect.width <= 0 || rect.height <= 0;
-    if (invisible || (zeroSize && !structuralLoading)) {
-      continue;
-    }
+    if (invisible || (zeroSize && !structuralLoading && !forceLoading)) return;
     const tag = node.tagName.toLowerCase();
     const ref = "e" + index++;
     node.setAttribute("data-replay-ref", ref);
@@ -425,6 +434,7 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
       (tag === "canvas" ? "[canvas]" : "");
     const label = norm(labelSource).slice(0, 140);
     const detail = [];
+    if (node.getAttribute("aria-busy") === "true") detail.push("aria-busy=true");
     if (tag === "input" || tag === "textarea") {
       const placeholder = node.getAttribute("placeholder");
       const value = "value" in node ? String(node.value || "") : "";
@@ -448,6 +458,17 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
       detail.push("disabled");
     }
     elements.push({ ref, role, label, detail: detail.join(" ") });
+  };
+  for (const node of document.querySelectorAll(SELECTOR)) {
+    if (index > ${MAX_ELEMENTS - MAX_LOADING_ELEMENTS}) break;
+    captureNode(node, false);
+  }
+  let loadingCaptured = 0;
+  for (const node of document.querySelectorAll(LOADING_SELECTOR)) {
+    if (loadingCaptured >= ${MAX_LOADING_ELEMENTS} || index > ${MAX_ELEMENTS}) break;
+    const before = elements.length;
+    captureNode(node, true);
+    if (elements.length > before) loadingCaptured += 1;
   }
   const viewport = { width: window.innerWidth, height: window.innerHeight };
   const layout = [];
