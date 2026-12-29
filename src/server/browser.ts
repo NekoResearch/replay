@@ -570,6 +570,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
   private readonly needsNetworkSymbols: boolean;
   private readonly responseRecords: NetworkResponseRecord[] = [];
+  private readonly pendingResponses = new Set<Promise<void>>();
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -832,8 +833,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     try {
       const headers = await response.allHeaders();
       const contentType = headers["content-type"] ?? "";
+      const declaredBytes = Number(headers["content-length"] ?? "0");
+      const tooLarge = Number.isFinite(declaredBytes) && declaredBytes > 500_000;
       let body = "";
-      if (contentType.includes("json") || contentType.includes("text")) {
+      if (!tooLarge && (contentType.includes("json") || contentType.includes("text"))) {
         let timer: ReturnType<typeof setTimeout> | null = null;
         const timeout = new Promise<string>((resolve) => {
           timer = setTimeout(() => resolve(""), 2_000);
@@ -869,8 +872,11 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
     }
-    if (this.needsNetworkSymbols) {
-      void this.captureResponse(response);
+    if (this.needsNetworkSymbols && this.pendingResponses.size < 8) {
+      const capture = this.captureResponse(response).finally(() => {
+        this.pendingResponses.delete(capture);
+      });
+      this.pendingResponses.add(capture);
     }
     if (response.status() >= 500) {
       this.remember(
@@ -902,6 +908,20 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
   }
 
+  private async awaitPendingResponses(): Promise<void> {
+    assert(this.pendingResponses.size <= 8, "pending response captures must stay bounded");
+    if (this.pendingResponses.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => resolve(), 1_000);
+    });
+    try {
+      await Promise.race([Promise.allSettled([...this.pendingResponses]), timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   private async captureSnapshot(): Promise<BrowserSnapshot> {
     if (await this.pageIsClosed()) {
       return { url: this.targetUrl, title: "", elements: [], text: "" };
@@ -918,6 +938,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       this.lastRefs.set(element.ref, element);
     }
     const extractorCount = Object.keys(this.symbolExtractors).length;
+    if (extractorCount > 0) await this.awaitPendingResponses();
     const symbols = extractorCount === 0
       ? {}
       : await extractBrowserSymbols(

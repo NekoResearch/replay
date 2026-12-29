@@ -21,6 +21,7 @@ import type { Invariant } from "./invariants/invariant.ts";
 import type { SoftwareModel } from "./invariants/model.ts";
 import type { DiscoveryArm } from "./arms.ts";
 import { validateInvariants } from "./invariants/validation.ts";
+import { filterInvariantsForArm } from "./invariants/policy.ts";
 import {
   renderBoundaryGuidance,
   renderInvariantTasks,
@@ -503,16 +504,17 @@ export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPr
   const stamp = { id: profile.id, revision: profile.revision, hash: profileHash };
   const model = input.model ?? buildBlackBoxModel(evidence, profile, stamp);
   const brief = `${input.targetDescription ?? ""}\n${input.instruction ?? ""}`;
+  const arm = input.arm ?? "black-box";
   const invariants = input.invariants === undefined
     ? validateInvariants(deriveInvariantCandidates({
       model,
-      arm: input.arm ?? "black-box",
+      arm,
       brief,
       instruction: input.instruction ?? "",
       profile,
       profileHash,
-    }), { model, arm: input.arm ?? "black-box" }).accepted
-    : input.invariants;
+    }), { model, arm }).accepted
+    : filterInvariantsForArm(input.invariants, arm);
   const responsive = model.capabilities.some((capability) => capability.id === "responsive") ||
     RESPONSIVE_PATTERN.test(`${input.instruction ?? ""}\n${input.targetDescription ?? ""}`);
   const checklist = checklistFor(
@@ -535,7 +537,7 @@ export function buildDiscoveryPrepass(input: DiscoveryPrepassInput): DiscoveryPr
     responsive,
     profileHash,
     viewports: effectiveViewports(profile),
-    arm: input.arm ?? "black-box",
+    arm,
   };
   assert(prepass.checklist.length >= 1 && prepass.checklist.length <= MAX_CHECKLIST_CHECKS,
     "prepass checklist bounded");

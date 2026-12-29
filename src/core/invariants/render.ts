@@ -7,7 +7,7 @@ import {
 import type { Invariant } from "./invariant.ts";
 import type { ProbeTask } from "./probe.ts";
 import type { InvariantEvaluationResult } from "./eval.ts";
-import { isSourceDerived } from "./policy.ts";
+import { invariantVisibleToArm } from "./policy.ts";
 import type { DiscoveryArm } from "../arms.ts";
 
 export interface RenderOptions {
@@ -85,8 +85,7 @@ export function renderInvariantTasks(
     if (rendered >= maxTasks) break;
     if (invariant.validationStatus === "falsified" ||
       invariant.validationStatus === "quarantined") continue;
-    if (options.arm !== undefined && options.arm === "black-box" &&
-      isSourceDerived(invariant.provenance)) {
+    if (options.arm !== undefined && !invariantVisibleToArm(invariant, options.arm)) {
       continue;
     }
     const block = [invariantLine(invariant), probeLine(invariant), oracleLine(invariant)];

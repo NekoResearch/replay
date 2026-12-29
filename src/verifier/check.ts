@@ -10,6 +10,7 @@ import {
 import { join, resolve, sep } from "node:path";
 import { UsageError } from "../errors.ts";
 import { profileExtractors } from "../core/invariants/derivation.ts";
+import { buildPlanningInvariants } from "../server/invariant-session.ts";
 import {
   resolveInvariantProfile,
   type InvariantProfileBinding,
@@ -587,12 +588,26 @@ function refereeOptionsFor(
 ): RefereeOptions {
   const modeProbe = runtime.modeProbe;
   const baseProbe = runtime.baseProbe;
+  const invariantContext = buildPlanningInvariants({
+    binding: input.invariantBinding,
+    arm: "black-box",
+    targetId: input.manifest.id,
+    targetName: input.manifest.name,
+    targetDescription: null,
+    targetUrl: runtime.entryUrl,
+    instruction: "",
+    source: null,
+    revision: null,
+    base: null,
+  });
   const options: RefereeOptions = {
     sessionId: input.checkId,
     artifactsDir: input.artifactsDir,
     mode: "verified",
     target: { root: input.paths.root, instance: input.instanceName },
     profile: input.profile,
+    invariants: invariantContext.invariants,
+    arm: "black-box",
     scenario: [],
     scenarioOverflow: false,
     candidates: [],

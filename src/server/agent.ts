@@ -1338,8 +1338,11 @@ function evaluateOnlineInvariants(
   const changed: InvariantEvaluationResult[] = [];
   for (const result of evaluations) {
     const previous = state.onlineEvaluations.get(result.invariantId);
-    if (previous?.status !== result.status) changed.push(result);
-    state.onlineEvaluations.set(result.invariantId, result);
+    const merged = previous?.status === "falsified" && result.status !== "falsified"
+      ? previous
+      : result;
+    if (previous?.status !== merged.status) changed.push(merged);
+    state.onlineEvaluations.set(result.invariantId, merged);
   }
   if (changed.length > 0) {
     state.ctx.onEvent("invariant_evaluation", {

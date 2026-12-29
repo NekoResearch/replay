@@ -764,6 +764,16 @@ type EvalTask =
   | { readonly kind: "foldAfter"; readonly name: string; readonly lambda: Extract<Expression,
       { readonly kind: "lambda" }>; readonly items: readonly DataValue[];
       readonly nextIndex: number; readonly accumulator: DataValue;
+      readonly context: ExpressionContext }
+  | { readonly kind: "keyFold"; readonly name: string; readonly lambda: Extract<Expression,
+      { readonly kind: "lambda" }>; readonly items: readonly DataValue[];
+      readonly index: number; readonly seen: readonly DataValue[];
+      readonly previous: DataValue | null; readonly direction: string;
+      readonly context: ExpressionContext }
+  | { readonly kind: "keyFoldAfter"; readonly name: string; readonly lambda: Extract<Expression,
+      { readonly kind: "lambda" }>; readonly items: readonly DataValue[];
+      readonly nextIndex: number; readonly seen: readonly DataValue[];
+      readonly previous: DataValue | null; readonly direction: string;
       readonly context: ExpressionContext };
 
 class EvaluationFailure extends Error {
@@ -955,8 +965,11 @@ function stringArg(value: DataValue): string {
   return value;
 }
 
+const COLLECTION_MAX = 500;
+
 function collectionArg(value: DataValue): readonly DataValue[] {
   if (!Array.isArray(value)) fail("function needs an array");
+  if (value.length > COLLECTION_MAX) fail("collection is too large");
   return value;
 }
 
@@ -1057,7 +1070,10 @@ function invokeCollectionScalar(
     const container = dataValue(args[0] ?? { kind: "data", value: null });
     const needle = dataValue(args[1] ?? { kind: "data", value: null });
     if (typeof container === "string") return container.includes(stringArg(needle));
-    if (Array.isArray(container)) return container.some((item) => valueEqual(item, needle));
+    if (Array.isArray(container)) {
+      if (container.length > COLLECTION_MAX) fail("collection is too large");
+      return container.some((item) => valueEqual(item, needle));
+    }
     fail("contains needs a string or array");
   }
   if (name === "unique" || name === "distinct") {
@@ -1192,6 +1208,118 @@ function invokeCollectionFunction(
   return false;
 }
 
+function isKeyFoldFunction(name: string): boolean {
+  return name === "unique" || name === "distinct" || name === "sorted" ||
+    name === "sorted_by";
+}
+
+function startKeyFold(
+  name: string,
+  lambda: Extract<Expression, { readonly kind: "lambda" }>,
+  collection: readonly DataValue[],
+  direction: string,
+  context: ExpressionContext,
+  tasks: EvalTask[],
+): void {
+  assert(isKeyFoldFunction(name), "key fold needs collection key function");
+  if (collection.length > COLLECTION_MAX) fail("collection is too large");
+  if (name.startsWith("sorted") && direction !== "asc" && direction !== "desc") {
+    fail("sorted direction must be asc or desc");
+  }
+  tasks.push({
+    kind: "keyFold",
+    name,
+    lambda,
+    items: collection,
+    index: 0,
+    seen: [],
+    previous: null,
+    direction,
+    context,
+  });
+}
+
+function handleKeyFold(
+  task: Extract<EvalTask, { readonly kind: "keyFold" }>,
+  tasks: EvalTask[],
+): void {
+  assert(task.index >= 0 && task.index <= task.items.length, "key fold index bounded");
+  if (task.index >= task.items.length) {
+    tasks.push({
+      kind: "eval",
+      node: { kind: "literal", value: true },
+      context: task.context,
+    });
+    return;
+  }
+  const item = task.items[task.index];
+  if (item === undefined) fail("key fold item missing");
+  const bindings = { ...(task.context.bindings ?? {}), [task.lambda.parameter]: item };
+  tasks.push({
+    kind: "keyFoldAfter",
+    name: task.name,
+    lambda: task.lambda,
+    items: task.items,
+    nextIndex: task.index + 1,
+    seen: task.seen,
+    previous: task.previous,
+    direction: task.direction,
+    context: task.context,
+  });
+  tasks.push({ kind: "eval", node: task.lambda.body, context: { ...task.context, bindings } });
+}
+
+function handleKeyFoldAfter(
+  task: Extract<EvalTask, { readonly kind: "keyFoldAfter" }>,
+  values: InternalValue[],
+  tasks: EvalTask[],
+): void {
+  assert(task.nextIndex >= 1, "key fold next index must advance");
+  const produced = values.pop();
+  if (produced === undefined) fail("key fold produced no value");
+  const key = dataValue(produced);
+  let nextSeen = task.seen;
+  let nextPrevious = task.previous;
+  if (task.name === "unique" || task.name === "distinct") {
+    if (task.seen.some((entry) => valueEqual(entry, key))) {
+      tasks.push({
+        kind: "eval",
+        node: { kind: "literal", value: false },
+        context: task.context,
+      });
+      return;
+    }
+    if (task.seen.length >= COLLECTION_MAX) fail("unique key set is too large");
+    nextSeen = [...task.seen, key];
+  } else {
+    if (task.previous !== null) {
+      const ordered = task.direction === "asc"
+        ? compareOrdered("lte", task.previous, key)
+        : compareOrdered("gte", task.previous, key);
+      if (!ordered) {
+        tasks.push({
+          kind: "eval",
+          node: { kind: "literal", value: false },
+          context: task.context,
+        });
+        return;
+      }
+    }
+    nextPrevious = key;
+  }
+  tasks.push({
+    kind: "keyFold",
+    name: task.name,
+    lambda: task.lambda,
+    items: task.items,
+    index: task.nextIndex,
+    seen: nextSeen,
+    previous: nextPrevious,
+    direction: task.direction,
+    context: task.context,
+  });
+}
+
 function handleInvoke(
   task: Extract<EvalTask, { readonly kind: "invoke" }>,
   values: InternalValue[],
@@ -1205,6 +1333,12 @@ function handleInvoke(
   if (second !== undefined && second.kind === "lambda" && first !== undefined) {
     const collection = collectionArg(dataValue(first));
     if (invokeCollectionFunction(task.name, second.expression, collection, task.context, tasks)) {
+      return;
+    }
+    if (isKeyFoldFunction(task.name)) {
+      const directionArg = args[2];
+      const direction = directionArg === undefined ? "asc" : stringArg(dataValue(directionArg));
+      startKeyFold(task.name, second.expression, collection, direction, task.context, tasks);
       return;
     }
     if (task.name === "map_count" || task.name === "filter_count") {
@@ -1366,6 +1500,10 @@ function runExpression(
       handleFold(task, tasks);
     } else if (task.kind === "foldAfter") {
       handleFoldAfter(task, values, tasks);
+    } else if (task.kind === "keyFold") {
+      handleKeyFold(task, tasks);
+    } else if (task.kind === "keyFoldAfter") {
+      handleKeyFoldAfter(task, values, tasks);
     }
   }
   if (values.length !== 1) fail("expression did not produce one value");
@@ -1462,9 +1600,18 @@ function evaluateTemporalAlways(
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
   assert(formula.kind === "always", "always helper needs always formula");
+  let unverifiableIndex: number | null = null;
   for (let index = 0; index < observations.length; index += 1) {
     const result = predicateAt(formula.operand, observations[index]);
-    if (result.status !== "true") return { ...result, failedIndex: index };
+    if (result.status === "false") return { ...result, failedIndex: index };
+    if (result.status === "unverifiable" && unverifiableIndex === null) unverifiableIndex = index;
+  }
+  if (unverifiableIndex !== null) {
+    return {
+      status: "unverifiable",
+      reason: "always predicate was unverifiable on at least one observation",
+      failedIndex: unverifiableIndex,
+    };
   }
   return {
     status: "true",
@@ -1478,11 +1625,20 @@ function evaluateTemporalEventually(
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
   assert(formula.kind === "eventually", "eventually helper needs eventually formula");
+  let sawUnverifiable = false;
   for (let index = 0; index < observations.length; index += 1) {
     const result = predicateAt(formula.operand, observations[index]);
     if (result.status === "true") {
       return { status: "true", reason: "eventually predicate held", failedIndex: null };
     }
+    if (result.status === "unverifiable") sawUnverifiable = true;
+  }
+  if (sawUnverifiable) {
+    return {
+      status: "unverifiable",
+      reason: "eventually predicate was unverifiable and never held",
+      failedIndex: null,
+    };
   }
   return {
     status: "false",
@@ -1512,17 +1668,32 @@ function evaluateTemporalWithin(
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
   assert(formula.kind === "within", "within helper needs within formula");
-  const limit = Math.min(observations.length, formula.steps + 1);
-  for (let index = 1; index < limit; index += 1) {
+  if (observations.length < formula.steps + 1) {
+    return {
+      status: "unverifiable",
+      reason: "within window is incomplete",
+      failedIndex: null,
+    };
+  }
+  let sawUnverifiable = false;
+  for (let index = 1; index <= formula.steps; index += 1) {
     const result = predicateAt(formula.operand, observations[index]);
     if (result.status === "true") {
       return { status: "true", reason: "within predicate held", failedIndex: null };
     }
+    if (result.status === "unverifiable") sawUnverifiable = true;
+  }
+  if (sawUnverifiable) {
+    return {
+      status: "unverifiable",
+      reason: "within predicate was unverifiable during the window",
+      failedIndex: null,
+    };
   }
   return {
     status: "false",
     reason: `within predicate did not hold within ${formula.steps} steps`,
-    failedIndex: limit - 1,
+    failedIndex: formula.steps,
   };
 }
 
@@ -1531,20 +1702,28 @@ function evaluateTemporalImplication(
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
   assert(formula.kind === "implies", "implication helper needs implication formula");
+  let unverifiableIndex: number | null = null;
   for (let index = 0; index < observations.length; index += 1) {
     const antecedent = predicateAt(formula.antecedent, observations[index]);
     if (antecedent.status === "false") continue;
+    if (antecedent.status === "unverifiable") {
+      if (unverifiableIndex === null) unverifiableIndex = index;
+      continue;
+    }
     const consequent = predicateAt(formula.consequent, observations[index]);
-    if (antecedent.status === "true" && consequent.status !== "true") {
-      return { status: consequent.status, reason: consequent.reason, failedIndex: index };
+    if (consequent.status === "false") {
+      return { status: "false", reason: consequent.reason, failedIndex: index };
     }
-    if (antecedent.status === "unverifiable" || consequent.status === "unverifiable") {
-      return {
-        status: "unverifiable",
-        reason: "implication predicate was unverifiable",
-        failedIndex: index,
-      };
+    if (consequent.status === "unverifiable" && unverifiableIndex === null) {
+      unverifiableIndex = index;
     }
+  }
+  if (unverifiableIndex !== null) {
+    return {
+      status: "unverifiable",
+      reason: "implication predicate was unverifiable",
+      failedIndex: unverifiableIndex,
+    };
   }
   return { status: "true", reason: "implication held on every observation", failedIndex: null };
 }

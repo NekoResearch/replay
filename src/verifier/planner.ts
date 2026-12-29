@@ -612,6 +612,36 @@ function buildWorkDirections(
   return { directions, strategy };
 }
 
+function buildArmLensDirections(
+  arm: DiscoveryArm,
+  count: number,
+  startIndex: number,
+  probes: readonly ProbeTask[],
+  invariants: readonly Invariant[],
+  maxSteps: number,
+): PlannedDirection[] {
+  assert(count >= 0 && count <= EXPLORATION_LENSES.length, "arm lens count bounded");
+  assert(startIndex >= 0, "arm lens start index must be non-negative");
+  const bundles = lensProbeBundles(probes, invariants, arm);
+  const lensOrder = orderedLensIndices(bundles);
+  const source = arm === "black-box" ? "black-box-lens" : "white-box-lens";
+  const directions: PlannedDirection[] = [];
+  for (let offset = 0; offset < count; offset += 1) {
+    const index = startIndex + offset;
+    const lensIndex = lensOrder[offset % lensOrder.length] ?? offset % EXPLORATION_LENSES.length;
+    const priority = probes.length > 0
+      ? Math.max(1, Math.min(5, 6 - index))
+      : Math.min(5, index + 1);
+    directions.push(lensDirection(index, arm, source, maxSteps, priority, {
+      lensIndex,
+      bundles,
+      invariants,
+    }));
+  }
+  assert(directions.length === count, "arm lens directions match requested count");
+  return directions;
+}
+
 function buildArmDiscoveryDirections(
   input: PlanInput,
   capacity: { readonly maxParallel: number; readonly requestedDirections: number | null },
@@ -621,8 +651,6 @@ function buildArmDiscoveryDirections(
   const maxSteps = input.maxSteps ?? 40;
   const probes = input.probes ?? [];
   const invariants = input.invariants ?? [];
-  const bundles = lensProbeBundles(probes, invariants, arms[0] ?? "black-box");
-  const lensOrder = orderedLensIndices(bundles);
   const riskDirections = enrichRiskDirections(
     (input.riskDirections ?? []).filter((direction) =>
       direction.arm === "white-box" && direction.source === "code-risk"
@@ -644,14 +672,9 @@ function buildArmDiscoveryDirections(
   let blackCount = 0;
   if (arms.includes("black-box")) {
     blackCount = arms.length > 1 ? 1 : totalCap;
-    for (let index = 0; index < blackCount; index += 1) {
-      const lensIndex = lensOrder[index % lensOrder.length] ?? index;
-      const priority = probes.length > 0
-        ? Math.max(1, Math.min(5, 6 - index))
-        : Math.min(5, index + 1);
-      directions.push(lensDirection(index, "black-box", "black-box-lens", maxSteps,
-        priority, { lensIndex, bundles, invariants }));
-    }
+    directions.push(...buildArmLensDirections(
+      "black-box", blackCount, 0, probes, invariants, maxSteps,
+    ));
   }
   let whiteCount = 0;
   if (arms.includes("white-box")) {
@@ -662,20 +685,9 @@ function buildArmDiscoveryDirections(
       whiteCount = selectedRisk.length;
     } else {
       const fallbackCount = Math.min(EXPLORATION_LENSES.length, Math.max(1, remaining));
-      for (let index = 0; index < fallbackCount; index += 1) {
-        const rank = blackCount + index;
-        const lensIndex = lensOrder[rank % lensOrder.length] ?? rank;
-        const priority = probes.length > 0
-          ? Math.max(1, Math.min(5, 6 - rank))
-          : Math.min(5, rank + 1);
-        directions.push(
-          lensDirection(rank, "white-box", "white-box-lens", maxSteps, priority, {
-            lensIndex,
-            bundles,
-            invariants,
-          }),
-        );
-      }
+      directions.push(...buildArmLensDirections(
+        "white-box", fallbackCount, blackCount, probes, invariants, maxSteps,
+      ));
       whiteCount = fallbackCount;
     }
   }
@@ -895,6 +907,14 @@ export function buildCheckPlan(input: CheckPlanInput): VerificationPlan {
   assert(plan.directions[0]?.regressionIds.length === plan.selectedRegressionIds.length,
     "check plan regressions");
   return plan;
+}
+
+export function planForArm(plan: VerificationPlan, arm: DiscoveryArm): VerificationPlan {
+  assert(plan.version === 1, "plan arm projection needs version one");
+  assert(arm === "black-box" || arm === "white-box", "plan arm projection needs valid arm");
+  const directions = plan.directions.filter((direction) => direction.arm === arm);
+  assert(directions.length <= plan.directions.length, "arm projection cannot grow directions");
+  return { ...plan, arms: [arm], directions };
 }
 
 export function serializePlan(plan: VerificationPlan): string {

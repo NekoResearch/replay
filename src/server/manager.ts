@@ -47,6 +47,7 @@ import {
 import {
   MAX_PLANNED_DIRECTIONS,
   buildVerificationPlan,
+  planForArm,
   writeVerificationPlan,
   type PlannedDirection,
   type VerificationPlan,
@@ -707,6 +708,17 @@ function buildStartPlanFor(args: {
   return plan;
 }
 
+function assertChromiumForEngine(engine: string): void {
+  assert(engine.length > 0, "browser engine must be present");
+  if (engine !== "chromium") return;
+  const chromium = chromiumStatus();
+  if (chromium.installed) return;
+  throw new SessionInputError(
+    `Chromium is not installed at ${chromium.executablePath}. ` +
+      `Run "${chromium.installCommand}" to install it.`,
+  );
+}
+
 function emptyQueuedArtifacts(): SessionRecord["artifacts"] {
   const artifacts: SessionRecord["artifacts"] = {
     video: null,
@@ -1021,7 +1033,7 @@ function writeDirectionsArtifact(
     version: 1,
     arms: plan.arms,
     selectedDirection: direction,
-    directions: plan.directions,
+    directions: plan.directions.filter((item) => item.arm === direction.arm),
     riskPlan: planning,
     dropped: planning?.dropped ?? [],
     plannerError: planning?.error ?? null,
@@ -1329,14 +1341,8 @@ export class SessionManager {
     assert(raw !== null && typeof raw === "object", "session request must be an object");
     assert(this.active.size <= maxActiveSessions(), "active session count must stay bounded");
     const input = normalizeInput(raw, this.targets);
+    assertChromiumForEngine(input.verification.browserEngine);
     const resolved = await resolveRunModel(this.catalog, input.requestedModel);
-    const chromium = chromiumStatus();
-    if (input.verification.browserEngine === "chromium" && !chromium.installed) {
-      throw new SessionInputError(
-        `Chromium is not installed at ${chromium.executablePath}. ` +
-          `Run "${chromium.installCommand}" to install it.`,
-      );
-    }
     const freshContext = await resolveStartFreshContext(input);
     const source = await loadSourceContext(input.repoRoot);
     const profile = readProfileForStart(input.targetRoot);
@@ -1390,6 +1396,20 @@ export class SessionManager {
       startedAt,
       invariantBinding,
     );
+    this.enqueueRecords(sessions, plan, planning, freshContext);
+    this.drainQueue();
+    assert(sessions.length === plan.directions.length, "created sessions match plan");
+    assert(sessions.length <= MAX_DIRECTIONS, "created sessions must stay bounded");
+    return { sessions, groupId };
+  }
+
+  private enqueueRecords(
+    sessions: readonly SessionRecord[],
+    plan: VerificationPlan,
+    planning: RiskPlanResult | null,
+    freshContext: FreshVerificationContext | null,
+  ): void {
+    assert(sessions.length <= MAX_DIRECTIONS, "queued records must stay bounded");
     for (const record of sessions) {
       const direction = selectDirection(plan, record);
       this.store.create(record);
@@ -1400,10 +1420,7 @@ export class SessionManager {
       this.queued.set(record.id, record);
       this.queuedOrder.push(record.id);
     }
-    this.drainQueue();
-    assert(sessions.length === plan.directions.length, "created sessions match plan");
-    assert(sessions.length <= MAX_DIRECTIONS, "created sessions must stay bounded");
-    return { sessions, groupId };
+    assert(this.queuedOrder.length <= MAX_PENDING_SESSIONS, "queued order must be bounded");
   }
 
   private drainQueue(): void {
@@ -2016,16 +2033,17 @@ export class SessionManager {
         plan.selectedRegressionIds.includes(scenario.id) &&
         direction.regressionIds.includes(scenario.id)
       );
-      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
+      const sessionPlan = planForArm(plan, direction.arm);
+      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), sessionPlan);
       state.artifacts = { ...state.artifacts, plan: planArtifact };
       const directionsArtifact = writeDirectionsArtifact(
         this.store.artifactsDir(id),
-        plan,
+        sessionPlan,
         direction,
         planning,
       );
       state.artifacts = { ...state.artifacts, directions: directionsArtifact };
-      emit("plan", { plan });
+      emit("plan", { plan: sessionPlan });
       emit("directions", {
         directionId: direction.id,
         arm: direction.arm,
@@ -2299,7 +2317,7 @@ export class SessionManager {
       const reportText = `${JSON.stringify({
         version: 1,
         sessionId: id,
-        plan,
+        plan: sessionPlan,
         referee: referee.report,
         findings: state.findings,
         quarantinedFindings: referee.quarantinedFindings,

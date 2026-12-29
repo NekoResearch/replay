@@ -51,11 +51,81 @@ interface TemplateSpec {
   readonly anyCapabilities?: readonly string[];
   readonly requiredSymbols?: readonly string[];
   readonly provenance?: InvariantProvenance;
+  readonly formula?: string | null;
   readonly cost?: { readonly actions: number; readonly tokens: number };
   readonly tags?: readonly string[];
   readonly navigate?: string | null;
   readonly actions?: readonly ReturnType<typeof probeAction>[];
 }
+
+const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
+  "implicit_runtime.blank_shell": "page.ready == true",
+  "implicit_runtime.stuck_loading": "page.ready == true",
+  "implicit_runtime.unresponsive_interaction": "page.ready == true",
+  "field.domain": "field.value in field.allowed",
+  "field.range": "field.value >= field.min && field.value <= field.max",
+  "field.format": "matches(field.value, field.pattern)",
+  "field.required": "len(field.value) > 0",
+  "field.default": "field.value == field.default",
+  "field.normalization": "field.normalized == field.expected",
+  "field.equality": "field.actual == field.expected",
+  "field.uniqueness": "field.duplicate_count == 0",
+  "field.monotonicity": "field.current >= field.previous",
+  "field.finite_set": "field.value in field.allowed",
+  "field.bounds": "field.value >= field.min && field.value <= field.max",
+  "collection.count_equals_rows": "count == len(rows)",
+  "collection.membership": "subset(expected, rows)",
+  "collection.exclusion": "disjoint(excluded, rows)",
+  "collection.uniqueness": "unique(rows, \"id\")",
+  "collection.ordering": "sorted(rows, \"order\")",
+  "collection.filter_subset": "subset(filtered, rows)",
+  "collection.conjunction_narrowing": "len(narrowed) <= len(baseline)",
+  "collection.sort_permutation":
+    "len(sorted_rows) == len(rows) && subset(sorted_rows, rows) && subset(rows, sorted_rows)",
+  "collection.pagination_partition": "len(page_rows) <= len(rows) && subset(page_rows, rows)",
+  "collection.page_size_limits": "len(page_rows) <= page_size",
+  "collection.reload_stability": "reloaded_rows == rows",
+  "operation.navigation_ok": "page.ready == true",
+  "operation.create_appears": "created_id in row_ids",
+  "operation.edit_reflects": "edit_actual == edit_expected",
+  "operation.delete_disappears": "deleted_count == 0",
+  "operation.read_matches_write": "read_value == written_value",
+  "operation.inverse_restores": "restored_state == original_state",
+  "operation.stale_record_rejected": "stale_status >= 400",
+  "operation.repeated_submit_idempotent": "duplicate_count <= 1",
+  "operation.stale_dialog_handled": "stale_submit_status >= 400",
+  "temporal.always": "page.ready == true",
+  "temporal.eventually": "page.ready == true",
+  "temporal.next": "page.ready == true",
+  "temporal.within": "page.ready == true",
+  "temporal.loading_resolves": "page.ready == true",
+  "temporal.error_clears_or_actionable": "page.ready == true",
+  "temporal.validation_preserves_input": "page.ready == true",
+  "metamorphic.input_permutation":
+    "len(permuted) == len(rows) && subset(permuted, rows) && subset(rows, permuted)",
+  "metamorphic.inclusion_exclusion": "len(restored) == len(rows)",
+  "metamorphic.ordering": "len(sorted_rows) == len(rows) && subset(sorted_rows, rows)",
+  "metamorphic.filtering": "subset(filtered, rows)",
+  "metamorphic.pagination": "len(pages_rows) == len(rows)",
+  "metamorphic.rename_propagation": "renamed_refs == expected_refs",
+  "metamorphic.duplicate_submit": "duplicate_count <= 1",
+  "metamorphic.role_difference": "role_mismatch_count == 0",
+  "metamorphic.mode_parity": "mode_mismatch_count == 0",
+  "metamorphic.api_ui_agreement": "api_value == ui_value",
+  "differential.base_head": "base_value == head_value",
+  "differential.role_difference": "role_mismatch_count == 0",
+  "differential.list_detail": "list_value == detail_value",
+  "differential.summary_count_rows": "summary_count == len(rows)",
+  "differential.api_render": "api_value == ui_value",
+  "role_security.protected_route_auth": "unauthenticated_status >= 300",
+  "role_security.role_visibility": "visible_forbidden_count == 0",
+  "role_security.operation_permission": "unauthorized_status >= 400",
+  "role_security.direct_url_boundary": "direct_access_status >= 300",
+  "role_security.cross_tenant_boundary": "cross_tenant_leak_count == 0",
+  "visual_layout.accessible_role_label":
+    "all(page.elements, e => len(e.role) > 0 && len(e.label) > 0)",
+  "inferred_observed.trace_regularity": "page.ready == true",
+};
 
 const DEFAULT_PROBE = makeProbe({
   strategy: "Observe current state, inspect relevant elements, and compare observed values.",
@@ -74,6 +144,13 @@ function template(pack: InvariantTemplatePack, spec: TemplateSpec): InvariantTem
         actions: spec.actions ?? [probeAction("snapshot")],
         shrinkHints: ["Remove actions that do not affect the invariant observation."],
       });
+  const oracleKind = spec.oracleKind ?? "expression";
+  const formulaText = spec.formula === undefined
+    ? DEFAULT_TEMPLATE_FORMULAS[spec.id] ?? null
+    : spec.formula;
+  if (oracleKind === "expression") {
+    assert(formulaText !== null, `expression template ${spec.id} needs a formula`);
+  }
   const built: InvariantTemplate = {
     id: spec.id,
     packId: pack.id,
@@ -84,7 +161,8 @@ function template(pack: InvariantTemplatePack, spec: TemplateSpec): InvariantTem
     statement: spec.statement,
     legacyOracleTemplate: spec.legacy,
     provenance: spec.provenance ?? "template_pack",
-    oracleKind: spec.oracleKind ?? "expression",
+    oracleKind,
+    formulaText,
     capabilityKinds: [...(spec.capabilityKinds ?? [])],
     requiredCapabilities: [...(spec.requiredCapabilities ?? [])],
     anyCapabilities: [...(spec.anyCapabilities ?? [])],

@@ -74,6 +74,146 @@ function extractRoutes(
   }
 }
 
+interface LineClaimRule {
+  readonly pattern: RegExp;
+  readonly idKind: string;
+  readonly build: (
+    line: string,
+    path: string,
+    provenance: SourceClaim["provenance"],
+  ) => Omit<SourceClaim, "id">;
+}
+
+const LINE_CLAIM_RULES: readonly LineClaimRule[] = [
+  {
+    pattern: VALIDATION_PATTERN,
+    idKind: "field",
+    build: (line, path, provenance) => {
+      const subject = truncate(line.match(/[A-Za-z_][A-Za-z0-9_]{1,40}/)?.[0] ?? "field", 60);
+      return {
+        kind: "field",
+        subject,
+        statement: `Changed validation contract for ${subject} must be enforced at runtime.`,
+        provenance,
+        path,
+        roleId: null,
+        templateId: "field.format",
+        formulaText: null,
+        confidence: "supported",
+      };
+    },
+  },
+  {
+    pattern: ROLE_PATTERN,
+    idKind: "role",
+    build: (line, path, provenance) => {
+      const role = truncate(line.match(/[A-Za-z_][A-Za-z0-9_-]{1,30}/)?.[0] ?? "role", 40);
+      return {
+        kind: "role",
+        subject: `role boundary in ${path}`,
+        statement: `Role guard ${role} in changed code must hold at runtime.`,
+        provenance,
+        path,
+        roleId: role.toLowerCase(),
+        templateId: "role_security.operation_permission",
+        formulaText: null,
+        confidence: "supported",
+      };
+    },
+  },
+  {
+    pattern: CONSTRAINT_PATTERN,
+    idKind: "database",
+    build: (line, path) => ({
+      kind: "database",
+      subject: truncate(line, 100),
+      statement: `Database constraint in ${path} must hold for persisted records.`,
+      provenance: "database",
+      path,
+      roleId: null,
+      templateId: "field.uniqueness",
+      formulaText: null,
+      confidence: "supported",
+    }),
+  },
+  {
+    pattern: TEST_PATTERN,
+    idKind: "schema",
+    build: (_line, path) => ({
+      kind: "schema",
+      subject: `behavior asserted in ${path}`,
+      statement: `Behavior asserted by tests in ${path} must match runtime evidence.`,
+      provenance: "source",
+      path,
+      roleId: null,
+      templateId: "differential.api_render",
+      formulaText: null,
+      confidence: "supported",
+    }),
+  },
+  {
+    pattern: ERROR_PATTERN,
+    idKind: "state",
+    build: (_line, path, provenance) => ({
+      kind: "state",
+      subject: `error path in ${path}`,
+      statement: `Error path in ${path} must surface an actionable runtime outcome.`,
+      provenance,
+      path,
+      roleId: null,
+      templateId: "temporal.error_clears_or_actionable",
+      formulaText: null,
+      confidence: "hypothesis",
+    }),
+  },
+  {
+    pattern: BRANCH_PATTERN,
+    idKind: "branch",
+    build: (line, path, provenance) => ({
+      kind: "branch",
+      subject: `branch in ${path}`,
+      statement: `Changed branch condition "${line}" in ${path} must be exercised ` +
+        "with both outcomes at runtime.",
+      provenance,
+      path,
+      roleId: null,
+      templateId: "differential.source_path",
+      formulaText: null,
+      confidence: "hypothesis",
+    }),
+  },
+  {
+    pattern: ENUM_PATTERN,
+    idKind: "field",
+    build: (_line, path, provenance) => ({
+      kind: "field",
+      subject: `enum in ${path}`,
+      statement: `Changed finite value set in ${path} must reject values outside the set.`,
+      provenance,
+      path,
+      roleId: null,
+      templateId: "field.finite_set",
+      formulaText: null,
+      confidence: "supported",
+    }),
+  },
+  {
+    pattern: BOUND_PATTERN,
+    idKind: "field",
+    build: (_line, path, provenance) => ({
+      kind: "field",
+      subject: `bound in ${path}`,
+      statement: `Changed bound in ${path} must be enforced at runtime without crashes.`,
+      provenance,
+      path,
+      roleId: null,
+      templateId: "field.bounds",
+      formulaText: null,
+      confidence: "supported",
+    }),
+  },
+];
+
 function extractLines(
   claims: SourceClaim[],
   text: string,
@@ -86,120 +226,11 @@ function extractLines(
     if (claims.length >= MAX_CLAIMS) break;
     const line = truncate(raw, MAX_LINE_CHARS);
     if (line.length === 0) continue;
-    if (VALIDATION_PATTERN.test(line)) {
-      const subject = truncate(line.match(/[A-Za-z_][A-Za-z0-9_]{1,40}/)?.[0] ?? "field", 60);
-      addClaim(claims, {
-        id: claimId("field", claims.length),
-        kind: "field",
-        subject,
-        statement: `Changed validation contract for ${subject} must be enforced at runtime.`,
-        provenance,
-        path,
-        roleId: null,
-        templateId: "field.format",
-        formulaText: null,
-        confidence: "supported",
-      });
-    }
-    if (ROLE_PATTERN.test(line)) {
-      const role = truncate(line.match(/[A-Za-z_][A-Za-z0-9_-]{1,30}/)?.[0] ?? "role", 40);
-      addClaim(claims, {
-        id: claimId("role", claims.length),
-        kind: "role",
-        subject: `role boundary in ${path}`,
-        statement: `Role guard ${role} in changed code must hold at runtime.`,
-        provenance,
-        path,
-        roleId: role.toLowerCase(),
-        templateId: "role_security.operation_permission",
-        formulaText: null,
-        confidence: "supported",
-      });
-    }
-    if (CONSTRAINT_PATTERN.test(line)) {
-      addClaim(claims, {
-        id: claimId("database", claims.length),
-        kind: "database",
-        subject: truncate(line, 100),
-        statement: `Database constraint in ${path} must hold for persisted records.`,
-        provenance: "database",
-        path,
-        roleId: null,
-        templateId: "field.uniqueness",
-        formulaText: null,
-        confidence: "supported",
-      });
-    }
-    if (TEST_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
-      addClaim(claims, {
-        id: claimId("schema", claims.length),
-        kind: "schema",
-        subject: `behavior asserted in ${path}`,
-        statement: `Behavior asserted by tests in ${path} must match runtime evidence.`,
-        provenance: "source",
-        path,
-        roleId: null,
-        templateId: "differential.api_render",
-        formulaText: null,
-        confidence: "supported",
-      });
-    }
-    if (ERROR_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
-      addClaim(claims, {
-        id: claimId("state", claims.length),
-        kind: "state",
-        subject: `error path in ${path}`,
-        statement: `Error path in ${path} must surface an actionable runtime outcome.`,
-        provenance,
-        path,
-        roleId: null,
-        templateId: "temporal.error_clears_or_actionable",
-        formulaText: null,
-        confidence: "hypothesis",
-      });
-    }
-    if (BRANCH_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
-      addClaim(claims, {
-        id: claimId("branch", claims.length),
-        kind: "branch",
-        subject: `branch in ${path}`,
-        statement: `Changed branch condition "${line}" in ${path} must be exercised ` +
-          "with both outcomes at runtime.",
-        provenance,
-        path,
-        roleId: null,
-        templateId: "differential.source_path",
-        formulaText: null,
-        confidence: "hypothesis",
-      });
-    }
-    if (ENUM_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
-      addClaim(claims, {
-        id: claimId("field", claims.length),
-        kind: "field",
-        subject: `enum in ${path}`,
-        statement: `Changed finite value set in ${path} must reject values outside the set.`,
-        provenance,
-        path,
-        roleId: null,
-        templateId: "field.finite_set",
-        formulaText: null,
-        confidence: "supported",
-      });
-    }
-    if (BOUND_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
-      addClaim(claims, {
-        id: claimId("field", claims.length),
-        kind: "field",
-        subject: `bound in ${path}`,
-        statement: `Changed bound in ${path} must be enforced at runtime without crashes.`,
-        provenance,
-        path,
-        roleId: null,
-        templateId: "field.bounds",
-        formulaText: null,
-        confidence: "supported",
-      });
+    for (const rule of LINE_CLAIM_RULES) {
+      if (claims.length >= MAX_CLAIMS) break;
+      if (!rule.pattern.test(line)) continue;
+      const fields = rule.build(line, path, provenance);
+      addClaim(claims, { id: claimId(rule.idKind, claims.length), ...fields });
     }
   }
 }

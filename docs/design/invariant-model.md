@@ -825,16 +825,31 @@ The design is implemented in the following modules and adapters.
   session and arm identities. Session runs write `cross-lens-links.json` and
   `/api/groups/:id/cross-lens-links` returns the group links.
 - `evals/invariant-calibration.ts` and `test/invariant-calibration.test.ts`
-  provide the phase 7 clean-versus-buggy calibration corpus across content,
-  forms, query, commerce, project-management and auth/admin archetypes. The
-  calibration command reports precision, recall, per-archetype detections,
-  clean false positives, estimated tokens and duration.
+  provide a deterministic in-memory symbol/contract calibration corpus across
+  content, forms, query, commerce, project-management and auth/admin
+  archetypes. The calibration command reports precision, recall, per-archetype
+  detections, clean false positives, estimated tokens and duration for that
+  corpus. It does not replace clean-versus-buggy application target runs for a
+  full benchmark report.
 - Invariants, probes and findings record profile identity, revision and hash.
   Profile enforcement covers `maxInvariants`, ignored-route filtering and
   navigation blocking, guardrail/stop-condition prompt guidance, duplicate
   grouping, severity mapping and active waivers. Profile aliases accept
   `applies_when` contracts and validate extractor and contract-symbol limits at
   the boundary.
+- Built-in templates carry executable expression or temporal predicates and
+  temporal templates are instantiated for runtime and validation capabilities.
+  Temporal `within`/`eventually` treat incomplete windows and missing symbols as
+  unverifiable; online evaluation never downgrades an earlier falsified result.
+  Custom template packs are additive; profile pack ids are checked for
+  duplicates, built-in collisions and pack-count bounds. Contract oracle kinds
+  and `boolean_false` comparison are honored, and lambda syntax is supported for
+  `unique`, `distinct`, `sorted` and `sorted_by`.
+- Session artifacts and directions are projected per arm, so black-box plans,
+  reports and directions never include white-box source risks or source-derived
+  invariants. White-box fallback directions consume white-box probe priorities
+  independently from black-box directions. Deterministic check replay compiles
+  profile invariants and passes them, with the arm, to the referee.
 - `web/src/components/SessionView.tsx` shows profile identity, invariant
   provenance, confidence, validation status and coverage counts from the
   session artifacts.

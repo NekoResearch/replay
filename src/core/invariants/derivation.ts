@@ -70,7 +70,11 @@ import {
   type InvariantTemplate,
   type InvariantTemplatePack,
 } from "./templates.ts";
-import { INVARIANTS_MAX, INVARIANT_ID_CHARS_MAX } from "./limits.ts";
+import {
+  INVARIANTS_MAX,
+  INVARIANT_ID_CHARS_MAX,
+  SOFTWARE_MODEL_CAPABILITIES_MAX,
+} from "./limits.ts";
 
 export interface SourceClaim {
   readonly id: string;
@@ -149,7 +153,9 @@ function stableId(prefix: string, parts: readonly string[]): string {
 
 function pushUniqueCapability(list: Capability[], capability: Capability): void {
   assert(capability.id.length > 0, "capability needs id");
+  if (list.length >= SOFTWARE_MODEL_CAPABILITIES_MAX) return;
   if (!list.some((item) => item.id === capability.id)) list.push(capability);
+  assert(list.length <= SOFTWARE_MODEL_CAPABILITIES_MAX, "capability list stays bounded");
 }
 
 function roleFromSnapshot(text: string): string[] {
@@ -980,7 +986,22 @@ function templateOracle(template: InvariantTemplate, tolerance: number): Invaria
   if (template.oracleKind === "temporal") {
     return { kind: "temporal", tolerance };
   }
+  if (template.oracleKind === "expression") {
+    return { kind: "expression", tolerance };
+  }
   return { kind: "legacy", legacyKind: template.legacyOracleTemplate, tolerance };
+}
+
+function temporalForTemplate(templateId: string, predicateExpression: Expression): TemporalFormula {
+  assert(templateId.length > 0, "temporal template needs id");
+  const predicate = temporalPredicate(predicateExpression);
+  if (templateId.endsWith(".within")) return temporalWithin(3, predicate);
+  if (templateId.endsWith(".next")) return temporalNext(predicate);
+  if (templateId.endsWith(".eventually") || templateId.includes("loading_resolves") ||
+    templateId.includes("error_clears")) {
+    return temporalEventually(predicate);
+  }
+  return temporalAlways(predicate);
 }
 
 function instantiateTemplate(
@@ -1010,6 +1031,17 @@ function instantiateTemplate(
   const confidence = input.confidence ?? defaultConfidenceFor(provenance);
   assert(isProvenanceAdmissible(provenance, "white-box") || provenance === "source" ||
     provenance === "diff" || provenance === "database", "provenance must be known");
+  let formula = input.formula ?? null;
+  let temporal = input.temporal ?? null;
+  if (formula === null && temporal === null && template.formulaText !== null &&
+    template.formulaText !== undefined) {
+    const parsed = parseExpression(template.formulaText);
+    if (template.oracleKind === "temporal") {
+      temporal = temporalForTemplate(template.id, parsed);
+    } else if (template.oracleKind === "expression") {
+      formula = parsed;
+    }
+  }
   const invariant = makeInvariant({
     id: input.id,
     title: template.title,
@@ -1017,8 +1049,8 @@ function instantiateTemplate(
     scope: input.scope ?? template.scope,
     statement: input.statement ??
       template.statement.replaceAll("{subject}", input.subject.slice(0, 120)),
-    formula: input.formula ?? null,
-    temporal: input.temporal ?? null,
+    formula,
+    temporal,
     appliesWhen: input.appliesWhen,
     provenance,
     confidence,
@@ -1057,39 +1089,37 @@ function applicability(
   };
 }
 
-function enabledTemplateIds(profile: InvariantProfile): ReadonlySet<string> | null {
-  assert(profile.version === 1, "template enable list needs profile");
-  if (profile.templatePacks.length === 0) return null;
-  const enabled = profile.templatePacks.filter((pack) => pack.enabled)
+function disabledTemplatePacks(profile: InvariantProfile): ReadonlySet<string> {
+  assert(profile.version === 1, "template disable list needs profile");
+  const disabled = profile.templatePacks.filter((pack) => !pack.enabled)
     .map((pack) => pack.id);
-  assert(enabled.length <= profile.templatePacks.length, "enabled pack subset bounded");
-  return new Set(enabled);
+  assert(disabled.length <= profile.templatePacks.length, "disabled pack subset bounded");
+  return new Set(disabled);
 }
 
 function templateIsEnabled(
   template: InvariantTemplate,
-  enabledPacks: ReadonlySet<string> | null,
+  disabledPacks: ReadonlySet<string>,
 ): boolean {
   assert(template.id.length > 0, "template enable check needs template");
-  if (enabledPacks === null) return true;
-  return enabledPacks.has(template.packId);
+  return !disabledPacks.has(template.packId);
 }
 
 function runtimeInvariants(
   input: DerivationInput,
   registry: ReadonlyMap<string, InvariantTemplate>,
-  enabled: ReadonlySet<string> | null,
+  disabled: ReadonlySet<string>,
   navigate: string | null,
 ): Invariant[] {
   assert(registry.size >= BUILTIN_TEMPLATES.length, "registry must include built-ins");
   const output: Invariant[] = [];
   for (const template of registry.values()) {
-    if (template.packId !== "implicit_runtime" || !templateIsEnabled(template, enabled)) continue;
+    if (template.packId !== "implicit_runtime" || !templateIsEnabled(template, disabled)) continue;
     if (output.length >= 16) break;
     output.push(instantiateTemplate(template, {
       id: template.id,
       subject: "The application",
-      appliesWhen: applicability(template, [], [], null),
+      appliesWhen: applicability(template, ["runtime"], [], null),
       probe: templateProbe(template, navigate),
       oracle: templateOracle(template, input.profile.tolerances.rounding),
       profile: input.profile,
@@ -1158,41 +1188,64 @@ function capabilityBaseInvariants(
   firstRoute: string | null,
 ): void {
   assert(input.model.capabilities.length <= 256, "base capability invariants bounded");
-  if (capabilities.has("form")) add("field.required", "Form inputs");
-  if (capabilities.has("form")) add("field.format", "Form fields");
-  if (capabilities.has("control.submit")) {
-    add("operation.repeated_submit_idempotent", "Repeated form submission");
+  const withCap = (templateId: string, subject: string, capability: string): void => {
+    add(templateId, subject, { capabilities: [capability] });
+  };
+  const runtime = capabilities.has("runtime") ? "runtime" : "";
+  if (runtime.length > 0) {
+    withCap("temporal.loading_resolves", "Loading state", runtime);
+    withCap("temporal.error_clears_or_actionable", "Error recovery", runtime);
   }
-  if (capabilities.has("operation.create")) add("operation.create_appears", "Created record");
-  if (capabilities.has("operation.update")) add("operation.edit_reflects", "Edited record");
-  if (capabilities.has("operation.delete")) add("operation.delete_disappears", "Deleted record");
-  if (capabilities.has("operation.submit")) add("operation.repeated_submit_idempotent", "Submit");
-  if (capabilities.has("operation.login")) add("role_security.protected_route_auth",
-    "Login boundary");
-  if (capabilities.has("control.link") ||
-    input.model.capabilities.some((item) => item.id.startsWith("control.link."))) {
-    add("operation.navigation_ok", "Visible navigation");
+  if (capabilities.has("form")) {
+    withCap("field.required", "Form inputs", "form");
+    withCap("field.format", "Form fields", "form");
+    withCap("temporal.validation_preserves_input", "Validation input", "form");
+  }
+  if (capabilities.has("control.submit")) {
+    withCap("operation.repeated_submit_idempotent", "Repeated form submission", "control.submit");
+  }
+  if (capabilities.has("operation.create")) {
+    withCap("operation.create_appears", "Created record", "operation.create");
+  }
+  if (capabilities.has("operation.update")) {
+    withCap("operation.edit_reflects", "Edited record", "operation.update");
+  }
+  if (capabilities.has("operation.delete")) {
+    withCap("operation.delete_disappears", "Deleted record", "operation.delete");
+  }
+  if (capabilities.has("operation.submit")) {
+    withCap("operation.repeated_submit_idempotent", "Submit", "operation.submit");
+  }
+  if (capabilities.has("operation.login")) {
+    withCap("role_security.protected_route_auth", "Login boundary", "operation.login");
+  }
+  const linkCapability = input.model.capabilities.find((item) =>
+    item.id === "control.link" || item.id.startsWith("control.link.")
+  )?.id ?? "";
+  if (linkCapability.length > 0) {
+    withCap("operation.navigation_ok", "Visible navigation", linkCapability);
   }
   if (capabilities.has("query")) {
-    add("collection.count_equals_rows", "List count and rows");
-    add("collection.filter_subset", "Filtered results");
-    add("collection.reload_stability", "Query state reload");
-    add("metamorphic.filtering", "Query filter relation");
-    add("metamorphic.pagination", "Query pagination relation");
+    withCap("collection.count_equals_rows", "List count and rows", "query");
+    withCap("collection.filter_subset", "Filtered results", "query");
+    withCap("collection.reload_stability", "Query state reload", "query");
+    withCap("metamorphic.filtering", "Query filter relation", "query");
+    withCap("metamorphic.pagination", "Query pagination relation", "query");
   }
   if (capabilities.has("api")) {
-    add("differential.api_render", "API and rendered state");
-    add("metamorphic.api_ui_agreement", "API and UI agreement");
+    withCap("differential.api_render", "API and rendered state", "api");
+    withCap("metamorphic.api_ui_agreement", "API and UI agreement", "api");
   }
   if (capabilities.has("responsive")) {
-    add("visual_layout.element_within_viewport", "Primary controls");
-    add("visual_layout.no_unintentional_overlap", "Page content");
-    add("visual_layout.essential_text_not_clipped", "Essential text");
-    add("visual_layout.responsive_property", "Responsive layout");
+    withCap("visual_layout.element_within_viewport", "Primary controls", "responsive");
+    withCap("visual_layout.no_unintentional_overlap", "Page content", "responsive");
+    withCap("visual_layout.essential_text_not_clipped", "Essential text", "responsive");
+    withCap("visual_layout.responsive_property", "Responsive layout", "responsive");
   }
-  if (input.model.capabilities.some((item) => item.kind === "role")) {
-    add("role_security.protected_route_auth", "Protected routes");
-    add("role_security.role_visibility", "Role-specific controls");
+  const roleCapability = input.model.capabilities.find((item) => item.kind === "role")?.id ?? "";
+  if (roleCapability.length > 0) {
+    withCap("role_security.protected_route_auth", "Protected routes", roleCapability);
+    withCap("role_security.role_visibility", "Role-specific controls", roleCapability);
   }
   assert(firstRoute === null || firstRoute.length > 0, "first route must be valid");
 }
@@ -1355,7 +1408,13 @@ function parseTemporalForContract(contract: ProfileContract): {
   readonly temporal: TemporalFormula | null;
 } {
   assert(contract.id.length > 0, "contract needs id");
-  const expression = parseExpression(contract.statement);
+  if (contract.oracle.kind !== "expression") {
+    return { formula: null, temporal: null };
+  }
+  const parsedExpression = parseExpression(contract.statement);
+  const expression = contract.oracle.compare === "boolean_false"
+    ? { kind: "unary" as const, operator: "not" as const, operand: parsedExpression }
+    : parsedExpression;
   const operator = contract.temporal;
   if (operator === null || operator === undefined) {
     return { formula: expression, temporal: null };
@@ -1433,13 +1492,8 @@ function contractAppliesWhen(contract: ProfileContract): AppliesWhen {
   };
 }
 
-function profileContractInvariants(
-  input: DerivationInput,
-  contract: ProfileContract,
-): Invariant {
-  assert(contract.id.length > 0, "profile contract needs id");
-  const parsed = parseTemporalForContract(contract);
-  const oracle = contractOracle(contract, input.profile.tolerances.rounding);
+function contractProbe(contract: ProfileContract): InvariantProbe {
+  assert(contract.id.length > 0, "contract probe needs id");
   const actions = contract.probe.actions.map((action) => probeAction(action.kind, {
     target: action.target ?? null,
     value: action.value ?? null,
@@ -1455,6 +1509,18 @@ function profileContractInvariants(
       ? contract.probe.shrinkHints
       : ["Keep only actions required to evaluate the custom contract."],
   });
+  return probe;
+}
+
+function profileContractInvariants(
+  input: DerivationInput,
+  contract: ProfileContract,
+): Invariant {
+  assert(contract.id.length > 0, "profile contract needs id");
+  const parsed = parseTemporalForContract(contract);
+  const oracle = contractOracle(contract, input.profile.tolerances.rounding);
+  const probe = contractProbe(contract);
+  const actions = contract.probe.actions;
   const invariant = makeInvariant({
     id: stableId("contract", [contract.id]),
     title: contract.title ?? `Contract ${contract.id}`,
@@ -1488,13 +1554,51 @@ function profileContractInvariants(
   return invariant;
 }
 
+function temporalTemplateInvariant(
+  input: DerivationInput,
+  contract: ProfileContract,
+): Invariant | null {
+  assert(contract.id.length > 0, "temporal contract needs id");
+  if (contract.temporal === null || contract.temporal === undefined) return null;
+  const templateId = `temporal.${contract.temporal}`;
+  const template = registryFor(input).get(templateId);
+  if (template === undefined) return null;
+  const parsed = parseTemporalForContract(contract);
+  if (parsed.temporal === null) return null;
+  const invariant = instantiateTemplate(template, {
+    id: stableId(templateId, [contract.id]),
+    subject: contract.title ?? contract.id,
+    kind: template.kind,
+    scope: template.scope,
+    provenance: contract.provenance,
+    confidence: defaultConfidenceFor(contract.provenance),
+    appliesWhen: contractAppliesWhen(contract),
+    probe: contractProbe(contract),
+    oracle: { kind: "temporal", tolerance: input.profile.tolerances.rounding },
+    profile: input.profile,
+    profileHash: input.profileHash,
+    symbols: Object.keys(contract.symbols).slice(0, MAX_CONTRACT_SYMBOLS),
+    sourceRefs: [`contract:${contract.id}`],
+    temporal: parsed.temporal,
+    formula: null,
+    statement: contract.statement,
+  });
+  assert(invariant.temporal !== null, "temporal template invariant needs temporal formula");
+  return invariant;
+}
+
 function profileInvariants(input: DerivationInput): Invariant[] {
   assert(input.profile.version === 1, "profile invariants need profile");
   const contracts = [
     ...input.profile.contracts,
     ...(input.extraContracts ?? []),
   ].slice(0, 128);
-  const output = contracts.map((contract) => profileContractInvariants(input, contract));
+  const output: Invariant[] = [];
+  for (const contract of contracts) {
+    output.push(profileContractInvariants(input, contract));
+    const temporal = temporalTemplateInvariant(input, contract);
+    if (temporal !== null && output.length < 160) output.push(temporal);
+  }
   assert(output.length <= 160, "profile invariants bounded");
   return output;
 }
@@ -1624,10 +1728,10 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
   assert(input.model.version === 1, "derivation needs a valid model");
   assert(input.brief.length <= 40_000 && input.instruction.length <= 4_000, "brief bounded");
   const registry = registryFor(input);
-  const enabled = enabledTemplateIds(input.profile);
+  const disabled = disabledTemplatePacks(input.profile);
   const navigate = input.model.views[0]?.route ?? null;
   const raw: Invariant[] = [
-    ...runtimeInvariants(input, registry, enabled, navigate),
+    ...runtimeInvariants(input, registry, disabled, navigate),
     ...capabilityDrivenInvariants(input),
     ...briefInvariants(input),
     ...profileInvariants(input),
@@ -1650,8 +1754,7 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     if (input.arm === "black-box" && PROVENANCE_POLICIES[invariant.provenance].sourceDerived) {
       continue;
     }
-    if (enabled !== null && invariant.templatePack !== "profile" &&
-      !enabled.has(invariant.templatePack)) {
+    if (invariant.templatePack !== "profile" && disabled.has(invariant.templatePack)) {
       continue;
     }
     const key = `${invariant.templateId}:${invariant.statement}:${invariant.provenance}`;

@@ -20,6 +20,7 @@ import {
   PROFILE_TEMPLATE_PACKS_MAX,
   PROFILE_VIEWPORTS_MAX,
   PROFILE_WAIVERS_MAX,
+  TEMPLATE_PACKS_MAX,
 } from "./limits.ts";
 
 export class InvariantProfileError extends Error {
@@ -34,6 +35,20 @@ const PATH_PATTERN = /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,499}$/;
 const SELECTOR_PATTERN = /^[A-Za-z0-9#._\-\[\]="'(): >+~*,^$|]{1,200}$/;
 const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SECRET_KEY_PATTERN = /(secret|password|token|apikey|api_key|credential)/i;
+const SECRET_VALUE_PATTERN = new RegExp(
+  "(bearer\\s+[a-z0-9._~+/-]{8,}|\\b(?:sk|pk)_[A-Za-z0-9_-]{16,}\\b|" +
+    "\\b(?:ghp|gho|github_pat|xoxb|xoxp)_[A-Za-z0-9_]{16,}\\b|" +
+    "\\bAKIA[0-9A-Z]{16}\\b)",
+);
+const RESERVED_TEMPLATE_PACK_IDS = new Set([
+  "implicit_runtime", "field", "collection", "operation", "temporal",
+  "metamorphic", "differential", "role_security", "visual_layout", "inferred_observed",
+]);
+const MAX_CUSTOM_TEMPLATE_PACKS = TEMPLATE_PACKS_MAX - RESERVED_TEMPLATE_PACK_IDS.size;
+const IDENTIFIER_MAP_KEYS = new Set([
+  "symbols", "extractors", "fields", "formats", "units", "actionWeights",
+  "riskWeights", "severityMapping", "featureFlags", "storage", "headers",
+]);
 const ALLOWED_SECRET_KEYS = new Set([
   "password_env",
   "username_env",
@@ -53,9 +68,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function assertNoSecrets(value: unknown, path: string): void {
-  const stack: Array<{ readonly value: unknown; readonly path: string; readonly depth: number }> = [
-    { value, path, depth: 0 },
-  ];
+  const stack: Array<{
+    readonly value: unknown;
+    readonly path: string;
+    readonly depth: number;
+    readonly identifierMap: boolean;
+  }> = [{ value, path, depth: 0, identifierMap: false }];
   let visited = 0;
   while (stack.length > 0) {
     const item = stack.pop();
@@ -63,19 +81,32 @@ function assertNoSecrets(value: unknown, path: string): void {
     visited += 1;
     if (visited > 20_000) throw new InvariantProfileError("profile is too complex");
     if (item.depth > 12) throw new InvariantProfileError("profile nesting is too deep");
+    if (typeof item.value === "string" && SECRET_VALUE_PATTERN.test(item.value)) {
+      throw new InvariantProfileError(`${item.path} must not embed secret values`);
+    }
     if (Array.isArray(item.value)) {
       for (const child of item.value) {
-        stack.push({ value: child, path: item.path, depth: item.depth + 1 });
+        stack.push({
+          value: child,
+          path: item.path,
+          depth: item.depth + 1,
+          identifierMap: false,
+        });
       }
       continue;
     }
     if (!isRecord(item.value)) continue;
     for (const [key, child] of Object.entries(item.value)) {
-      if (SECRET_KEY_PATTERN.test(key) && !ALLOWED_SECRET_KEYS.has(key) &&
-        !key.endsWith("_env")) {
+      if (!item.identifierMap && SECRET_KEY_PATTERN.test(key) &&
+        !ALLOWED_SECRET_KEYS.has(key) && !key.endsWith("_env")) {
         throw new InvariantProfileError(`${item.path}.${key} must not embed secrets`);
       }
-      stack.push({ value: child, path: `${item.path}.${key}`, depth: item.depth + 1 });
+      stack.push({
+        value: child,
+        path: `${item.path}.${key}`,
+        depth: item.depth + 1,
+        identifierMap: IDENTIFIER_MAP_KEYS.has(key),
+      });
     }
   }
   assert(visited <= 20_000, "profile value count must stay bounded");
@@ -407,7 +438,27 @@ function formatZodError(error: z.ZodError): string {
 
 function validateTemplatePacks(profile: InvariantProfile): void {
   const templateIds = new Set<string>();
+  const packIds = new Set<string>();
+  let customPacks = 0;
   for (const pack of profile.templatePacks) {
+    if (packIds.has(pack.id)) {
+      throw new InvariantProfileError(`duplicate template pack id: ${pack.id}`);
+    }
+    packIds.add(pack.id);
+    if (RESERVED_TEMPLATE_PACK_IDS.has(pack.id)) {
+      if (pack.templates.length > 0) {
+        throw new InvariantProfileError(
+          `template pack id ${pack.id} collides with a built-in pack`,
+        );
+      }
+    } else {
+      customPacks += 1;
+    }
+    if (customPacks > MAX_CUSTOM_TEMPLATE_PACKS) {
+      throw new InvariantProfileError(
+        `profile has more than ${MAX_CUSTOM_TEMPLATE_PACKS} custom template packs`,
+      );
+    }
     for (const template of pack.templates) {
       if (!template.id.startsWith(`${pack.id}.`)) {
         throw new InvariantProfileError(
@@ -437,15 +488,21 @@ function validateTemplatePacks(profile: InvariantProfile): void {
 
 function validateContracts(profile: InvariantProfile): void {
   for (const contract of profile.contracts) {
-    try {
-      parseExpression(contract.statement);
-    } catch (error) {
-      if (error instanceof ExpressionError) {
-        throw new InvariantProfileError(
-          `contract ${contract.id} statement is not a valid expression: ${error.message}`,
-        );
+    if (contract.oracle.kind === "expression") {
+      try {
+        parseExpression(contract.statement);
+      } catch (error) {
+        if (error instanceof ExpressionError) {
+          throw new InvariantProfileError(
+            `contract ${contract.id} statement is not a valid expression: ${error.message}`,
+          );
+        }
+        throw error;
       }
-      throw error;
+    } else if (contract.temporal !== null && contract.temporal !== undefined) {
+      throw new InvariantProfileError(
+        `contract ${contract.id} temporal operator requires expression oracle`,
+      );
     }
     if (contract.temporal === "within") {
       const steps = contract.withinSteps;

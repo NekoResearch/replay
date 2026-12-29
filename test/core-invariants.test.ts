@@ -54,7 +54,7 @@ import {
 } from "../src/core/invariants/probe.ts";
 import { linkCrossLensFindings } from "../src/core/invariants/links.ts";
 import { directionPromptLines } from "../src/core/directions.ts";
-import { buildVerificationPlan } from "../src/verifier/planner.ts";
+import { buildVerificationPlan, planForArm } from "../src/verifier/planner.ts";
 import { buildCrossLensLinks } from "../src/server/cross-lens-links.ts";
 import { renderPlaywrightExport, renderPytestExport } from "../src/verifier/export.ts";
 import {
@@ -250,6 +250,19 @@ describe("expression parser and evaluator", () => {
       { symbols: { rows: [{ price: 2 }, { price: 3 }], ids: [1, 2] } },
     );
     expect(aggregate.status).toBe("true");
+    const lambdaKeys = evaluatePredicate(
+      parseExpression(
+        "unique(rows, r => r.id) && sorted(rows, r => r.n) && " +
+          "sorted(rows, r => r.n, \"desc\") == false && contains(tags, \"a\")",
+      ),
+      { symbols: { rows: [{ id: "a", n: 1 }, { id: "b", n: 2 }], tags: ["a"] } },
+    );
+    expect(lambdaKeys.status).toBe("true");
+    const duplicateKeys = evaluatePredicate(
+      parseExpression("unique(rows, r => r.id)"),
+      { symbols: { rows: [{ id: "a" }, { id: "a" }] } },
+    );
+    expect(duplicateKeys.status).toBe("false");
   });
 
   test("uses numeric tolerance and supports bounded helper functions", () => {
@@ -292,6 +305,21 @@ describe("expression parser and evaluator", () => {
     expect(evaluateTemporalFormula(temporalWithin(2, ok), trace).status).toBe("true");
     expect(evaluateTemporalFormula(temporalImplies(ok, ok), trace).status).toBe("true");
     expect(evaluateTemporalFormula(temporalAlways(ok), []).status).toBe("unverifiable");
+    const missing = [observationFromSymbols({})];
+    expect(evaluateTemporalFormula(temporalAlways(ok), missing).status).toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalEventually(ok), missing).status).toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), trace).status).toBe("unverifiable");
+    const incomplete = [
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: false }),
+    ];
+    expect(evaluateTemporalFormula(temporalWithin(3, ok), incomplete).status).toBe("false");
+    expect(evaluateTemporalFormula(temporalEventually(ok), [
+      observationFromSymbols({}),
+      observationFromSymbols({}),
+    ]).status).toBe("unverifiable");
   });
 });
 
@@ -388,6 +416,64 @@ describe("profile schema, hash, layering and files", () => {
       .toThrow(/extractors/);
   });
 
+  test("validates template packs, secret values, identifier maps and oracle contracts", () => {
+    expect(() => parseInvariantProfile({
+      version: 1,
+      templatePacks: [
+        { id: "same", templates: [] },
+        { id: "same", templates: [] },
+      ],
+    })).toThrow(/duplicate template pack id/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      templatePacks: [{
+        id: "field",
+        templates: [{
+          id: "field.custom",
+          kind: "field",
+          scope: "field",
+          title: "Custom field",
+          statement: "Custom field check.",
+          formula: "x == 1",
+        }],
+      }],
+    })).toThrow(/collides with a built-in/);
+    const tooManyPacks = Array.from({ length: 7 }, (_, index) => ({
+      id: `pack_${index}`,
+      templates: [],
+    }));
+    expect(() => parseInvariantProfile({ version: 1, templatePacks: tooManyPacks }))
+      .toThrow(/custom template packs/);
+    const allowed = parseInvariantProfile({
+      version: 1,
+      extractors: { "auth.token": { from: "literal", value: "expected", type: "string" } },
+      contracts: [{
+        id: "detector-contract",
+        statement: "Any page error is a defect.",
+        oracle: { kind: "detector", detector: "page_error", compare: "boolean_true" },
+      }],
+    });
+    expect(allowed.extractors["auth.token"]).toBeDefined();
+    expect(allowed.contracts[0]?.oracle.kind).toBe("detector");
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{
+        id: "embedded",
+        symbols: { token: { from: "literal", value: "sk_live_1234567890abcdef", type: "string" } },
+        statement: "token == true",
+      }],
+    })).toThrow(/secret values/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{
+        id: "bad-temporal-oracle",
+        statement: "Any runtime issue.",
+        temporal: "always",
+        oracle: { kind: "detector", detector: "any" },
+      }],
+    })).toThrow(/temporal operator requires expression oracle/);
+  });
+
   test("reads, writes and layers invariant profile files with session override", () => {
     const root = join(tempRoot, "profile-project");
     mkdirSync(join(root, ".replay", "target"), { recursive: true });
@@ -439,6 +525,24 @@ describe("software model and invariant derivation", () => {
     expect(model.missingCapabilities).toEqual([]);
   });
 
+  test("bounds capabilities for large valid domain profiles without crashing", () => {
+    const entities = Array.from({ length: 30 }, (_, entityIndex) => ({
+      id: `entity${entityIndex}`,
+      name: `Entity ${entityIndex}`,
+      fields: Array.from({ length: 10 }, (_, fieldIndex) => ({
+        name: `field${fieldIndex}`,
+        type: "string" as const,
+      })),
+    }));
+    const profile = parseInvariantProfile({
+      version: 1,
+      domainPriors: { entities },
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    expect(model.capabilities.length).toBeLessThanOrEqual(256);
+    expect(model.entities.length).toBeGreaterThanOrEqual(30);
+  });
+
   test("derives validated invariants with provenance and custom contracts", () => {
     const result = deriveFor();
     const ids = result.validated.accepted.map((invariant) => invariant.id);
@@ -453,6 +557,11 @@ describe("software model and invariant derivation", () => {
     )).toBe(true);
     expect(templatesByPack("implicit_runtime").length).toBeGreaterThan(4);
     expect(templateRegistry().get("collection.count_equals_rows")?.kind).toBe("collection");
+    expect(result.validated.accepted.some((invariant) => invariant.temporal !== null)).toBe(true);
+    expect(result.validated.accepted.some((invariant) => invariant.formula !== null)).toBe(true);
+    expect(result.validated.accepted.filter((invariant) =>
+      invariant.provenance !== "brief"
+    ).every((invariant) => invariant.oracle.kind !== "legacy")).toBe(true);
     expect(legacyOracleTemplates()).toContain("load_clean");
   });
 
@@ -493,6 +602,9 @@ describe("software model and invariant derivation", () => {
     expect(custom).toBeDefined();
     expect(custom?.formula?.kind).toBe("binary");
     expect(custom?.oracle.kind).toBe("expression");
+    expect(candidates.some((invariant) => invariant.templatePack === "implicit_runtime"))
+      .toBe(true);
+    expect(candidates.some((invariant) => invariant.templatePack === "field")).toBe(true);
     expect(() => parseInvariantProfile({
       version: 1,
       templatePacks: [{
@@ -962,6 +1074,73 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
     expect(prompt).toContain("Priority invariants: " + highInvariant.id);
   });
 
+  test("isolates black-box plans from source-derived directions and probes", () => {
+    const sourceInvariant = manualInvariant({
+      id: "source.api-01",
+      kind: "differential",
+      templateId: "differential.api_contract",
+      provenance: "source",
+      armVisibility: "white-box",
+    });
+    const blackInvariant = manualInvariant({
+      id: "operation.create.black",
+      kind: "operation",
+      provenance: "template_pack",
+    });
+    const probes: ProbeTask[] = [
+      {
+        id: "probe.source",
+        invariantId: sourceInvariant.id,
+        title: "Source API probe",
+        kind: "differential",
+        priority: 20,
+        rationale: "source",
+        probe: makeProbe({ strategy: "Call source API" }),
+        cost: { actions: 1, tokens: 10 },
+        coverageKeys: [],
+        profileId: "default",
+        profileRevision: "1",
+        profileHash: null,
+      },
+      {
+        id: "probe.black",
+        invariantId: blackInvariant.id,
+        title: "Black-box probe",
+        kind: "operation",
+        priority: 5,
+        rationale: "template",
+        probe: makeProbe({ strategy: "Click create" }),
+        cost: { actions: 1, tokens: 10 },
+        coverageKeys: [],
+        profileId: "default",
+        profileRevision: "1",
+        profileHash: null,
+      },
+    ];
+    const plan = buildVerificationPlan({
+      profile: null,
+      kind: "explore",
+      revision: null,
+      base: null,
+      targetMode: null,
+      freshTargets: false,
+      changedFiles: [],
+      arms: ["black-box", "white-box"],
+      probes,
+      invariants: [sourceInvariant, blackInvariant],
+      maxSteps: 24,
+    });
+    const whiteDirections = plan.directions.filter((direction) => direction.arm === "white-box");
+    expect(whiteDirections.some((direction) =>
+      direction.probeTaskIds?.includes("probe.source") === true
+    )).toBe(true);
+    const blackPlan = planForArm(plan, "black-box");
+    expect(blackPlan.directions.every((direction) => direction.arm === "black-box")).toBe(true);
+    expect(JSON.stringify(blackPlan)).not.toContain("source.api-01");
+    const whitePlan = planForArm(plan, "white-box");
+    expect(whitePlan.directions.every((direction) => direction.arm === "white-box")).toBe(true);
+  });
+
   test("reports coverage gaps and preserves provenance in cross-lens links", () => {
     const result = deriveFor();
     const custom = result.validated.accepted.find((invariant) =>
@@ -1256,7 +1435,8 @@ describe("observer extraction and custom oracle integration", () => {
       verdictAtCapture: "failed" as const,
       deterministic: true,
     };
-    expect(renderPlaywrightExport([scenario])).toContain("invariant_expression oracle requires Replay");
+    expect(renderPlaywrightExport([scenario]))
+      .toContain("invariant_expression oracle requires Replay");
     expect(renderPytestExport([scenario])).toContain("invariant_expression oracle requires Replay");
   });
 
@@ -1466,8 +1646,9 @@ function liveCartModel(prompts: string[]): MockLanguageModelV4 {
 }
 
 describe("live replay browser integration", () => {
-  test("extracts custom symbols, evaluates contracts and records expression oracles", async () => {
-    if (!chromiumStatus().installed) return;
+  test.skipIf(!chromiumStatus().installed)(
+    "extracts custom symbols, evaluates contracts and records expression oracles",
+    async () => {
     const profile = liveCartProfile();
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: liveCartPage });
     const artifactsDir = join(tempRoot, "live-browser");
@@ -1506,7 +1687,17 @@ describe("live replay browser integration", () => {
         targetUrl: `http://127.0.0.1:${server.port}/cart`,
         targetName: "Cart",
         targetDescription: null,
-        source: null,
+        source: {
+          repoRoot: "/tmp/replay-live-source",
+          branch: "feature/cart",
+          revision: "abcdef0",
+          baseBranch: "main",
+          changedFiles: ["src/private-secret-route.ts"],
+          diffStat: "1 file changed",
+          diff: "+export const secretRoute = '/private-source-only';",
+          dirty: false,
+          truncated: false,
+        },
         maxSteps: 8,
         model: "zai/glm-4.7",
         languageModel: liveCartModel(prompts),
@@ -1530,6 +1721,8 @@ describe("live replay browser integration", () => {
       expect(prompts[0]).toContain("Probe plan");
       expect(prompts[0]).toContain("probe.contract.cart-total-matches-items");
       expect(prompts.some((prompt) => prompt.includes("ONLINE INVARIANT CHECK"))).toBe(true);
+      expect(prompts.join("\n")).not.toContain("private-secret-route");
+      expect(prompts.join("\n")).not.toContain("private-source-only");
       expect(events.some((event) => event.type === "invariant_evaluation")).toBe(true);
       expect(result.observations.length).toBeGreaterThan(0);
       expect(result.invariantEvaluations.some((evaluation) =>

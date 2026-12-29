@@ -313,9 +313,6 @@ export function invariantCoverageGaps(
     if (invariant.validationStatus === "held" || invariant.validationStatus === "falsified") {
       continue;
     }
-    if (invariant.oracle.kind === "legacy" && invariant.provenance === "template_pack") {
-      continue;
-    }
     const evaluation = evaluationById.get(invariant.id);
     if (evaluation !== undefined && evaluation.status === "held") continue;
     if (evaluation !== undefined && evaluation.status === "falsified") continue;
