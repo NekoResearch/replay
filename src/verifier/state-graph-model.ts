@@ -5,6 +5,7 @@ import {
   type State,
   type Transition,
 } from "../core/invariants/model.ts";
+import { parseExpression } from "../core/invariants/expression.ts";
 import type { StateGraphSnapshot } from "./state-graph.ts";
 
 const GRAPH_STATES_MAX = 128;
@@ -26,6 +27,7 @@ export function modelWithStateGraph(
   const existingStates = new Set(model.states.map((state) => state.id));
   const stateById = new Map<string, string>();
   const addedStates: State[] = [];
+  const stateCheck = parseExpression("page.ready == true");
   for (const node of snapshot.nodes.slice(0, GRAPH_STATES_MAX)) {
     const id = graphStateId(node.id);
     stateById.set(node.id, id);
@@ -34,7 +36,7 @@ export function modelWithStateGraph(
       id,
       name: node.title || node.route,
       route: node.route,
-      selfCheck: null,
+      selfCheck: stateCheck,
       provenance: "trace",
     });
   }
@@ -51,8 +53,8 @@ export function modelWithStateGraph(
       fromStateIds: from === null ? [] : [from],
       toStateId: to,
       operationId: null,
-      preconditions: [],
-      postconditions: [],
+      preconditions: [stateCheck],
+      postconditions: [stateCheck],
       provenance: "trace",
     });
   }
@@ -61,5 +63,9 @@ export function modelWithStateGraph(
   const merged = finalizeSoftwareModel({ ...model, states, transitions });
   assert(merged.states.length >= model.states.length, "state graph merge cannot drop states");
   assert(merged.transitions.length >= model.transitions.length, "merge cannot drop transitions");
+  assert(addedStates.every((state) => state.selfCheck !== null), "trace states carry self checks");
+  assert(addedTransitions.every((transition) =>
+    transition.preconditions.length > 0 && transition.postconditions.length > 0),
+    "trace transitions carry pre and postconditions");
   return merged;
 }

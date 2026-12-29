@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import {
   buildTarget,
   downTarget,
@@ -21,6 +21,7 @@ import {
   writeInvariantProfileFile,
 } from "./server/invariant-profile.ts";
 import { InvariantProfileError } from "./core/invariants/profile.ts";
+import { INVARIANT_PROFILE_BYTES_MAX } from "./core/invariants/limits.ts";
 import { checkExitCode, runCheck as runDeterministicCheck } from "./verifier/check.ts";
 import { assertBrowserEngine, type ShellBackend } from "./verifier/contracts.ts";
 import {
@@ -95,6 +96,8 @@ Invariant profile flags:
 `;
 
 function assertArgvBounded(argv: readonly string[]): void {
+  assert(Array.isArray(argv), "argv must be an array");
+  assert(MAX_ARGV_TOKENS > 0, "argv token limit must be positive");
   if (argv.length > MAX_ARGV_TOKENS) {
     throw new UsageError(`too many arguments, limit is ${MAX_ARGV_TOKENS}`);
   }
@@ -102,6 +105,7 @@ function assertArgvBounded(argv: readonly string[]): void {
 
 function parseNumberFlag(key: string, value: string): number {
   assert(key.length > 0, "flag key must not be empty");
+  assert(value.length > 0 && value.length <= 40, "flag number value bounded");
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) {
     throw new UsageError(`flag --${key} must be an integer`);
@@ -156,38 +160,45 @@ function parseFlags(
 
 function stringFlag(flags: Flags, key: string, fallback: string): string {
   assert(key.length > 0, "flag key must not be empty");
+  assert(flags !== null && typeof flags === "object", "flag map must exist");
   const value = flags[key];
   return typeof value === "string" ? value : fallback;
 }
 
 function optionalStringFlag(flags: Flags, key: string): string | null {
   assert(key.length > 0, "flag key must not be empty");
+  assert(flags !== null && typeof flags === "object", "flag map must exist");
   const value = flags[key];
   return typeof value === "string" ? value : null;
 }
 
 function optionalNumberFlag(flags: Flags, key: string): number | null {
   assert(key.length > 0, "flag key must not be empty");
+  assert(flags !== null && typeof flags === "object", "flag map must exist");
   const value = flags[key];
   return typeof value === "number" ? value : null;
 }
 
 function boolFlag(flags: Flags, key: string): boolean {
   assert(key.length > 0, "flag key must not be empty");
+  assert(flags !== null && typeof flags === "object", "flag map must exist");
   return flags[key] === true;
 }
 
 function printJson(value: unknown): void {
   assert(value !== undefined, "json output must be defined");
+  assert(typeof JSON.stringify === "function", "JSON serializer must exist");
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
 function printLine(line: string): void {
   assert(line.length > 0, "output line must not be empty");
+  assert(typeof line === "string", "output line must be text");
   process.stdout.write(`${line}\n`);
 }
 
 function formatMs(value: number | null): string {
+  assert(value === null || Number.isFinite(value), "millisecond value must be finite");
   return value === null ? "n/a" : `${Math.round(value)}ms`;
 }
 
@@ -200,18 +211,21 @@ function statusLine(report: StatusReport, verbose: boolean): string {
 }
 
 function validatePort(port: number | null): void {
+  assert(port === null || Number.isInteger(port), "port must be an integer");
   if (port !== null && (port < 1024 || port > 65_535)) {
     throw new UsageError("--port must be in [1024, 65535]");
   }
 }
 
 function validateTail(tail: number | null): void {
+  assert(tail === null || Number.isInteger(tail), "tail must be an integer");
   if (tail !== null && (tail < 1 || tail > 10_000)) {
     throw new UsageError("--tail must be in [1, 10000]");
   }
 }
 
 function validateTelemetryLimit(limit: number | null): number {
+  assert(limit === null || Number.isInteger(limit), "telemetry limit must be an integer");
   if (limit === null) {
     return 200;
   }
@@ -233,6 +247,7 @@ function telemetryLine(event: TelemetryEvent): string {
 
 async function runBuild(flags: Flags): Promise<void> {
   assert(flags !== undefined, "build flags required");
+  assert(typeof flags === "object" && flags !== null, "build flag map valid");
   const paths = targetPaths(stringFlag(flags, "root", process.cwd()));
   const manifest = readManifest(paths);
   const result = await buildTarget(paths, manifest);
@@ -246,6 +261,7 @@ async function runBuild(flags: Flags): Promise<void> {
 
 async function runUp(flags: Flags): Promise<void> {
   assert(flags !== undefined, "up flags required");
+  assert(typeof flags === "object" && flags !== null, "up flag map valid");
   const paths = targetPaths(stringFlag(flags, "root", process.cwd()));
   const manifest = readManifest(paths);
   const port = optionalNumberFlag(flags, "port");
@@ -397,6 +413,7 @@ async function runDown(flags: Flags, rest: string[]): Promise<void> {
 
 async function runExec(flags: Flags, rest: string[]): Promise<void> {
   assert(flags !== undefined, "exec flags required");
+  assert(Array.isArray(rest), "exec arguments must be an array");
   if (rest.length === 0) {
     throw new UsageError("exec needs a command after --");
   }
@@ -416,6 +433,7 @@ async function runExec(flags: Flags, rest: string[]): Promise<void> {
 
 function verifyLines(report: Awaited<ReturnType<typeof verifyTarget>>): string[] {
   assert(report.targetId.length > 0, "verify report needs a target id");
+  assert(typeof report.ok === "boolean", "verify report ok flag must be boolean");
   const verdict = report.ok ? "PASS" : "FAIL";
   const statuses = `${report.firstProbe?.status ?? "none"}/${report.resetProbe?.status ?? "none"}`;
   const lines = [
@@ -574,6 +592,10 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
 
 function parseInvariantProfileJson(text: string, label: string): Record<string, unknown> {
   assert(label.length > 0, "profile json input needs a label");
+  assert(typeof text === "string", "profile json input must be text");
+  if (Buffer.byteLength(text, "utf8") > INVARIANT_PROFILE_BYTES_MAX) {
+    throw new UsageError(`${label} exceeds ${INVARIANT_PROFILE_BYTES_MAX} bytes`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -597,6 +619,10 @@ async function runInvariantProfile(flags: Flags, rest: string[]): Promise<void> 
   }
   if (file !== null) {
     if (file.length > 1_000) throw new UsageError("--file path is too long");
+    const size = statSync(file).size;
+    if (size > INVARIANT_PROFILE_BYTES_MAX) {
+      throw new UsageError(`--file exceeds ${INVARIANT_PROFILE_BYTES_MAX} bytes`);
+    }
     writeInvariantProfileFile(root, parseInvariantProfileJson(
       readFileSync(file, "utf8"),
       "--file",

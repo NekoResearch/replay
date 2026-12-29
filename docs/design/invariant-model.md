@@ -789,7 +789,8 @@ The design is implemented in the following modules and adapters.
   --root <dir> [--file <path>|--set <json>] [--json]` provides CLI authoring
   through the same validated writer as the HTTP API.
 - `src/server/spec-extractor.ts` produces bounded spec-first source claims from
-  changed files and diff hunks for white-box derivation. Source claims remain
+  changed files and parsed unified-diff hunk ranges for white-box derivation;
+  unchanged files fall back to bounded whole-file slices. Source claims remain
   white-box only and carry entry paths when known.
 - `src/server/manager.ts` builds the per-session software model and invariants,
   validates them against the initial snapshot observation, records the profile
@@ -805,19 +806,27 @@ The design is implemented in the following modules and adapters.
 - The agent receives the prioritized probe plan, renders it in the initial and
   resume prompts, evaluates all target invariants after every browser action
   and at the initial state, emits bounded `invariant_evaluation` events,
-  includes falsified invariant notices in browser tool results, and returns
-  the bounded observation trace and latest evaluations to the session runner.
+  includes falsified invariant notices in browser tool results and renders
+  initially falsified invariants as priority tasks with a `FALSIFIED` marker,
+  and returns the bounded observation trace and latest evaluations to the
+  session runner.
 - `src/verifier/oracle.ts` adds the typed `invariant_expression` oracle so
   custom profile contracts execute against extracted symbols during immediate
   checks and fresh referee replays.
 - `src/verifier/state-graph-model.ts` merges crawled states and transitions
-  into the software model with trace provenance.
+  into the software model with trace provenance, giving trace states self
+  checks and trace transitions preconditions and postconditions.
 - `src/verifier/referee.ts` applies the invariant provenance policy before
   confirming a candidate tied to an invariant id and quarantines inadmissible
   or unsupported candidates. Candidates requiring deterministic fresh
   confirmation are quarantined unless both bounded attempts reproduce; missing
   attribution and regression scenarios preserve profile and invariant
-  provenance fields.
+  provenance fields. Stored regression scenarios resolve invariant policy from
+  their recorded provenance when a DOM-derived invariant is absent from the
+  planning set, reject inadmissible provenance, and always require fresh
+  deterministic confirmation. Referee and deterministic-check browser replay
+  apply profile tolerances, debounce and eventual-consistency waits and
+  ignored-route blocking from the same invariant profile used by the agent.
 - `src/server/runtime-api.ts` exposes target invariant profile reads and writes
   through `/api/targets/:id/invariant-profile`.
 - `src/verifier/planner.ts` consumes prioritized probe and invariant plans when
@@ -844,8 +853,10 @@ The design is implemented in the following modules and adapters.
   corpus. `evals/invariant-target-calibration.ts` and
   `test/invariant-target-calibration.test.ts` exercise clean and bug-injected
   local HTTP targets through Chromium across the same six archetypes and report
-  precision, clean false positives, recall, per-area hits, score, token cost and
-  duration. It is available as `bun run calibrate:invariant-targets`.
+  precision, clean false positives, recall, per-area hits, score, estimated
+  invariant-budget token cost (marked as an invariant cost sum with zero model
+  token usage), per-area profile id, revision and hash, and duration. It is
+  available as `bun run calibrate:invariant-targets`.
 - Invariants, probes and findings record profile identity, revision and hash.
   Profile enforcement covers `maxInvariants`, ignored-route filtering and
   navigation blocking, destructive-action guardrails, exploration policy
@@ -854,24 +865,44 @@ The design is implemented in the following modules and adapters.
   collation), prompt guidance for environment and role credential references,
   duplicate grouping, severity mapping and active waivers. Profile aliases
   accept `applies_when` contracts, validate extractor and contract-symbol limits,
-  selectors, literal secrets and template pack collisions at the boundary, and
-  bound capability creation for large valid domain profiles.
+  selectors (including empty or malformed attribute selectors), literal and
+  probe-action secrets using token, secret-word and high-entropy heuristics
+  without rejecting ordinary identifiers, and template pack collisions at the
+  boundary, and bound capability creation and object traversal for large valid
+  domain profiles. CLI `--file` profile input checks its byte size before
+  reading and parsing.
 - Built-in templates carry executable expression, temporal, detector or layout
-  predicates. All built-in packs are instantiated where capabilities or field
-  metadata apply, including query, operation, role, temporal, metamorphic,
-  differential and visual templates. Temporal `within` evaluates the initial
-  state and future window and treats incomplete windows and missing symbols as
-  unverifiable; `eventually` treats missing symbols as unverifiable. Online
-  evaluation never downgrades an earlier falsified result. Custom template packs
-  are additive; profile pack ids are checked for duplicates, built-in collisions
-  and pack-count bounds. Contract oracle kinds, `compare` semantics (including
-  `boolean_false`), temporal `implies`, and lambda syntax for `unique`,
-  `distinct`, `sorted` and `sorted_by` are supported.
+  predicates. Runtime snapshots automatically provide generic `page.ready` and
+  `page.loading` symbols, so implicit runtime, temporal and navigation
+  templates execute without profile authoring. Domain-data templates remain
+  profile-dependent: their formula symbols must be supplied by profile
+  extractors or observed symbols, and otherwise evaluate as unverifiable and
+  appear in coverage gaps rather than producing false failures. All built-in
+  packs are instantiated where capabilities or field metadata apply, including
+  query, operation, role, temporal, metamorphic, differential and visual
+  templates. Temporal `within` evaluates the initial state and future window and
+  treats incomplete windows and missing symbols as unverifiable; `eventually`
+  returns unverifiable while the predicate has not held, including partial
+  traces and missing symbols, and online evaluation never downgrades an earlier
+  falsified result. Custom template packs are additive and honor declared
+  expression, temporal, detector and layout oracle kinds, ignoring formulas for
+  non-expression oracles. Profile pack ids are checked for duplicates,
+  built-in collisions and pack-count bounds, and profile-supplied
+  priority/confirmation policy applies to built-in packs. Contract oracle
+  kinds, `compare` semantics (including `boolean_false`), temporal `implies`,
+  and lambda syntax for `unique`, `distinct`, `sorted` and `sorted_by` are
+  supported. Distinct profile contracts are deduplicated by invariant identity
+  rather than statement text, and temporal contracts derive one contract
+  invariant without duplicate temporal-template entries. Required symbol
+  applicability ignores null placeholder symbols from the model, so missing or
+  unextracted symbols are detected while profile contracts remain applicable
+  through their probes.
 - Session artifacts and directions are projected per arm, so black-box plans,
-  reports and directions never include white-box source risks or source-derived
-  invariants. White-box fallback directions prioritize source-derived probes
-  independently from black-box directions. Deterministic check replay compiles
-  profile invariants and passes them, with the arm, to the referee.
+  reports and directions never include white-box source risks, source-derived
+  invariants, changed-file lists or source-impact fields. White-box fallback
+  directions prioritize source-derived probes independently from black-box
+  directions. Deterministic check replay compiles profile invariants and passes
+  them, their profile config and the arm to the referee.
 - Shared check and referee replay honor profile `shrink` and `retry` policy;
   unattributed and contract findings require deterministic fresh confirmation.
 - `web/src/components/SessionView.tsx` shows profile identity, invariant

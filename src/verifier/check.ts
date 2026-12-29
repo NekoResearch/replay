@@ -622,6 +622,7 @@ function refereeOptionsFor(
       revision: input.invariantBinding.revision,
       hash: input.invariantBinding.hash,
     },
+    invariantProfileConfig: input.invariantBinding.config,
     probeMode: modeProbe === null ? undefined : (mode, path) => modeProbe.fetchMode(mode, path),
     probeBase: baseProbe === null ? undefined : (path) => baseProbe.fetchBase(path),
     shellBackend: input.shellBackend,

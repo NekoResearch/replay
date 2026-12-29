@@ -22,7 +22,8 @@ const RESPONSIVE_PROMPT_MAX = 1_200;
 
 function invariantLine(invariant: Invariant): string {
   assert(invariant.id.length > 0, "rendering needs invariant id");
-  const text = `- [${invariant.id}] (${invariant.kind}, ${invariant.provenance}, ` +
+  const status = invariant.validationStatus === "falsified" ? " FALSIFIED" : "";
+  const text = `- [${invariant.id}]${status} (${invariant.kind}, ${invariant.provenance}, ` +
     `${invariant.confidence}) ${invariant.statement}`;
   assert(text.length <= 900, "rendered invariant line must stay bounded");
   return text;
@@ -57,6 +58,7 @@ function oracleLine(invariant: Invariant): string {
 
 function renderPriority(invariant: Invariant): number {
   assert(invariant.id.length > 0, "render priority needs invariant id");
+  if (invariant.validationStatus === "falsified") return 6;
   if (invariant.provenance === "user_contract" || invariant.provenance === "brief") return 5;
   if (invariant.provenance === "source" || invariant.provenance === "diff" ||
     invariant.provenance === "database" || invariant.provenance === "schema") return 4;
@@ -83,8 +85,7 @@ export function renderInvariantTasks(
   );
   for (const invariant of ordered) {
     if (rendered >= maxTasks) break;
-    if (invariant.validationStatus === "falsified" ||
-      invariant.validationStatus === "quarantined") continue;
+    if (invariant.validationStatus === "quarantined") continue;
     if (options.arm !== undefined && !invariantVisibleToArm(invariant, options.arm)) {
       continue;
     }

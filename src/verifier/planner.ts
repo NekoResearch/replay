@@ -955,7 +955,16 @@ export function planForArm(plan: VerificationPlan, arm: DiscoveryArm): Verificat
   assert(arm === "black-box" || arm === "white-box", "plan arm projection needs valid arm");
   const directions = plan.directions.filter((direction) => direction.arm === arm);
   assert(directions.length <= plan.directions.length, "arm projection cannot grow directions");
-  return { ...plan, arms: [arm], directions };
+  const projected: VerificationPlan = {
+    ...plan,
+    arms: [arm],
+    changedFiles: arm === "black-box" ? [] : [...plan.changedFiles],
+    impactedClaims: arm === "black-box" ? [] : [...plan.impactedClaims],
+    impactedRegressions: arm === "black-box" ? [] : [...plan.impactedRegressions],
+    directions,
+  };
+  assert(projected.arms.length === 1, "arm projection exposes exactly one arm");
+  return projected;
 }
 
 export function serializePlan(plan: VerificationPlan): string {

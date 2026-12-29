@@ -1088,6 +1088,7 @@ function persistConfirmedRegressions(
   findings: readonly Finding[],
   verdict: SessionVerdict,
   revision: string | null,
+  finalInvariants: readonly import("../core/invariants/invariant.ts").Invariant[],
 ): void {
   assert(root.length > 0, "regression persistence needs a target root");
   const incoming: RegressionScenario[] = [];
@@ -1112,6 +1113,9 @@ function persistConfirmedRegressions(
           lastRevision: revision,
           verdictAtCapture: verdict,
           invariantId: finding.invariantId ?? null,
+          invariantProvenance: finding.invariantId === undefined
+            ? null
+            : finalInvariants.find((item) => item.id === finding.invariantId)?.provenance ?? null,
           oracleSignature: finding.oracleSignature ?? null,
           profileId: finding.profileId ?? null,
           profileRevision: finding.profileRevision ?? null,
@@ -2243,6 +2247,7 @@ export class SessionManager {
             revision: invariantBinding.revision,
             hash: invariantBinding.hash,
           },
+          invariantProfileConfig: invariantBinding.config,
           legacyFindings: result.findings,
           detectors,
           budgetExhausted: result.budgetExhausted,
@@ -2334,6 +2339,7 @@ export class SessionManager {
             state.findings,
             referee.verdict,
             record.targetBinding?.revision ?? record.verification?.revision ?? null,
+            finalInvariants,
           );
         } catch (caught) {
           state.error = state.error ?? `regression persistence failed: ${messageOf(caught)}`;

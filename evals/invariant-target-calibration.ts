@@ -38,6 +38,9 @@ export interface TargetArchetype {
 
 export interface TargetAreaResult {
   readonly area: string;
+  readonly profileId: string;
+  readonly profileRevision: string;
+  readonly profileHash: string;
   readonly contracts: number;
   readonly cleanFalsePositives: number;
   readonly defaultTemplateFalsePositives: number;
@@ -47,6 +50,8 @@ export interface TargetAreaResult {
   readonly recall: number;
   readonly score: number;
   readonly estimatedTokenCost: number;
+  readonly tokenCostSource: "invariant_cost_sum";
+  readonly modelTokenCost: 0;
   readonly durationMs: number;
 }
 
@@ -60,6 +65,8 @@ export interface TargetCalibrationReport {
   readonly recall: number;
   readonly score: number;
   readonly estimatedTokenCost: number;
+  readonly tokenCostSource: "invariant_cost_sum";
+  readonly modelTokenCost: 0;
   readonly durationMs: number;
 }
 
@@ -327,6 +334,9 @@ interface PageRunResult {
   readonly falsifiedIds: readonly string[];
   readonly contractIds: ReadonlySet<string>;
   readonly snapshotSymbols: Readonly<Record<string, DataValue>>;
+  readonly profileId: string;
+  readonly profileRevision: string;
+  readonly profileHash: string;
 }
 
 function combinedExtractors(
@@ -345,12 +355,6 @@ function combinedExtractors(
   return extractors;
 }
 
-interface PageRunResult {
-  readonly invariants: readonly Invariant[];
-  readonly falsifiedIds: readonly string[];
-  readonly contractIds: ReadonlySet<string>;
-  readonly snapshotSymbols: Readonly<Record<string, DataValue>>;
-}
 
 function evaluateSnapshot(
   archetype: TargetArchetype,
@@ -398,6 +402,9 @@ function evaluateSnapshot(
     falsifiedIds: falsified,
     contractIds,
     snapshotSymbols: { ...(snapshot.symbols ?? {}) },
+    profileId: profile.id,
+    profileRevision: profile.revision,
+    profileHash: hash,
   };
 }
 
@@ -460,8 +467,12 @@ function aggregateArea(
   const tokens = buggy.invariants.reduce((sum, invariant) => sum + invariant.cost.tokens, 0);
   assert(cleanContractFalsePositives + hits <= contractIds.length ||
     contractIds.length === 0, "area outcomes bounded");
+  assert(clean.profileHash === buggy.profileHash, "area variants must share a profile");
   return {
     area: archetype.id,
+    profileId: clean.profileId,
+    profileRevision: clean.profileRevision,
+    profileHash: clean.profileHash,
     contracts: contractIds.length,
     cleanFalsePositives: cleanFalsified.size,
     defaultTemplateFalsePositives,
@@ -471,6 +482,8 @@ function aggregateArea(
     recall: round(recall),
     score: round(score),
     estimatedTokenCost: tokens,
+    tokenCostSource: "invariant_cost_sum",
+    modelTokenCost: 0,
     durationMs: round(durationMs),
   };
 }
@@ -499,6 +512,8 @@ function summarizeAreas(
     recall: round(recall),
     score: round(score),
     estimatedTokenCost: areas.reduce((sum, area) => sum + area.estimatedTokenCost, 0),
+    tokenCostSource: "invariant_cost_sum",
+    modelTokenCost: 0,
     durationMs: round(durationMs),
   };
 }

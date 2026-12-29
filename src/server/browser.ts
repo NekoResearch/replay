@@ -1000,7 +1000,19 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         this.responseRecords,
       );
     assert(extractorCount <= 128, "snapshot extractor count bounded");
-    const boundedSymbols = boundSnapshotSymbols(symbols);
+    const bounded = { ...boundSnapshotSymbols(symbols) };
+    const genericSymbols: Readonly<Record<string, DataValue>> = {
+      "page.ready": true,
+      "page.loading": snapshot.elements.some((element) =>
+        /^(loading|spinner|progressbar)$/i.test(element.role) ||
+        /loading|please wait/i.test(element.label)
+      ),
+    };
+    for (const [name, value] of Object.entries(genericSymbols)) {
+      if (Object.keys(bounded).length >= 128) break;
+      if (!Object.hasOwn(bounded, name)) bounded[name] = value;
+    }
+    const boundedSymbols = boundSnapshotSymbols(bounded);
     assert(Object.keys(boundedSymbols).length <= 128, "snapshot symbol count bounded");
     assert(JSON.stringify(boundedSymbols).length <= 200_000, "snapshot symbols bounded");
     return { ...snapshot, symbols: boundedSymbols };

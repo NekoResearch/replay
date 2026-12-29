@@ -30,6 +30,7 @@ function resolveJsonPointer(
   pointer: string | null | undefined,
 ): DataValue | undefined {
   assert(body.length <= MAX_BODY_CHARS, "network body must be bounded");
+  assert(typeof pointer !== "string" || pointer.length <= 300, "JSON pointer must be bounded");
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -63,6 +64,8 @@ function matchResponse(
   extractor: SymbolExtractor,
 ): NetworkResponseRecord | null {
   assert(responses.length <= MAX_RESPONSE_RECORDS, "response cache must be bounded");
+  assert(extractor !== null && extractor.from.length > 0, "response match needs extractor");
+  assert(responses.length >= 0, "response list must exist");
   let matcher: ((response: NetworkResponseRecord) => boolean) | null = null;
   if (extractor.path !== undefined && extractor.path !== null) {
     const target = extractor.path;
@@ -93,6 +96,8 @@ export function extractNetworkSymbols(
   responses: readonly NetworkResponseRecord[],
 ): Record<string, DataValue> {
   assert(extractors !== null && typeof extractors === "object", "extractors must be an object");
+  assert(responses.length <= MAX_RESPONSE_RECORDS, "network responses must stay bounded");
+  assert(MAX_EXTRACTORS > 0, "extractor limit must be positive");
   const names = Object.keys(extractors);
   if (names.length > MAX_EXTRACTORS) {
     throw new Error(`extractor count exceeds ${MAX_EXTRACTORS}`);
@@ -289,6 +294,7 @@ function pageDomRunner(input: PageExtractionInput): Record<string, unknown> {
 export function serializeSymbolExtractorSpecs(
   extractors: Readonly<Record<string, SymbolExtractor>>,
 ): NamedSymbolExtractor[] {
+  assert(extractors !== null && typeof extractors === "object", "serialized specs need input");
   assert(extractors !== null && typeof extractors === "object", "specs need extractor object");
   const specs = Object.entries(extractors).slice(0, MAX_EXTRACTORS).map(([name, extractor]) => ({
     name,
@@ -304,6 +310,9 @@ export async function extractBrowserSymbols(
   responses: readonly NetworkResponseRecord[],
 ): Promise<Record<string, DataValue>> {
   assert(page !== null && typeof page === "object", "page must exist for extraction");
+  assert(Array.isArray(responses) && responses.length <= MAX_RESPONSE_RECORDS,
+    "extraction responses must be bounded");
+  assert(extractors !== null && typeof extractors === "object", "extraction needs extractors");
   const extractorNames = Object.keys(extractors);
   if (extractorNames.length > MAX_EXTRACTORS) {
     throw new Error(`extractor count exceeds ${MAX_EXTRACTORS}`);
@@ -335,6 +344,8 @@ export async function extractBrowserSymbols(
 
 export function truncateNetworkBody(body: string): string {
   assert(typeof body === "string", "network body must be text");
+  assert(MAX_BODY_CHARS > 0, "network body limit must be positive");
+  assert(Number.isInteger(MAX_BODY_CHARS), "network body limit must be an integer");
   const bounded = body.length > MAX_BODY_CHARS ? body.slice(0, MAX_BODY_CHARS) : body;
   assert(bounded.length <= MAX_BODY_CHARS, "network body truncated within bound");
   return bounded;
@@ -344,6 +355,10 @@ export function pushResponseRecord(
   records: NetworkResponseRecord[],
   record: NetworkResponseRecord,
 ): void {
+  assert(Array.isArray(records), "response record list must be an array");
+  assert(record !== null && record.url.length > 0, "response record needs a URL");
+  assert(record.status >= 100 && record.status <= 599, "response status must be valid HTTP");
+  assert(MAX_RESPONSE_RECORDS > 0, "response record limit must be positive");
   assert(records.length <= MAX_RESPONSE_RECORDS, "response cache bounded before push");
   records.push(record);
   while (records.length > MAX_RESPONSE_RECORDS) records.shift();

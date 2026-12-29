@@ -53,7 +53,9 @@ function availableSymbolSet(
   observations: readonly SymbolObservation[],
 ): ReadonlySet<string> {
   assert(model.version === 1, "symbol set needs model");
-  const names = new Set(model.symbols.map((symbol) => symbol.name));
+  const names = new Set(model.symbols
+    .filter((symbol) => symbol.value !== null)
+    .map((symbol) => symbol.name));
   for (const observation of observations.slice(0, 8)) {
     for (const name of Object.keys(observation.symbols)) names.add(name);
   }

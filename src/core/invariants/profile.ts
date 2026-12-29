@@ -105,7 +105,11 @@ function assertNoSecrets(value: unknown, path: string): void {
       continue;
     }
     if (!isRecord(item.value)) continue;
-    for (const [key, child] of Object.entries(item.value)) {
+    const entries = Object.entries(item.value);
+    if (entries.length > 20_000 || stack.length + entries.length > 20_000) {
+      throw new InvariantProfileError("profile is too complex");
+    }
+    for (const [key, child] of entries) {
       if (!item.identifierMap && SECRET_KEY_PATTERN.test(key) &&
         !ALLOWED_SECRET_KEYS.has(key) && !key.endsWith("_env")) {
         throw new InvariantProfileError(`${item.path}.${key} must not embed secrets`);
@@ -121,16 +125,19 @@ function assertNoSecrets(value: unknown, path: string): void {
   assert(visited <= 20_000, "profile value count must stay bounded");
 }
 
-const SECRET_WORDS = /(secret|password|passwd|token|api[_-]?key|credential|hunter)/i;
-const SAFE_LITERAL_PATTERN = /^[A-Za-z0-9!@#$%^&*._-]{6,200}$/;
+const SECRET_WORDS = /(secret|password|passwd|api[_-]?key|credential)/i;
+const SAFE_LITERAL_PATTERN = /^[A-Za-z0-9!@#$%^&*._-]{1,200}$/;
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
 
 function looksLikeEmbeddedSecret(value: string): boolean {
   assert(typeof value === "string", "secret check value must be text");
   assert(value.length >= 0, "secret check value length must be non-negative");
-  if (value.length > 2_000) return false;
-  if (SECRET_VALUE_PATTERN.test(value) || SECRET_WORDS.test(value)) return true;
+  if (value.length > 2_000 || value.length === 0) return false;
+  if (SECRET_VALUE_PATTERN.test(value) || SECRET_WORDS.test(value) || JWT_PATTERN.test(value)) {
+    return true;
+  }
   if (!SAFE_LITERAL_PATTERN.test(value)) return false;
-  return /[A-Za-z]/.test(value) && /\d/.test(value) && !/^\d+$/.test(value);
+  return value.length >= 16 && /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
 }
 
 function assertNoSecretQuotedLiterals(text: string, label: string): void {
@@ -163,6 +170,13 @@ function assertSafeLiteralStrings(profile: InvariantProfile): void {
   }
   for (const contract of profile.contracts) {
     assertNoSecretQuotedLiterals(contract.statement, `contract ${contract.id} statement`);
+    for (const action of contract.probe.actions) {
+      if (typeof action.value === "string" && looksLikeEmbeddedSecret(action.value)) {
+        throw new InvariantProfileError(
+          `contract ${contract.id} probe action must not embed secrets`,
+        );
+      }
+    }
   }
   for (const pack of profile.templatePacks) {
     for (const template of pack.templates) {
@@ -170,6 +184,13 @@ function assertSafeLiteralStrings(profile: InvariantProfile): void {
         assertNoSecretQuotedLiterals(template.formula, `template ${template.id} formula`);
       }
       assertNoSecretQuotedLiterals(template.statement, `template ${template.id} statement`);
+      for (const action of template.probe.actions) {
+        if (typeof action.value === "string" && looksLikeEmbeddedSecret(action.value)) {
+          throw new InvariantProfileError(
+            `template ${template.id} probe action must not embed secrets`,
+          );
+        }
+      }
     }
   }
 }
@@ -538,8 +559,27 @@ function assertValidSelector(selector: string | null | undefined, label: string)
   if (quote !== null || brackets !== 0 || parens !== 0) {
     throw new InvariantProfileError(`${label} selector is not balanced`);
   }
-  if (/^[>+~,]|[>+~,]$/.test(selector.trim())) {
+  const trimmed = selector.trim();
+  if (/^[>+~,]|[>+~,]$/.test(trimmed)) {
     throw new InvariantProfileError(`${label} selector starts or ends with a combinator`);
+  }
+  if (/\[\s*\]/.test(selector) || /\[\s*[^A-Za-z0-9_\-*|#.]/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has an invalid attribute selector`);
+  }
+  if (/\[[^\]]*[~|^$*]?=\s*\]/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector attribute needs a value`);
+  }
+  if (/[.#](?![A-Za-z_-])/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has an invalid class or id`);
+  }
+  if (/:(?!:?[A-Za-z_-])/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has an invalid pseudo selector`);
+  }
+  if (/\(\s*\)/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has an empty pseudo argument`);
+  }
+  if (/[>+~]\s*[,>+~]/.test(selector) || /,\s*(?:,|$)/.test(selector)) {
+    throw new InvariantProfileError(`${label} selector has an invalid combinator`);
   }
 }
 
@@ -560,6 +600,65 @@ function validateExtractorSelector(extractor: {
   for (const [name, field] of Object.entries(extractor.fields ?? {}).slice(0, 32)) {
     if (field.selector !== undefined && field.selector !== null) {
       assertValidSelector(field.selector, `${label}.${name}`);
+    }
+  }
+}
+
+type CustomTemplate = InvariantProfile["templatePacks"][number]["templates"][number];
+
+function validateCustomTemplate(
+  template: CustomTemplate,
+  packId: string,
+  templateIds: Set<string>,
+): void {
+  assert(template.id.length > 0 && packId.length > 0, "template validation needs ids");
+  assert(templateIds instanceof Set, "template validation needs id set");
+  if (!template.id.startsWith(`${packId}.`)) {
+    throw new InvariantProfileError(
+      `template ${template.id} must start with pack id ${packId}`,
+    );
+  }
+  if (templateIds.has(template.id)) {
+    throw new InvariantProfileError(`duplicate template id: ${template.id}`);
+  }
+  templateIds.add(template.id);
+  if (template.formula !== undefined && template.formula !== null) {
+    try {
+      parseExpression(template.formula);
+    } catch (error) {
+      if (error instanceof ExpressionError) {
+        throw new InvariantProfileError(
+          `template ${template.id} formula is invalid: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+  }
+  if (template.temporal === "within") {
+    const steps = template.withinSteps;
+    if (steps === undefined || steps === null || !Number.isInteger(steps) || steps < 1 ||
+      steps > 500) {
+      throw new InvariantProfileError(
+        `template ${template.id} within requires withinSteps in [1, 500]`,
+      );
+    }
+  }
+  if (template.oracleKind === "expression" &&
+    (template.formula === undefined || template.formula === null)) {
+    throw new InvariantProfileError(
+      `template ${template.id} expression oracle requires a formula`,
+    );
+  }
+  if (template.oracleKind === "temporal") {
+    if (template.temporal === undefined || template.temporal === null) {
+      throw new InvariantProfileError(
+        `template ${template.id} temporal oracle requires a temporal operator`,
+      );
+    }
+    if (template.formula === undefined || template.formula === null) {
+      throw new InvariantProfileError(
+        `template ${template.id} temporal oracle requires a formula`,
+      );
     }
   }
 }
@@ -587,50 +686,7 @@ function validateTemplatePacks(profile: InvariantProfile): void {
         `profile has more than ${MAX_CUSTOM_TEMPLATE_PACKS} custom template packs`,
       );
     }
-    for (const template of pack.templates) {
-      if (!template.id.startsWith(`${pack.id}.`)) {
-        throw new InvariantProfileError(
-          `template ${template.id} must start with pack id ${pack.id}`,
-        );
-      }
-      if (templateIds.has(template.id)) {
-        throw new InvariantProfileError(`duplicate template id: ${template.id}`);
-      }
-      templateIds.add(template.id);
-      if (template.formula !== undefined && template.formula !== null) {
-        try {
-          parseExpression(template.formula);
-        } catch (error) {
-          if (error instanceof ExpressionError) {
-            throw new InvariantProfileError(
-              `template ${template.id} formula is invalid: ${error.message}`,
-            );
-          }
-          throw error;
-        }
-      }
-      if (template.temporal === "within") {
-        const steps = template.withinSteps;
-        if (steps === undefined || steps === null || !Number.isInteger(steps) || steps < 1 ||
-          steps > 500) {
-          throw new InvariantProfileError(
-            `template ${template.id} within requires withinSteps in [1, 500]`,
-          );
-        }
-      }
-      if (template.oracleKind === "expression" &&
-        (template.formula === undefined || template.formula === null)) {
-        throw new InvariantProfileError(
-          `template ${template.id} expression oracle requires a formula`,
-        );
-      }
-      if (template.oracleKind === "temporal" &&
-        (template.temporal === undefined || template.temporal === null)) {
-        throw new InvariantProfileError(
-          `template ${template.id} temporal oracle requires a temporal operator`,
-        );
-      }
-    }
+    for (const template of pack.templates) validateCustomTemplate(template, pack.id, templateIds);
   }
   assert(templateIds.size >= 0, "template id set must exist");
 }

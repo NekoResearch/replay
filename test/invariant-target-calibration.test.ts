@@ -18,7 +18,12 @@ describe("invariant target calibration harness", () => {
       expect(report.recall).toBe(1);
       expect(report.score).toBe(1);
       expect(report.estimatedTokenCost).toBeGreaterThan(0);
+      expect(report.tokenCostSource).toBe("invariant_cost_sum");
+      expect(report.modelTokenCost).toBe(0);
       for (const area of report.areas) {
+        expect(area.profileId).toBe(`target-calibration-${area.area}`);
+        expect(area.profileRevision).toBe("1");
+        expect(area.profileHash).toHaveLength(64);
         expect(area.defaultTemplateFalsePositives).toBe(0);
         expect(area.hits).toBeGreaterThanOrEqual(1);
         expect(area.falseNegatives).toBe(0);

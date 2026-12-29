@@ -30,12 +30,14 @@ function truncate(value: string, limit: number): string {
 }
 
 function claimId(kind: string, index: number): string {
+  assert(kind.length > 0 && index >= 0, "claim identity must be valid");
   const id = `${kind}-${String(index + 1).padStart(2, "0")}`;
   assert(id.length > 0, "source claim id must exist");
   return id;
 }
 
 function addClaim(claims: SourceClaim[], claim: SourceClaim): void {
+  assert(claim.id.length > 0 && claim.statement.length > 0, "claim needs id and statement");
   assert(claims.length <= MAX_CLAIMS, "source claim list bounded");
   if (claims.length >= MAX_CLAIMS) return;
   if (claims.some((existing) => existing.kind === claim.kind &&
@@ -51,6 +53,8 @@ function extractRoutes(
   path: string,
   provenance: SourceClaim["provenance"],
 ): void {
+  assert(path.length > 0, "route extraction needs path");
+  assert(Array.isArray(claims), "route extraction needs claim list");
   assert(text.length <= MAX_SNIPPET_CHARS, "route snippet must be bounded");
   for (const pattern of [ROUTE_PATTERN, ROUTE_DECORATOR_PATTERN]) {
     for (const match of text.matchAll(pattern)) {
@@ -220,6 +224,8 @@ function extractLines(
   path: string,
   provenance: SourceClaim["provenance"],
 ): void {
+  assert(path.length > 0, "line extraction needs path");
+  assert(Array.isArray(claims), "line extraction needs claim list");
   assert(text.length <= MAX_SNIPPET_CHARS, "source snippet must be bounded");
   const lines = text.split(/\r?\n/).slice(0, 400);
   for (const raw of lines) {
@@ -235,11 +241,63 @@ function extractLines(
   }
 }
 
+function diffLineRanges(
+  diff: string,
+  path: string,
+): readonly { readonly start: number; readonly count: number }[] {
+  assert(path.length > 0 && diff.length >= 0, "diff range inputs valid");
+  assert(diff.length <= 400_000, "diff text must be bounded");
+  assert(path.length > 0, "diff range path must be present");
+  const ranges: { readonly start: number; readonly count: number }[] = [];
+  let current: string | null = null;
+  for (const line of diff.split("\n").slice(0, 4_000)) {
+    if (ranges.length >= 8) break;
+    if (line.startsWith("+++ ")) {
+      const raw = line.slice(4).trim();
+      current = raw === "/dev/null" ? null : raw.replace(/^b\//, "");
+      continue;
+    }
+    if (current !== path || !line.startsWith("@@ ")) continue;
+    const match = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (match === null) continue;
+    const start = Number(match[1]);
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1) continue;
+    ranges.push({ start, count: Math.min(count, 120) });
+  }
+  assert(ranges.length <= 8, "diff ranges must stay bounded");
+  return ranges;
+}
+
+function diffSnippet(source: SourceContext, path: string): string | null {
+  assert(path.length > 0, "diff snippet path must be present");
+  const ranges = diffLineRanges(source.diff, path);
+  if (ranges.length === 0) return null;
+  const parts: string[] = [];
+  let chars = 0;
+  for (const range of ranges) {
+    try {
+      const slice = readSourceFile(source, path, range.start, range.count);
+      const remaining = MAX_SNIPPET_CHARS - chars;
+      if (remaining <= 0) break;
+      const content = slice.content.slice(0, remaining);
+      parts.push(content);
+      chars += content.length + 1;
+    } catch {
+      continue;
+    }
+  }
+  const text = parts.join("\n");
+  assert(text.length <= MAX_SNIPPET_CHARS, "diff snippet must be bounded");
+  return text.length > 0 ? text : null;
+}
+
 function changedFileSnippets(source: SourceContext): readonly {
   readonly path: string;
   readonly content: string;
   readonly inDiff: boolean;
 }[] {
+  assert(source.changedFiles.length <= 30, "source files bounded");
   assert(source.changedFiles.length <= 30, "changed files bounded");
   const diffFiles = source.changedFiles.filter((path) => source.diff.includes(path));
   const remaining = source.changedFiles.filter((path) => !diffFiles.includes(path));
@@ -250,12 +308,18 @@ function changedFileSnippets(source: SourceContext): readonly {
     readonly inDiff: boolean;
   }> = [];
   for (const path of candidates) {
+    const inDiff = source.diff.includes(path);
+    const snippet = inDiff ? diffSnippet(source, path) : null;
+    if (snippet !== null) {
+      snippets.push({ path, content: snippet, inDiff });
+      continue;
+    }
     try {
       const slice = readSourceFile(source, path, 1);
       snippets.push({
         path,
         content: slice.content.slice(0, MAX_SNIPPET_CHARS),
-        inDiff: source.diff.includes(path),
+        inDiff,
       });
     } catch {
       continue;

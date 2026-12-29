@@ -6,8 +6,15 @@ import { assert } from "../manifest.ts";
 import { BrowserDriver } from "../server/browser.ts";
 import type { DiscoveryArm } from "../core/arms.ts";
 import type { Invariant } from "../core/invariants/invariant.ts";
-import type { SymbolExtractor } from "../core/invariants/profile.ts";
-import { findingPolicyForInvariant } from "../core/invariants/policy.ts";
+import {
+  isIgnoredRoute,
+  type InvariantProfile,
+  type SymbolExtractor,
+} from "../core/invariants/profile.ts";
+import {
+  findingPolicyForInvariant,
+  isProvenanceAdmissible,
+} from "../core/invariants/policy.ts";
 import type {
   BrowserSnapshot,
   Finding,
@@ -88,6 +95,7 @@ export interface RefereeOptions {
     readonly revision: string;
     readonly hash: string | null;
   } | null;
+  readonly invariantProfileConfig?: InvariantProfile | null;
   readonly legacyFindings: readonly Finding[];
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
@@ -139,17 +147,20 @@ const SHELL_REPLAY_TIMEOUT_MS = 20_000;
 const ERROR_CHARS = 300;
 
 function truncate(value: string, limit: number): string {
+  assert(typeof value === "string", "truncate input must be text");
   assert(limit > 0, "truncate limit must be positive");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function errorMessage(error: unknown): string {
+  assert(error !== undefined, "error message input must exist");
   const message = error instanceof Error ? error.message : String(error);
   assert(message.length >= 0, "error message length must be non-negative");
   return truncate(message, ERROR_CHARS);
 }
 
 function checkedSignal(signal: AbortSignal, deadline: number): void {
+  assert(signal !== null && typeof signal.aborted === "boolean", "signal must be valid");
   assert(deadline > 0, "referee deadline must be positive");
   if (signal.aborted) {
     throw new Error("session stopped");
@@ -160,6 +171,7 @@ function checkedSignal(signal: AbortSignal, deadline: number): void {
 }
 
 function stepSummary(step: ScenarioStep, index: number): string {
+  assert(step.driver.length > 0 && step.action.length > 0, "step needs driver and action");
   assert(index >= 0, "step index must be non-negative");
   const detail = step.driver === "shell"
     ? String(step.args["command"] ?? "")
@@ -168,6 +180,7 @@ function stepSummary(step: ScenarioStep, index: number): string {
 }
 
 function scenarioStepsText(steps: readonly ScenarioStep[]): string {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "step text input bounded");
   const usable = steps.filter((step) => step.ok !== false);
   const selected = usable.length <= 12
     ? usable
@@ -186,6 +199,8 @@ function loadTargetContext(target: RefereeTarget | null): {
   readonly context: TargetContext | null;
   readonly error: string | null;
 } {
+  assert(target === null || target.root.length > 0, "target root must be present");
+  assert(target === null || target.instance.length > 0, "target instance must be present");
   if (target === null) {
     return { context: null, error: null };
   }
@@ -201,6 +216,7 @@ function loadTargetContext(target: RefereeTarget | null): {
 }
 
 function safeArtifactPath(artifactsDir: string, relativePath: string): string | null {
+  assert(relativePath.length <= 4_000, "artifact path must stay bounded");
   assert(artifactsDir.length > 0, "artifact dir must not be empty");
   if (relativePath.length === 0 || relativePath.startsWith("/") || relativePath.includes("..")) {
     return null;
@@ -248,6 +264,7 @@ function relevantEvidencePaths(
   limit: number,
   extra: readonly string[],
 ): string[] {
+  assert(Array.isArray(extra), "extra evidence must be an array");
   assert(limit >= 0 && limit <= SCENARIO_STEPS_MAX, "step slice limit out of range");
   const paths: string[] = [];
   for (const step of steps.slice(0, limit)) {
@@ -272,6 +289,8 @@ async function resetForAttempt(
   readonly state: null;
   readonly error: string;
 }> {
+  assert(context.instance.length > 0, "reset needs target instance");
+  assert(profile === null || profile.version === 1, "reset profile must be valid");
   try {
     const resetProfile = profile?.reset ?? { strategy: "fresh" as const };
     const strategy = resetProfile.strategy;
@@ -372,6 +391,8 @@ async function replaySteps(
   steps: readonly ScenarioStep[],
   signal: AbortSignal,
 ): Promise<{ readonly ok: boolean; readonly reason: string }> {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
+  assert(replay.snapshot !== null || replay.browser !== null, "replay state must be initialized");
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index];
     if (step === undefined) {
@@ -425,6 +446,8 @@ async function replayShellCommand(
   command: string,
   service: string | null,
 ): Promise<ShellOracleResult> {
+  assert(command.length > 0 && command.length <= 4_000, "replay command bounded");
+  assert(service === null || service.length > 0, "shell service must be valid");
   if (signal.aborted) {
     throw new Error("session stopped");
   }
@@ -460,6 +483,8 @@ async function evaluatePersistenceOracle(
   oracle: Extract<OracleSpec, { readonly kind: "persists_after_reload" }>,
   reloadSeq: number,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle.text.length > 0, "persistence oracle needs text");
+  assert(Number.isInteger(reloadSeq) && reloadSeq >= 0, "reload sequence must be valid");
   const matchOracle: OracleSpec = oracle.absent === true
     ? { kind: "text_absent", text: oracle.text }
     : { kind: "text_present", text: oracle.text };
@@ -498,6 +523,8 @@ async function evaluateReplayOracle(
   probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>,
   probeBase?: (path: string) => Promise<HttpOracleResponse | null>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle !== null && targetUrl.length > 0, "replay oracle needs target URL");
+  assert(Number.isInteger(reloadSeq) && reloadSeq >= 0, "oracle reload sequence valid");
   if (oracle.kind === "persists_after_reload") {
     return evaluatePersistenceOracle(replay, oracle, reloadSeq);
   }
@@ -524,6 +551,8 @@ async function evaluateMetamorphicOracle(
   pre: ShellOracleResult | null,
   oracle: Extract<OracleSpec, { readonly kind: "metamorphic_unchanged" }>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle.command.length > 0, "metamorphic oracle needs command");
+  assert(signal !== null && typeof signal.aborted === "boolean", "metamorphic needs signal");
   if (pre === null) {
     return { passed: false, blocked: true, reason: "metamorphic pre-command failed" };
   }
@@ -571,6 +600,13 @@ async function openReplay(
     recording: "fast",
     faults: faultRulesFor(profile, options.faultPlan ?? null),
     symbolExtractors: options.symbolExtractors ?? {},
+    actionWaitMs: options.invariantProfileConfig?.tolerances.debounceMs,
+    eventualConsistencyMs: options.invariantProfileConfig?.tolerances.eventualConsistencyMs,
+    isIgnoredRoute: options.invariantProfileConfig === null ||
+      options.invariantProfileConfig === undefined
+      ? undefined
+      : (route: string) =>
+        isIgnoredRoute(options.invariantProfileConfig as InvariantProfile, route),
     onLog: () => {},
   });
   const initial = await browser.launch();
@@ -592,6 +628,8 @@ async function closeReplayQuietly(
   browser: BrowserDriver | null,
   replayState: ReplayState | null,
 ): Promise<void> {
+  assert(browser === null || typeof browser.close === "function", "browser close must be callable");
+  assert(replayState === null || typeof replayState === "object", "replay state must be valid");
   const shell = replayState?.shell ?? null;
   if (shell !== null) {
     try {
@@ -617,6 +655,8 @@ async function preMetamorphicShell(
   signal: AbortSignal,
   oracle: OracleSpec,
 ): Promise<ShellOracleResult | null> {
+  assert(oracle !== null, "pre metamorphic shell needs oracle");
+  assert(replayDir.length > 0, "pre metamorphic shell needs replay dir");
   if (oracle.kind !== "metamorphic_unchanged") {
     return null;
   }
@@ -639,6 +679,7 @@ function replayEvidence(
   replayDirRelative: string,
   replayState: ReplayState,
 ): readonly string[] {
+  assert(replayState !== null, "replay evidence state must exist");
   assert(replayDirRelative.length > 0, "replay evidence needs a directory");
   return replayState.lastScreenshot === null
     ? []
@@ -660,6 +701,8 @@ interface ScenarioOracleInput {
 }
 
 async function evaluateScenarioOracle(input: ScenarioOracleInput): Promise<OracleEvaluation> {
+  assert(input !== null && input.stepCount >= 0, "scenario oracle input valid");
+  assert(input.entryUrl.length > 0, "scenario oracle needs entry URL");
   if (input.oracle.kind === "metamorphic_unchanged") {
     return evaluateMetamorphicOracle(
       input.replay,
@@ -785,6 +828,8 @@ async function runScenario(
   oracle: OracleSpec,
   label: string,
 ): Promise<ScenarioRun> {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "scenario steps bounded");
+  assert(oracle !== null, "scenario run needs oracle");
   assert(label.length > 0, "replay label must not be empty");
   const replayDirRelative = `repro/${label}`;
   const replayDir = join(options.artifactsDir, replayDirRelative);
@@ -852,6 +897,8 @@ async function evaluateClaim(
   context: TargetContext | null,
   claim: VerificationClaim,
 ): Promise<ClaimOutcome> {
+  assert(claim.steps.length <= SCENARIO_STEPS_MAX, "claim steps bounded");
+  assert(typeof claim.required === "boolean", "claim required flag must be boolean");
   assert(claim.id.length > 0, "claim needs an id");
   if (context === null) {
     return {
@@ -883,6 +930,8 @@ function detectorCandidates(
   detectors: BrowserDetectors,
   stepCount: number,
 ): CandidateFinding[] {
+  assert(stepCount >= 0 && stepCount <= SCENARIO_STEPS_MAX, "detector step count bounded");
+  assert(detectors !== null, "detector candidates need detectors");
   const merged = [...candidates];
   const hasDetectorCandidate = candidates.some(
     (candidate) => candidate.oracle.kind === "detector",
@@ -940,6 +989,9 @@ async function shrinkScenario(
   task: CandidateTask,
   deadline: number,
 ): Promise<{ readonly steps: readonly ScenarioStep[]; readonly attempts: number }> {
+  assert(task.candidate.id.length > 0, "shrink needs candidate id");
+  assert(Array.isArray(task.steps) && task.steps.length <= SCENARIO_STEPS_MAX,
+    "shrink steps bounded");
   let current = [...task.steps];
   let attempts = 0;
   if (current.length <= 1) {
@@ -983,6 +1035,45 @@ interface PolicyGateResult {
   readonly reason: string;
 }
 
+function regressionForCandidate(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+): RegressionScenario | null {
+  assert(candidate.id.length > 0, "regression lookup needs candidate id");
+  const match = (options.regressionScenarios ?? []).find((scenario) =>
+    scenario.id === candidate.id
+  );
+  assert(match === undefined || match.id === candidate.id, "regression lookup must match id");
+  return match ?? null;
+}
+
+function regressionPolicyGate(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+  scenario: RegressionScenario,
+): PolicyGateResult {
+  assert(scenario.id.length > 0, "regression gate needs scenario id");
+  assert(scenario.invariantId === null || scenario.invariantId.length > 0,
+    "regression invariant id valid");
+  assert(candidate.id.length > 0 && scenario.id === candidate.id, "regression gate needs task");
+  if (scenario.invariantProvenance !== null) {
+    const arm = options.arm ?? "black-box";
+    if (!isProvenanceAdmissible(scenario.invariantProvenance, arm)) {
+      return {
+        failure: `invariant ${candidate.invariantId ?? scenario.id} provenance is not admissible ` +
+          `for ${arm}`,
+        requiresFreshConfirmation: false,
+        reason: "regression invariant provenance is not admissible for arm",
+      };
+    }
+  }
+  return {
+    failure: null,
+    requiresFreshConfirmation: true,
+    reason: "regression scenarios require fresh deterministic confirmation",
+  };
+}
+
 function invariantPolicyGate(
   options: RefereeOptions,
   candidate: CandidateFinding,
@@ -999,6 +1090,8 @@ function invariantPolicyGate(
     item.id === candidate.invariantId
   );
   if (invariant === undefined) {
+    const regression = regressionForCandidate(options, candidate);
+    if (regression !== null) return regressionPolicyGate(options, candidate, regression);
     return {
       failure: `candidate references unknown invariant ${candidate.invariantId}`,
       requiresFreshConfirmation: false,
@@ -1031,6 +1124,8 @@ interface ReproductionOutcome {
 }
 
 function candidateBase(options: RefereeOptions, candidate: CandidateFinding): CandidateBase {
+  assert(options !== null, "candidate base needs options");
+  assert(candidate.oracle !== null, "candidate base needs oracle");
   assert(candidate.id.length > 0 && candidate.title.length > 0, "candidate identity required");
   return {
     id: candidate.id,
@@ -1054,6 +1149,8 @@ async function reproduceCandidate(
   deadline: number,
   budget: { exhausted: boolean },
 ): Promise<ReproductionOutcome> {
+  assert(context.instance.length > 0, "reproduction needs target instance");
+  assert(Number.isFinite(deadline), "reproduction needs finite deadline");
   assert(task.candidate.id.length > 0, "reproduction task needs candidate id");
   let attempts = 0;
   let reproduced = 0;
@@ -1101,6 +1198,8 @@ function policyQuarantine(
   attempts: number,
   reproduced: number,
 ): CandidateEvaluation {
+  assert(base.id === candidate.id, "policy quarantine base must match candidate");
+  assert(attempts >= 0 && reproduced >= 0 && reproduced <= attempts, "policy attempt counts valid");
   assert(candidate.id.length > 0, "policy quarantine needs candidate");
   const reason = "fresh deterministic confirmation required by invariant policy";
   return {
@@ -1168,6 +1267,8 @@ function passedCandidate(
   reproduction: ReproductionOutcome,
   classification: ReproductionClassification,
 ): CandidateEvaluation {
+  assert(reproduction.attempts >= 0, "passed candidate attempts valid");
+  assert(classification !== null, "passed candidate needs classification");
   assert(candidate.id.length > 0, "passed candidate needs identity");
   return {
     finding: null,
@@ -1192,6 +1293,8 @@ async function evaluateCandidate(
   deadline: number,
   budget: { exhausted: boolean },
 ): Promise<CandidateEvaluation> {
+  assert(deadline > 0, "candidate evaluation needs deadline");
+  assert(task.steps.length <= SCENARIO_STEPS_MAX, "candidate steps bounded");
   assert(task.candidate.id.length > 0, "candidate evaluation needs id");
   const candidate = task.candidate;
   const base = candidateBase(options, candidate);
@@ -1281,6 +1384,8 @@ function quarantined(
   reproduced: number,
   reason: string,
 ): CandidateEvaluation {
+  assert(options !== null && options.artifactsDir.length > 0, "quarantine needs options");
+  assert(Array.isArray(evidencePaths), "quarantine evidence paths must be an array");
   assert(options.artifactsDir.length > 0, "quarantine needs artifact dir");
   const evidence = hashEvidence(options.artifactsDir, evidencePaths);
   const finding = buildQuarantined(base, stepsText, evidence, attempts, reproduced, reason);
@@ -1329,6 +1434,8 @@ async function evaluateAllClaims(
   deadline: number,
   budget: { exhausted: boolean },
 ): Promise<ClaimOutcome[]> {
+  assert(Array.isArray(options.profile?.claims ?? []), "claims must be a list");
+  assert(deadline > 0, "claim evaluation needs deadline");
   const outcomes: ClaimOutcome[] = [];
   const allClaims = options.profile?.claims ?? [];
   const selected = options.claimIds === undefined || options.claimIds === null
@@ -1399,6 +1506,8 @@ async function evaluateAllCandidates(
   evidence: EvidenceContext,
   tasks: readonly CandidateTask[],
 ): Promise<CandidateEvaluation[]> {
+  assert(Array.isArray(tasks), "candidate tasks must be a list");
+  assert(evidence.deadline > 0, "candidate evaluation needs deadline");
   const results: CandidateEvaluation[] = [];
   for (let index = 0; index < tasks.length; index += 1) {
     if (performance.now() > evidence.deadline) {
@@ -1427,6 +1536,8 @@ function buildCandidateTasks(
   options: RefereeOptions,
   normalCandidates: readonly CandidateFinding[],
 ): CandidateTask[] {
+  assert(Array.isArray(normalCandidates), "candidate list must be an array");
+  assert(options !== null, "candidate tasks need options");
   const tasks: CandidateTask[] = normalCandidates.map((candidate) => ({
     candidate,
     steps: options.scenario.slice(0, candidate.stepCount),
@@ -1462,6 +1573,8 @@ function mergeLegacyFindings(
   candidateEvaluations: readonly CandidateEvaluation[],
   quarantinedFindings: Finding[],
 ): CandidateOutcome[] {
+  assert(Array.isArray(quarantinedFindings), "legacy quarantine list must exist");
+  assert(options !== null, "legacy merge needs options");
   const slots = Math.max(0, MAX_CANDIDATE_FINDINGS - candidateEvaluations.length);
   const legacy = options.legacyFindings.slice(0, slots);
   const outcomes = legacy.map((finding, index) => legacyQuarantine(finding, index));

@@ -1200,19 +1200,22 @@ function templateFormulaState(
   temporal: TemporalFormula | null,
 ): { readonly formula: Expression | null; readonly temporal: TemporalFormula | null } {
   assert(template.id.length > 0, "template formula state needs template");
-  if (formula !== null || temporal !== null) return { formula, temporal };
-  if (template.formulaText === null || template.formulaText === undefined) {
-    if (template.oracleKind !== "temporal") return { formula: null, temporal: null };
-    const parsed = parseExpression("page.ready == true");
-    return { formula: null, temporal: temporalForTemplate(template, parsed) };
-  }
-  const parsed = parseExpression(template.formulaText);
   if (template.oracleKind === "temporal") {
+    if (temporal !== null) return { formula: null, temporal };
+    assert(template.formulaText !== null && template.formulaText !== undefined,
+      "temporal template needs a formula");
+    const parsed = parseExpression(template.formulaText);
     return { formula: null, temporal: temporalForTemplate(template, parsed) };
   }
-  return template.oracleKind === "expression"
-    ? { formula: parsed, temporal: null }
-    : { formula: null, temporal: null };
+  if (template.oracleKind !== "expression") {
+    return { formula: null, temporal: null };
+  }
+  if (formula !== null) return { formula, temporal: null };
+  if (temporal !== null) return { formula: null, temporal };
+  if (template.formulaText === null || template.formulaText === undefined) {
+    return { formula: null, temporal: null };
+  }
+  return { formula: parseExpression(template.formulaText), temporal: null };
 }
 
 function instantiateTemplate(
@@ -1247,6 +1250,10 @@ function instantiateTemplate(
     input.formula ?? null,
     input.temporal ?? null,
   );
+  const packConfig = input.profile.templatePacks.find((pack) => pack.id === template.packId);
+  const priority = packConfig?.priority ?? template.priority ?? 3;
+  const confirmationPolicy = packConfig?.confirmationPolicy ??
+    template.confirmationPolicy ?? "default";
   const invariant = makeInvariant({
     id: input.id,
     title: template.title,
@@ -1274,8 +1281,8 @@ function instantiateTemplate(
     symbols: [...input.symbols],
     tags: [
       ...template.tags,
-      `priority:${template.priority ?? 3}`,
-      `confirmation:${template.confirmationPolicy ?? "default"}`,
+      `priority:${priority}`,
+      `confirmation:${confirmationPolicy}`,
       `collation:${input.profile.tolerances.collation}`,
     ],
   });
@@ -1659,12 +1666,7 @@ function customTemplateInvariants(input: DerivationInput, output: Invariant[]): 
       )) {
       continue;
     }
-    const formula = template.formulaText === null || template.formulaText === undefined
-      ? null
-      : parseExpression(template.formulaText);
-    const oracle = formula === null
-      ? templateOracle(template, input.profile.tolerances.rounding)
-      : { kind: "expression" as const, tolerance: input.profile.tolerances.rounding };
+    const oracle = templateOracle(template, input.profile.tolerances.rounding);
     const invariant = templateInvariant(input, template.id, template.title, {
       navigate: firstRoute,
       capabilities: template.requiredCapabilities,
@@ -1672,7 +1674,6 @@ function customTemplateInvariants(input: DerivationInput, output: Invariant[]): 
       provenance: template.provenance,
       probe: templateProbe(template, firstRoute),
       oracle,
-      formula,
     });
     if (invariant !== null) output.push(invariant);
   }
@@ -1832,7 +1833,6 @@ function contractAppliesWhen(contract: ProfileContract): AppliesWhen {
     ...(alias?.any_capabilities ?? []),
   ];
   const symbols = [
-    ...Object.keys(contract.symbols),
     ...(alias?.symbols ?? []),
   ];
   return {
@@ -1912,39 +1912,6 @@ function profileContractInvariants(
   return invariant;
 }
 
-function temporalTemplateInvariant(
-  input: DerivationInput,
-  contract: ProfileContract,
-): Invariant | null {
-  assert(contract.id.length > 0, "temporal contract needs id");
-  if (contract.temporal === null || contract.temporal === undefined) return null;
-  const templateId = `temporal.${contract.temporal}`;
-  const template = registryFor(input).get(templateId);
-  if (template === undefined) return null;
-  const parsed = parseTemporalForContract(contract);
-  if (parsed.temporal === null) return null;
-  const invariant = instantiateTemplate(template, {
-    id: stableId(templateId, [contract.id]),
-    subject: contract.title ?? contract.id,
-    kind: template.kind,
-    scope: template.scope,
-    provenance: contract.provenance,
-    confidence: defaultConfidenceFor(contract.provenance),
-    appliesWhen: contractAppliesWhen(contract),
-    probe: contractProbe(contract),
-    oracle: { kind: "temporal", tolerance: input.profile.tolerances.rounding },
-    profile: input.profile,
-    profileHash: input.profileHash,
-    symbols: Object.keys(contract.symbols).slice(0, MAX_CONTRACT_SYMBOLS),
-    sourceRefs: [`contract:${contract.id}`],
-    temporal: parsed.temporal,
-    formula: null,
-    statement: contract.statement,
-  });
-  assert(invariant.temporal !== null, "temporal template invariant needs temporal formula");
-  return invariant;
-}
-
 function profileInvariants(input: DerivationInput): Invariant[] {
   assert(input.profile.version === 1, "profile invariants need profile");
   const contracts = [
@@ -1953,9 +1920,8 @@ function profileInvariants(input: DerivationInput): Invariant[] {
   ].slice(0, 128);
   const output: Invariant[] = [];
   for (const contract of contracts) {
+    if (output.length >= 160) break;
     output.push(profileContractInvariants(input, contract));
-    const temporal = temporalTemplateInvariant(input, contract);
-    if (temporal !== null && output.length < 160) output.push(temporal);
   }
   assert(output.length <= 160, "profile invariants bounded");
   return output;
@@ -2103,7 +2069,7 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     input.profile.explorationPolicy.maxInvariants,
   );
   assert(maxInvariants >= 1 && maxInvariants <= INVARIANTS_MAX, "invariant cap bounded");
-  const seenIds = new Map<string, number>();
+  const seenIds = new Set<string>();
   const deduped: Invariant[] = [];
   for (const invariant of raw) {
     if (deduped.length >= maxInvariants) break;
@@ -2117,10 +2083,8 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     if (invariant.templatePack !== "profile" && disabled.has(invariant.templatePack)) {
       continue;
     }
-    const key = `${invariant.templateId}:${invariant.statement}:${invariant.provenance}`;
-    const count = seenIds.get(key) ?? 0;
-    if (count > 0) continue;
-    seenIds.set(key, count + 1);
+    if (seenIds.has(invariant.id)) continue;
+    seenIds.add(invariant.id);
     deduped.push(invariant);
   }
   const visible = filterInvariantsForArm(deduped, input.arm);

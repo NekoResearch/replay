@@ -170,6 +170,8 @@ function isIdentPart(char: string): boolean {
 }
 
 function tokenizeNumber(input: string, start: number): { token: Token; next: number } {
+  assert(start >= 0 && start < input.length, "number token start must be in range");
+  assert(input.length <= 20_000, "number token input bounded");
   assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "number token input must be bounded");
   assert(start >= 0 && start < input.length, "number token start must be inside input");
   let index = start;
@@ -198,6 +200,8 @@ function tokenizeNumber(input: string, start: number): { token: Token; next: num
 }
 
 function tokenizeString(input: string, start: number): { token: Token; next: number } {
+  assert(start >= 0 && start < input.length, "string token start must be in range");
+  assert(input.length <= 20_000, "string token input bounded");
   assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "string token input must be bounded");
   assert(start >= 0 && start < input.length, "string token start must be inside input");
   const quote = input[start] ?? "";
@@ -228,6 +232,8 @@ function tokenizeString(input: string, start: number): { token: Token; next: num
 }
 
 function tokenizeSymbol(input: string, start: number): { token: Token; next: number } {
+  assert(start >= 0 && start < input.length, "symbol token start must be in range");
+  assert(input.length <= 20_000, "symbol token input bounded");
   assert(input.length <= EXPRESSION_STRING_CHARS_MAX, "symbol token input must be bounded");
   assert(start >= 0 && start < input.length, "symbol token start must be inside input");
   let index = start;
@@ -343,7 +349,7 @@ function normalizeTokens(tokens: readonly Token[]): Token[] {
         continue;
       }
       if (!operandExpected && (token.text === "and" || token.text === "or" ||
-        token.text === "implies" || token.text === "in")) {
+        token.text === "implies" || token.text === "in" || token.text === "not_in")) {
         const mapped = token.text === "and" ? "&&" : token.text === "or" ? "||" : token.text;
         output.push({ kind: "operator", text: mapped });
         index += 1;
@@ -499,6 +505,8 @@ function handleSymbolRpn(
   output: RpnToken[],
   operators: Array<OperatorInfo | ParseFrame>,
 ): number {
+  assert(next === null || next.kind.length > 0, "next token must be valid");
+  assert(typeof expectOperand === "boolean", "expect operand flag required");
   assert(token.kind === "symbol", "symbol helper needs symbol token");
   if (!expectOperand) throw new ExpressionError("unexpected symbol");
   if (next?.kind === "lparen") {
@@ -890,6 +898,8 @@ function resolvePath(
   path: string,
   context: ExpressionContext,
 ): { readonly found: boolean; readonly value: DataValue } {
+  assert(context.symbols !== null && typeof context.symbols === "object", "path needs symbols");
+  assert(path.length <= 500, "symbol path must stay bounded");
   assert(path.length > 0, "symbol path must not be empty");
   const segments = path.split(".");
   if (segments.length > 8) fail("symbol path is too deep");
@@ -1003,8 +1013,8 @@ function binaryOperation(
     return operator === "eq" ? equal : !equal;
   }
   if (operator === "in" || operator === "not_in") {
-    if (!Array.isArray(rightValue)) fail("membership requires an array");
-    const found = rightValue.some((item) => valueEqual(item, leftValue, collation));
+    const items = collectionArg(rightValue);
+    const found = items.some((item) => valueEqual(item, leftValue, collation));
     return operator === "in" ? found : !found;
   }
   if (operator === "lt" || operator === "lte" || operator === "gt" || operator === "gte") {
@@ -1079,6 +1089,7 @@ function lambdaItems(
   minCount: number,
 ): { readonly collection: readonly DataValue[]; readonly lambda: Extract<Expression,
   { readonly kind: "lambda" }> | null; readonly tail: readonly DataValue[] } {
+  assert(args.length <= 16, "function arguments must stay bounded");
   assert(Array.isArray(args), "function arguments must be an array");
   assert(minCount >= 1, "function needs at least one argument");
   const first = args[0];
@@ -1300,6 +1311,7 @@ function invokeCollectionFunction(
   context: ExpressionContext,
   tasks: EvalTask[],
 ): boolean {
+  assert(lambda.kind === "lambda", "collection function lambda must be typed");
   assert(name.length > 0, "collection function needs a name");
   assert(collection.length <= COLLECTION_MAX, "collection function input bounded");
   const foldName = name === "count" ? "filter_count" : name;
@@ -1326,6 +1338,8 @@ function startKeyFold(
   context: ExpressionContext,
   tasks: EvalTask[],
 ): void {
+  assert(collection.length <= COLLECTION_MAX, "key fold collection bounded");
+  assert(direction === "asc" || direction === "desc", "key fold direction valid");
   assert(lambda.kind === "lambda", "key fold lambda must be typed");
   assert(isKeyFoldFunction(name), "key fold needs collection key function");
   if (collection.length > COLLECTION_MAX) fail("collection is too large");
@@ -1349,6 +1363,8 @@ function handleKeyFold(
   task: Extract<EvalTask, { readonly kind: "keyFold" }>,
   tasks: EvalTask[],
 ): void {
+  assert(task.name.length > 0, "key fold needs a name");
+  assert(task.items.length <= COLLECTION_MAX, "key fold item bound");
   assert(task.items.length <= COLLECTION_MAX, "key fold items must be bounded");
   assert(task.index >= 0 && task.index <= task.items.length, "key fold index bounded");
   if (task.index >= task.items.length) {
@@ -1381,6 +1397,7 @@ function handleKeyFoldAfter(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(Array.isArray(values) && values.length >= 1, "key fold result must exist");
   assert(task.items.length <= COLLECTION_MAX, "key fold items must be bounded");
   assert(task.nextIndex >= 1, "key fold next index must advance");
   const produced = values.pop();
@@ -1433,6 +1450,8 @@ function handleInvoke(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(task.count >= 0 && task.count <= 16, "invoke argument count bounded");
+  assert(values.length <= 512, "invoke value stack must stay bounded");
   assert(Array.isArray(tasks), "invoke needs task stack");
   assert(task.name.length > 0, "invoke needs a function name");
   if (values.length < task.count) fail("function argument stack underflow");
@@ -1465,6 +1484,7 @@ function handleFold(
   task: Extract<EvalTask, { readonly kind: "fold" }>,
   tasks: EvalTask[],
 ): void {
+  assert(task.name.length > 0, "fold needs a name");
   assert(task.items.length <= COLLECTION_MAX, "fold items must be bounded");
   assert(task.index >= 0 && task.index <= task.items.length, "fold index must be bounded");
   if (task.index >= task.items.length) {
@@ -1499,6 +1519,8 @@ function handleFoldAfter(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(Array.isArray(values) && values.length >= 1, "fold result must exist");
+  assert(task.accumulator !== undefined, "fold accumulator must exist");
   assert(task.items.length <= COLLECTION_MAX, "fold items must be bounded");
   assert(task.nextIndex >= 1, "fold next index must advance");
   const produced = values.pop();
@@ -1536,6 +1558,8 @@ function handleEval(
   values: InternalValue[],
   tasks: EvalTask[],
 ): void {
+  assert(values.length <= 512, "eval value stack must stay bounded");
+  assert(tasks.length <= 4_096, "eval task stack must stay bounded");
   assert(Array.isArray(values), "eval value stack must exist");
   assert(task.node !== null, "eval node must exist");
   const node = task.node;
@@ -1704,6 +1728,8 @@ function predicateAt(
   formula: TemporalFormula,
   observation: TemporalObservation | undefined,
 ): { readonly status: EvaluationStatus; readonly reason: string } {
+  assert(observation === undefined || observation.symbols !== null,
+    "predicate observation symbols valid");
   assert(formula !== null, "predicate evaluator needs a formula");
   assert(formula.kind === "predicate", "predicate evaluator needs predicate formula");
   if (observation === undefined) {
@@ -1721,6 +1747,8 @@ function evaluateTemporalAlways(
   formula: Extract<TemporalFormula, { readonly kind: "always" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "always trace bounded");
+  assert(formula.operand.kind === "predicate", "always operand must be a predicate");
   assert(Array.isArray(observations), "always helper needs observations");
   assert(formula.kind === "always", "always helper needs always formula");
   let unverifiableIndex: number | null = null;
@@ -1747,6 +1775,8 @@ function evaluateTemporalEventually(
   formula: Extract<TemporalFormula, { readonly kind: "eventually" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "eventually trace bounded");
+  assert(formula.operand.kind === "predicate", "eventually operand must be a predicate");
   assert(Array.isArray(observations), "eventually helper needs observations");
   assert(formula.kind === "eventually", "eventually helper needs eventually formula");
   let sawUnverifiable = false;
@@ -1765,9 +1795,9 @@ function evaluateTemporalEventually(
     };
   }
   return {
-    status: "false",
-    reason: "eventually predicate never held",
-    failedIndex: observations.length - 1,
+    status: "unverifiable",
+    reason: "eventually predicate has not held in the observed trace",
+    failedIndex: null,
   };
 }
 
@@ -1775,6 +1805,8 @@ function evaluateTemporalNext(
   formula: Extract<TemporalFormula, { readonly kind: "next" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "next trace bounded");
+  assert(formula.operand.kind === "predicate", "next operand must be a predicate");
   assert(Array.isArray(observations), "next helper needs observations");
   assert(formula.kind === "next", "next helper needs next formula");
   if (observations.length < 2) {
@@ -1792,6 +1824,8 @@ function evaluateTemporalWithin(
   formula: Extract<TemporalFormula, { readonly kind: "within" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(Array.isArray(observations), "within needs observations");
+  assert(formula.operand.kind === "predicate", "within operand must be a predicate");
   assert(formula.kind === "within", "within helper needs within formula");
   assert(formula.steps >= 1, "within window must be positive");
   assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "within trace must be bounded");
@@ -1829,6 +1863,8 @@ function evaluateTemporalImplication(
   formula: Extract<TemporalFormula, { readonly kind: "implies" }>,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(Array.isArray(observations), "implication needs observations");
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "implication trace bounded");
   assert(formula.kind === "implies", "implication helper needs implication formula");
   let unverifiableIndex: number | null = null;
   for (let index = 0; index < observations.length; index += 1) {
@@ -1860,6 +1896,8 @@ function evaluateTemporalSimple(
   formula: TemporalFormula,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(formula.kind.length > 0, "simple temporal formula must be typed");
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "simple trace bounded");
   assert(observations.length >= 1, "temporal evaluator needs observations");
   if (formula.kind === "predicate") {
     const result = predicateAt(formula, observations[observations.length - 1]);
@@ -1876,6 +1914,8 @@ export function evaluateTemporalFormula(
   formula: TemporalFormula,
   observations: readonly TemporalObservation[],
 ): TemporalEvaluation {
+  assert(observations.length <= TEMPORAL_TRACE_LENGTH_MAX, "temporal formula trace bounded");
+  assert(formula.kind.length > 0, "temporal formula must be typed");
   assert(formula !== null, "temporal formula must exist");
   if (observations.length === 0 || observations.length > TEMPORAL_TRACE_LENGTH_MAX) {
     return {
@@ -1895,6 +1935,8 @@ export function evaluateTemporalFormula(
 }
 
 function isFlatTemporalFormula(formula: TemporalFormula): boolean {
+  assert(formula.kind.length > 0, "temporal formula kind must exist");
+  assert(formula !== undefined, "flat temporal formula must exist");
   assert(formula !== null, "temporal formula must exist");
   if (formula.kind === "predicate") return true;
   if (formula.kind === "implies") {

@@ -110,6 +110,7 @@ import {
   writeInvariantArtifacts,
 } from "../src/server/invariant-session.ts";
 import type { SessionRecord } from "../src/server/types.ts";
+import { createRegressionScenario } from "../src/verifier/regressions.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-core-invariants-"));
 
@@ -265,6 +266,13 @@ describe("expression parser and evaluator", () => {
       { symbols: { rows: [{ id: "a" }, { id: "a" }] } },
     );
     expect(duplicateKeys.status).toBe("false");
+    const big = Array.from({ length: 800 }, (_, index) => index);
+    expect(evaluatePredicate(parseExpression("x in many"), {
+      symbols: { x: 799, many: big },
+    }).status).toBe("unverifiable");
+    expect(evaluatePredicate(parseExpression("x not in many"), {
+      symbols: { x: 1, many: [1, 2] },
+    }).status).toBe("false");
   });
 
   test("uses numeric tolerance and supports bounded helper functions", () => {
@@ -334,6 +342,13 @@ describe("expression parser and evaluator", () => {
       observationFromSymbols({}),
       observationFromSymbols({}),
     ]).status).toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalEventually(ok), [
+      observationFromSymbols({ ok: false }),
+    ]).status).toBe("unverifiable");
+    expect(evaluateTemporalFormula(temporalEventually(ok), [
+      observationFromSymbols({ ok: false }),
+      observationFromSymbols({ ok: true }),
+    ]).status).toBe("true");
     const collated = temporalAlways(temporalPredicate(parseExpression('name == "alpha"')));
     expect(evaluateTemporalFormula(collated, [
       { symbols: { name: "ALPHA" }, collation: "case-insensitive" },
@@ -408,6 +423,10 @@ describe("profile schema, hash, layering and files", () => {
         symbols: { x: { from: "dom", selector: "[", type: "string" } },
         statement: "x == 1",
       }],
+    })).toThrow(/selector/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      extractors: { x: { from: "dom", selector: "div[]", type: "string" } },
     })).toThrow(/selector/);
     expect(defaultInvariantProfile().id).toBe("default");
   });
@@ -491,9 +510,22 @@ describe("profile schema, hash, layering and files", () => {
     })).toThrow(/secret/);
     expect(() => parseInvariantProfile({
       version: 1,
-      extractors: { x: { from: "literal", value: "hunter2", type: "string" } },
-      contracts: [{ id: "leak", statement: 'x == "hunter2"' }],
+      extractors: { x: { from: "literal", value: "password123", type: "string" } },
+      contracts: [{ id: "leak", statement: 'x == "password123"' }],
     })).toThrow(/secret/);
+    expect(() => parseInvariantProfile({
+      version: 1,
+      contracts: [{
+        id: "probe-secret",
+        statement: "x == 1",
+        probe: { actions: [{ kind: "type", value: "password123" }] },
+      }],
+    })).toThrow(/secret/);
+    const ordinaryLiteral = parseInvariantProfile({
+      version: 1,
+      extractors: { x: { from: "literal", value: "user01", type: "string" } },
+    });
+    expect(ordinaryLiteral.extractors["x"]?.value).toBe("user01");
     expect(() => parseInvariantProfile({
       version: 1,
       contracts: [{
@@ -684,6 +716,122 @@ describe("software model and invariant derivation", () => {
         }],
       }],
     })).toThrow(/pack id/);
+  });
+
+  test("honors custom template oracle kinds and keeps distinct profile contracts", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      id: "pack-oracles",
+      contracts: [
+        {
+          id: "a",
+          statement: "x == 1",
+          symbols: { x: { from: "literal", value: 1, type: "number" } },
+        },
+        {
+          id: "b",
+          statement: "x == 1",
+          symbols: { x: { from: "literal", value: 1, type: "number" } },
+        },
+        {
+          id: "ev",
+          statement: "ok == true",
+          temporal: "eventually",
+          symbols: { ok: { from: "literal", value: false, type: "boolean" } },
+        },
+      ],
+      templatePacks: [{
+        id: "oracle_pack",
+        templates: [
+          {
+            id: "oracle_pack.temporal",
+            kind: "temporal",
+            scope: "global",
+            title: "Temporal custom",
+            statement: "Eventually ok.",
+            oracleKind: "temporal",
+            temporal: "eventually",
+            formula: "ok == true",
+          },
+          {
+            id: "oracle_pack.detector",
+            kind: "universal_runtime",
+            scope: "global",
+            title: "Detector custom",
+            statement: "No page errors.",
+            oracleKind: "detector",
+            formula: "ok == true",
+          },
+          {
+            id: "oracle_pack.layout",
+            kind: "visual_layout",
+            scope: "viewport",
+            title: "Layout custom",
+            statement: "No overlap.",
+            oracleKind: "layout_issue",
+            formula: "ok == true",
+          },
+        ],
+      }],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const contractIds = candidates
+      .filter((item) => item.templateId === "profile.contract")
+      .map((item) => item.id);
+    expect(contractIds).toContain("contract.a");
+    expect(contractIds).toContain("contract.b");
+    expect(contractIds).toContain("contract.ev");
+    expect(contractIds).not.toContain("temporal.eventually.ev");
+    expect(candidates.filter((item) => item.id === "contract.ev").length).toBe(1);
+    const temporal = candidates.find((item) => item.templateId === "oracle_pack.temporal");
+    const detector = candidates.find((item) => item.templateId === "oracle_pack.detector");
+    const layout = candidates.find((item) => item.templateId === "oracle_pack.layout");
+    expect(temporal?.oracle.kind).toBe("temporal");
+    expect(temporal?.temporal?.kind).toBe("eventually");
+    expect(temporal?.formula).toBeNull();
+    expect(detector?.oracle.kind).toBe("detector");
+    expect(detector?.formula).toBeNull();
+    expect(layout?.oracle.kind).toBe("layout_issue");
+    expect(layout?.formula).toBeNull();
+  });
+
+  test("applies profile priority and confirmation to built-in template packs", () => {
+    const profile = parseInvariantProfile({
+      version: 1,
+      domainPriors: {
+        entities: [{
+          id: "item",
+          name: "Item",
+          fields: [{ name: "total", type: "money", bounds: { min: 0, max: 10 } }],
+        }],
+      },
+      templatePacks: [{
+        id: "field",
+        priority: 5,
+        confirmationPolicy: "strict",
+        templates: [],
+      }],
+    });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const candidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    });
+    const fieldInvariant = candidates.find((item) => item.templatePack === "field");
+    expect(fieldInvariant?.tags).toContain("priority:5");
+    expect(fieldInvariant?.tags).toContain("confirmation:strict");
   });
 
   test("instantiates field metadata templates and profile field hints", () => {
@@ -1063,6 +1211,13 @@ describe("validation, probes, evaluation and rendering", () => {
     });
     const blackRender = renderInvariantTasks([source], { arm: "black-box" }).join("\n");
     expect(blackRender).not.toContain("source.secret");
+    const falsified = manualInvariant({
+      id: "contract.initial-falsified",
+      validationStatus: "falsified",
+    });
+    const taskText = renderInvariantTasks([falsified], { arm: "black-box" }).join("\n");
+    expect(taskText).toContain("contract.initial-falsified");
+    expect(taskText).toContain("FALSIFIED");
     expect(renderBoundaryGuidance(result.validated.accepted).join("\n")).toContain("form fields");
     expect(renderResponsivePromptLinesForViewports([
       { label: "mobile", width: 390, height: 844 },
@@ -1393,7 +1548,7 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
       base: null,
       targetMode: null,
       freshTargets: false,
-      changedFiles: [],
+      changedFiles: ["src/source-api.ts"],
       arms: ["black-box", "white-box"],
       probes,
       invariants: [sourceInvariant, blackInvariant],
@@ -1405,7 +1560,11 @@ describe("planner priorities, coverage gaps and cross-lens links", () => {
     )).toBe(true);
     const blackPlan = planForArm(plan, "black-box");
     expect(blackPlan.directions.every((direction) => direction.arm === "black-box")).toBe(true);
+    expect(blackPlan.changedFiles).toEqual([]);
+    expect(blackPlan.impactedClaims).toEqual([]);
+    expect(blackPlan.impactedRegressions).toEqual([]);
     expect(JSON.stringify(blackPlan)).not.toContain("source.api-01");
+    expect(JSON.stringify(blackPlan)).not.toContain("src/source-api.ts");
     const whitePlan = planForArm(plan, "white-box");
     expect(whitePlan.directions.every((direction) => direction.arm === "white-box")).toBe(true);
   });
@@ -1608,6 +1767,62 @@ describe("observer extraction and custom oracle integration", () => {
     expect(result.quarantinedFindings[0]?.profileHash).toBe("b".repeat(64));
   });
 
+  test("lets stored regressions pass policy when a derived invariant is absent", async () => {
+    const artifactsDir = join(tempRoot, "referee-regression-policy");
+    mkdirSync(artifactsDir, { recursive: true });
+    const domRegression = createRegressionScenario({
+      title: "DOM-derived regression",
+      severity: "major",
+      expected: "record appears",
+      actual: "record missing",
+      steps: [],
+      oracle: parseOracle({ kind: "text_present", text: "record" }),
+      sourceSessionId: "s-test-12345678",
+      lastRevision: null,
+      invariantId: "operation.create_appears.created-record",
+      invariantProvenance: "DOM",
+    });
+    const sourceRegression = createRegressionScenario({
+      title: "Source provenance regression",
+      severity: "major",
+      expected: "record appears",
+      actual: "record missing",
+      steps: [],
+      oracle: parseOracle({ kind: "text_present", text: "record" }),
+      sourceSessionId: "s-test-12345678",
+      lastRevision: null,
+      invariantId: "source.only",
+      invariantProvenance: "source",
+    });
+    const result = await runReferee({
+      sessionId: "s-regression-12345678",
+      artifactsDir,
+      mode: "ad-hoc",
+      target: null,
+      profile: null,
+      scenario: [],
+      scenarioOverflow: false,
+      candidates: [],
+      invariants: [],
+      arm: "black-box",
+      legacyFindings: [],
+      regressionScenarios: [domRegression, sourceRegression],
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+      budgetExhausted: false,
+      signal: new AbortController().signal,
+    });
+    expect(result.report.candidates).toHaveLength(2);
+    const domOutcome = result.report.candidates.find((item) =>
+      item.candidateId === domRegression.id
+    );
+    const sourceOutcome = result.report.candidates.find((item) =>
+      item.candidateId === sourceRegression.id
+    );
+    expect(domOutcome?.reason).toContain("fresh target unavailable");
+    expect(domOutcome?.reason).not.toContain("unknown invariant");
+    expect(sourceOutcome?.reason).toContain("not admissible");
+  });
+
   test("merges crawled state graph nodes and edges into the software model", () => {
     const profile = contractProfile();
     const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
@@ -1629,6 +1844,10 @@ describe("observer extraction and custom oracle integration", () => {
     expect(merged.states.length).toBeGreaterThan(model.states.length);
     expect(merged.transitions.some((item) => item.provenance === "trace")).toBe(true);
     expect(merged.states.every((item) => item.route !== null)).toBe(true);
+    expect(merged.states.filter((item) => item.provenance === "trace")
+      .every((item) => item.selfCheck !== null)).toBe(true);
+    expect(merged.transitions.filter((item) => item.provenance === "trace")
+      .every((item) => item.preconditions.length > 0 && item.postconditions.length > 0)).toBe(true);
   });
 
   test("builds and writes session invariant artifacts with profile provenance", () => {
@@ -1708,6 +1927,7 @@ describe("observer extraction and custom oracle integration", () => {
       verdictAtCapture: "failed" as const,
       deterministic: true,
       invariantId: null,
+      invariantProvenance: null,
       oracleSignature: null,
       profileId: null,
       profileRevision: null,
@@ -1807,6 +2027,40 @@ describe("observer extraction and custom oracle integration", () => {
       symbols: [],
       tags: [],
     }).id).toBe("x.y");
+  });
+
+  test("reads changed diff hunks for spec claims instead of whole unchanged files", () => {
+    const repo = join(tempRoot, "hunk-project");
+    mkdirSync(repo, { recursive: true });
+    const lines = Array.from({ length: 30 }, (_, index) => `const v${index} = ${index};`);
+    lines[1] = "app.get('/unchanged-route', oldHandler);";
+    lines[25] = "app.post('/changed-route', newHandler);";
+    writeFileSync(join(repo, "app.ts"), `${lines.join("\n")}\n`);
+    const source = {
+      repoRoot: realpathSync(repo),
+      branch: "feature",
+      revision: "abc123",
+      baseBranch: "main",
+      changedFiles: ["app.ts"],
+      diffStat: " app.ts | 2 +-",
+      diff: [
+        "diff --git a/app.ts b/app.ts",
+        "--- a/app.ts",
+        "+++ b/app.ts",
+        "@@ -23,5 +23,5 @@",
+        " const v22 = 22;",
+        " const v23 = 23;",
+        "-const v24 = 24;",
+        "+const v25 = 25;",
+        "-const old = 1;",
+        "+app.post('/changed-route', newHandler);",
+      ].join("\n"),
+      dirty: false,
+      truncated: false,
+    };
+    const claims = extractSourceClaims(source);
+    expect(claims.some((claim) => claim.subject.includes("/changed-route"))).toBe(true);
+    expect(claims.some((claim) => claim.subject.includes("/unchanged-route"))).toBe(false);
   });
 });
 
