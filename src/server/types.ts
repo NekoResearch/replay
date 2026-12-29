@@ -30,6 +30,8 @@ export interface Finding {
   readonly steps: string;
   readonly expected: string;
   readonly actual: string;
+  readonly invariantId?: string | null;
+  readonly oracleSignature?: string | null;
   readonly evidence?: readonly FindingEvidence[];
   readonly reproduction?: FindingReproduction;
 }
@@ -109,6 +111,7 @@ export interface SessionArtifacts {
   readonly directions?: string | null;
   readonly model?: string | null;
   readonly invariants?: string | null;
+  readonly crossLensLinks?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
 }

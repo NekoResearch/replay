@@ -769,6 +769,15 @@ async function handleApi(
   if (catalogResponse !== null) {
     return catalogResponse;
   }
+  const groupLinks = /^\/api\/groups\/(g-[a-z0-9-]+)\/cross-lens-links$/.exec(pathname);
+  if (groupLinks !== null && method === "GET") {
+    const groupId = groupLinks[1] ?? "";
+    try {
+      return jsonResponse({ groupId, links: manager.crossLensLinks(groupId) });
+    } catch (error) {
+      return errorResponse(`cross-lens links failed: ${String(error).slice(0, 200)}`, 400);
+    }
+  }
   if (pathname === "/api/plans" && method === "POST") {
     try {
       const body = await readJsonObject(request);

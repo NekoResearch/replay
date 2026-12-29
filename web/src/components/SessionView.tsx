@@ -659,6 +659,11 @@ function SessionMetaContent({
         label="invariants.json"
       />
       <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.crossLensLinks ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="cross-lens-links.json"
+      />
+      <ArtifactLink
         href={artifactUrl(session.id, session.artifacts.telemetry)}
         icon={<FileJson className="size-3.5" />}
         label="telemetry.json"
@@ -1568,6 +1573,7 @@ const ARTIFACT_KEYS: readonly (keyof SessionArtifacts)[] = [
   "directions",
   "model",
   "invariants",
+  "crossLensLinks",
   "playwrightExport",
   "pytestExport",
 ];

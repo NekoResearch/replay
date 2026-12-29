@@ -18,6 +18,9 @@ const ROLE_PATTERN =
 const CONSTRAINT_PATTERN = /\b(unique|not null|primary key|foreign key|check\s*\(|references)\b/i;
 const TEST_PATTERN = /\b(expect|assert|describe|it|test)\s*\(/;
 const ERROR_PATTERN = /\bthrow new\s+[A-Za-z]*Error\s*\(/;
+const BRANCH_PATTERN = /\b(if|else if|switch|case|when)\b|&&|\|\||\?/;
+const ENUM_PATTERN = /\benum\b|\boneOf\b|\bin\s*\[/;
+const BOUND_PATTERN = /\b(min|max|length|bound|limit)\b|[<>]=?\s*[-A-Za-z0-9_."']+/;
 
 function truncate(value: string, limit: number): string {
   assert(limit > 0, "spec truncate limit must be positive");
@@ -61,6 +64,7 @@ function extractRoutes(
         statement: `Changed API route ${method} ${route} must keep its observable contract.`,
         provenance,
         path,
+        entryPath: route.startsWith("/") ? route : `/${route}`,
         roleId: null,
         templateId: "differential.api_render",
         formulaText: null,
@@ -152,6 +156,49 @@ function extractLines(
         templateId: "temporal.error_clears_or_actionable",
         formulaText: null,
         confidence: "hypothesis",
+      });
+    }
+    if (BRANCH_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
+      addClaim(claims, {
+        id: claimId("branch", claims.length),
+        kind: "branch",
+        subject: `branch in ${path}`,
+        statement: `Changed branch condition "${line}" in ${path} must be exercised ` +
+          "with both outcomes at runtime.",
+        provenance,
+        path,
+        roleId: null,
+        templateId: "differential.source_path",
+        formulaText: null,
+        confidence: "hypothesis",
+      });
+    }
+    if (ENUM_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
+      addClaim(claims, {
+        id: claimId("field", claims.length),
+        kind: "field",
+        subject: `enum in ${path}`,
+        statement: `Changed finite value set in ${path} must reject values outside the set.`,
+        provenance,
+        path,
+        roleId: null,
+        templateId: "field.finite_set",
+        formulaText: null,
+        confidence: "supported",
+      });
+    }
+    if (BOUND_PATTERN.test(line) && claims.length < MAX_CLAIMS) {
+      addClaim(claims, {
+        id: claimId("field", claims.length),
+        kind: "field",
+        subject: `bound in ${path}`,
+        statement: `Changed bound in ${path} must be enforced at runtime without crashes.`,
+        provenance,
+        path,
+        roleId: null,
+        templateId: "field.bounds",
+        formulaText: null,
+        confidence: "supported",
       });
     }
   }

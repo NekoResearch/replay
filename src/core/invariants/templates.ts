@@ -345,6 +345,11 @@ const DIFFERENTIAL_PACK = buildPack("differential", "1", "Differential invariant
   { id: "differential.api_render", kind: "differential", scope: "view",
     title: "API matches render", statement: "{subject} rendered state matches API response.",
     legacy: "api_contract", capabilityKinds: ["api"], tags: ["differential"] },
+  { id: "differential.source_path", kind: "differential", scope: "operation",
+    title: "Changed branch and path coverage",
+    statement: "{subject} changed control-flow path must be exercised at runtime.",
+    legacy: "custom_observed", provenance: "diff", oracleKind: "legacy",
+    capabilityKinds: ["domain"], tags: ["differential", "white-box", "branch"] },
 ]);
 
 const ROLE_PACK = buildPack("role_security", "1", "Role and security invariants", [

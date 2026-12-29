@@ -75,11 +75,15 @@ import {
 import { profileExtractors } from "../core/invariants/derivation.ts";
 import {
   buildCoverageMatrix,
+  invariantCoverageGaps,
   type InvariantCoverageMatrix,
+  type ProbeTask,
 } from "../core/invariants/probe.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import {
   applyRuntimeInvariants,
+  buildPlanningInvariants,
   buildSessionInvariants,
   finalizeInvariants,
   profileStamp,
@@ -92,6 +96,7 @@ import {
   resolveInvariantProfile,
   validateSessionProfileOverride,
 } from "./invariant-profile.ts";
+import { buildCrossLensLinks } from "./cross-lens-links.ts";
 import { modelWithStateGraph } from "../verifier/state-graph-model.ts";
 import type { BrowserObservation } from "../verifier/contracts.ts";
 import {
@@ -609,6 +614,36 @@ interface StartPlanArgs {
   readonly activeCount: number;
   readonly arms: readonly DiscoveryArm[];
   readonly riskDirections: readonly PlannedDirection[];
+  readonly probes?: readonly ProbeTask[];
+  readonly invariants?: readonly Invariant[];
+}
+
+function planningArm(arms: readonly DiscoveryArm[]): DiscoveryArm {
+  assert(arms.length >= 1, "planning requires at least one arm");
+  return arms.includes("white-box") ? "white-box" : "black-box";
+}
+
+function planningContextForStart(
+  input: NormalizedStart,
+  source: SourceContext | null,
+  storedVerification: NormalizedVerification | null,
+  arms: readonly DiscoveryArm[],
+  binding: InvariantProfileBinding,
+): ReturnType<typeof buildPlanningInvariants> {
+  const context = buildPlanningInvariants({
+    binding,
+    arm: planningArm(arms),
+    targetId: input.targetId ?? "planning",
+    targetName: input.targetName,
+    targetDescription: input.targetDescription,
+    targetUrl: input.targetUrl.length > 0 ? input.targetUrl : "http://127.0.0.1/",
+    instruction: input.instruction,
+    source,
+    revision: storedVerification?.revision ?? null,
+    base: storedVerification?.base ?? null,
+  });
+  assert(context.probes.length <= 128, "start planning probes bounded");
+  return context;
 }
 
 function buildStartPlan(args: StartPlanArgs): VerificationPlan {
@@ -627,10 +662,70 @@ function buildStartPlan(args: StartPlanArgs): VerificationPlan {
     requestedDirections: input.requestedDirections,
     arms,
     riskDirections: args.riskDirections,
+    probes: args.probes,
+    invariants: args.invariants,
     maxSteps: input.maxSteps,
   });
   assert(plan.directions.length >= 1, "start plan must contain a direction");
   return plan;
+}
+
+function buildStartPlanFor(args: {
+  readonly input: NormalizedStart;
+  readonly storedVerification: NormalizedVerification | null;
+  readonly freshContext: FreshVerificationContext | null;
+  readonly source: SourceContext | null;
+  readonly profile: VerificationProfile | null;
+  readonly regressions: readonly RegressionScenario[];
+  readonly activeCount: number;
+  readonly arms: readonly DiscoveryArm[];
+  readonly riskDirections: readonly PlannedDirection[];
+  readonly invariantBinding: InvariantProfileBinding;
+}): VerificationPlan {
+  const planningContext = planningContextForStart(
+    args.input,
+    args.source,
+    args.storedVerification,
+    args.arms,
+    args.invariantBinding,
+  );
+  const plan = buildStartPlan({
+    input: args.input,
+    storedVerification: args.storedVerification,
+    freshContext: args.freshContext,
+    source: args.source,
+    profile: args.profile,
+    regressions: args.regressions,
+    activeCount: args.activeCount,
+    arms: args.arms,
+    riskDirections: args.riskDirections,
+    probes: planningContext.probes,
+    invariants: planningContext.invariants,
+  });
+  assert(plan.directions.length >= 1, "start plan must contain a direction");
+  return plan;
+}
+
+function emptyQueuedArtifacts(): SessionRecord["artifacts"] {
+  const artifacts: SessionRecord["artifacts"] = {
+    video: null,
+    trace: null,
+    telemetry: null,
+    scenario: null,
+    plan: null,
+    report: null,
+    states: null,
+    coverage: null,
+    discovery: null,
+    directions: null,
+    model: null,
+    invariants: null,
+    crossLensLinks: null,
+    playwrightExport: null,
+    pytestExport: null,
+  };
+  assert(artifacts.model === null, "queued artifacts must be empty");
+  return artifacts;
 }
 
 function buildPlanForRun(
@@ -640,6 +735,20 @@ function buildPlanForRun(
 ): VerificationPlan {
   const regressions = record.targetRoot === null ? [] : loadRegressions(record.targetRoot);
   const kind = record.verification?.kind ?? "explore";
+  const arms = record.verification?.discoveryArms ?? defaultDiscoveryArms(kind);
+  const binding = profileBindingFromRecord(record, record.targetRoot);
+  const planning = buildPlanningInvariants({
+    binding,
+    arm: planningArm(arms),
+    targetId: record.targetId ?? record.id,
+    targetName: record.targetName ?? null,
+    targetDescription: record.targetDescription ?? null,
+    targetUrl: record.targetUrl,
+    instruction: record.instruction,
+    source: record.source ?? null,
+    revision: record.verification?.revision ?? null,
+    base: record.verification?.base ?? null,
+  });
   const plan = buildVerificationPlan({
     profile,
     kind,
@@ -652,7 +761,9 @@ function buildPlanForRun(
     regressionScenarios: regressions,
     maxParallel: Math.min(MAX_PLANNED_DIRECTIONS, maxFreshTargets()),
     requestedDirections: null,
-    arms: record.verification?.discoveryArms ?? defaultDiscoveryArms(kind),
+    arms,
+    probes: planning.probes,
+    invariants: planning.invariants,
     maxSteps: record.maxSteps,
   });
   assert(plan.directions.length >= 1, "rebuilt plan must have a direction");
@@ -866,21 +977,7 @@ function createQueuedRecords(
       finishedAt: null,
       durationMs: null,
       stepCount: 0,
-      artifacts: {
-        video: null,
-        trace: null,
-        telemetry: null,
-        scenario: null,
-        plan: null,
-        report: null,
-        states: null,
-        coverage: null,
-        discovery: null,
-        directions: null,
-        model: null,
-        invariants: null,
-        playwrightExport: null, pytestExport: null,
-      },
+      artifacts: emptyQueuedArtifacts(),
       usage: emptyUsage(),
     };
     sessions.push(record);
@@ -1179,7 +1276,7 @@ export class SessionManager {
     } catch {
       planning = null;
     }
-    const plan = buildStartPlan({
+    const plan = buildStartPlanFor({
       input,
       storedVerification,
       freshContext,
@@ -1189,6 +1286,7 @@ export class SessionManager {
       activeCount: this.active.size + this.queued.size,
       arms,
       riskDirections: planning?.directions ?? [],
+      invariantBinding,
     });
     assert(plan.directions.length >= 1, "plan preview needs at least one direction");
     assert(invariantBinding.hash.length === 64, "plan preview profile hash must be bounded");
@@ -1206,6 +1304,13 @@ export class SessionManager {
     const sessions = this.store.list();
     assert(sessions.length <= 100, "listed sessions must stay bounded");
     return sessions;
+  }
+
+  crossLensLinks(groupId: string): readonly import("../core/invariants/links.ts").CrossLensLink[] {
+    assert(/^g-[a-z0-9-]+$/.test(groupId), "cross-lens group id must be valid");
+    const links = buildCrossLensLinks(this.store.list(), groupId);
+    assert(links.every((link) => link.groupId === groupId), "cross-lens links match group");
+    return links;
   }
 
   detail(id: string): SessionDetail | null {
@@ -1252,7 +1357,7 @@ export class SessionManager {
       arms,
       resolved.model,
     );
-    const plan = buildStartPlan({
+    const plan = buildStartPlanFor({
       input,
       storedVerification,
       freshContext,
@@ -1262,6 +1367,7 @@ export class SessionManager {
       activeCount: this.active.size + this.queued.size,
       arms,
       riskDirections: planning?.directions ?? [],
+      invariantBinding,
     });
     const pending = this.active.size + this.queued.size + plan.directions.length;
     if (pending > MAX_PENDING_SESSIONS) {
@@ -2101,6 +2207,28 @@ export class SessionManager {
       state.findings = referee.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
+      if (record.groupId !== undefined && record.groupId !== null && record.groupId.length > 0) {
+        const others = this.store.list().filter((session) =>
+          session.groupId === record.groupId && session.id !== id
+        );
+        const current: SessionRecord = {
+          ...record,
+          arm: record.arm ?? direction.arm,
+          findings: referee.findings,
+        };
+        const links = buildCrossLensLinks([...others, current], record.groupId);
+        const linksText = `${JSON.stringify({
+          version: 1,
+          sessionId: id,
+          groupId: record.groupId,
+          arm: record.arm ?? direction.arm,
+          links,
+        }, null, 2)}\n`;
+        assert(linksText.length <= MAX_REPORT_ARTIFACT_CHARS, "cross-lens artifact bounded");
+        writeFileSync(join(this.store.artifactsDir(id), "cross-lens-links.json"), linksText);
+        state.artifacts = { ...state.artifacts, crossLensLinks: "cross-lens-links.json" };
+        emit("cross_lens_links", { groupId: record.groupId, links: links.length });
+      }
       const finalInvariants = finalizeInvariants(
         runtimeFeedback.invariants,
         result.candidates,
@@ -2187,12 +2315,22 @@ export class SessionManager {
         finalInvariants,
         { sessionId: id },
       );
+      const invariantGaps = invariantCoverageGaps(
+        finalInvariants,
+        result.invariantEvaluations,
+      );
       const coverage = {
         ...coverageBase,
         arm: direction.arm,
         profile: profileStamp(invariantBinding),
         invariantCoverage,
+        invariantGaps,
       };
+      emit("invariant_coverage", {
+        covered: invariantCoverage.coveredCount,
+        uncovered: invariantCoverage.uncoveredCount,
+        gaps: invariantGaps.length,
+      });
       const coverageText = `${JSON.stringify(coverage, null, 2)}\n`;
       assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");
       writeFileSync(join(this.store.artifactsDir(id), "coverage.json"), coverageText);

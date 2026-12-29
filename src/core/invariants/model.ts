@@ -285,6 +285,7 @@ export interface WhiteBoxEvidence {
     readonly fieldType?: FieldType;
     readonly required?: boolean;
     readonly path?: string | null;
+    readonly entryPath?: string | null;
     readonly provenance?: ModelProvenance;
     readonly roleId?: string | null;
     readonly templateId?: string | null;

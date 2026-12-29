@@ -78,6 +78,7 @@ export interface SourceClaim {
   readonly statement: string;
   readonly provenance: "source" | "diff" | "database" | "schema" | "brief";
   readonly path: string | null;
+  readonly entryPath?: string | null;
   readonly roleId: string | null;
   readonly templateId: string | null;
   readonly formulaText: string | null;
@@ -808,6 +809,7 @@ function normalizeWhiteClaims(evidence: WhiteBoxEvidence): SourceClaim[] {
         claim.provenance === "schema" ? "schema" :
           claim.provenance === "brief" ? "brief" : "source",
     path: claim.path ?? null,
+    entryPath: claim.entryPath ?? null,
     roleId: claim.roleId ?? claim.roleName ?? null,
     templateId: claim.templateId ?? null,
     formulaText: claim.formulaText ?? null,
@@ -1493,7 +1495,8 @@ function sourceClaimInvariants(input: DerivationInput): Invariant[] {
           claim.kind === "role" ? "role_security.operation_permission" :
             claim.kind === "database" ? "field.uniqueness" :
               claim.kind === "diff" ? "differential.base_head" :
-                claim.kind === "api" ? "differential.api_render" : "operation.create_appears");
+                claim.kind === "branch" ? "differential.source_path" :
+                  claim.kind === "api" ? "differential.api_render" : "operation.create_appears");
     const template = registryFor(input).get(templateId) ??
       templateForKind(claim.kind);
     if (template === undefined) continue;
@@ -1507,7 +1510,10 @@ function sourceClaimInvariants(input: DerivationInput): Invariant[] {
       provenance: claim.provenance,
       confidence: claim.confidence,
       appliesWhen: applicability(template, [capability], [], null),
-      probe: templateProbe(template, null),
+      probe: {
+        ...templateProbe(template, claim.entryPath ?? null),
+        inputRequirements: [claim.statement.slice(0, 160)],
+      },
       oracle: claim.formulaText === null
         ? templateOracle(template, input.profile.tolerances.rounding)
         : { kind: "expression", tolerance: input.profile.tolerances.rounding },
@@ -1532,6 +1538,7 @@ function templateForKind(kind: SourceClaim["kind"]): InvariantTemplate | undefin
   if (kind === "database") return registry.get("field.uniqueness");
   if (kind === "diff") return registry.get("differential.base_head");
   if (kind === "api") return registry.get("differential.api_render");
+  if (kind === "branch") return registry.get("differential.source_path");
   return registry.get("operation.create_appears");
 }
 

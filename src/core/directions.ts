@@ -45,6 +45,8 @@ export interface PlannedDirection {
   readonly entryPaths: readonly string[];
   readonly scope: readonly string[];
   readonly suggestedChecks: readonly DiscoveryOracleTemplate[];
+  readonly probeTaskIds?: readonly string[];
+  readonly invariantIds?: readonly string[];
   readonly priority: number;
   readonly budget: DirectionBudget;
 }
@@ -512,6 +514,12 @@ export function directionPromptLines(direction: PlannedDirection): string[] {
   }
   if (direction.suggestedChecks.length > 0) {
     lines.push(`Suggested oracle templates: ${direction.suggestedChecks.join(", ")}`);
+  }
+  if (direction.probeTaskIds !== undefined && direction.probeTaskIds.length > 0) {
+    lines.push(`Prioritized probe tasks: ${direction.probeTaskIds.slice(0, 8).join(", ")}`);
+  }
+  if (direction.invariantIds !== undefined && direction.invariantIds.length > 0) {
+    lines.push(`Priority invariants: ${direction.invariantIds.slice(0, 8).join(", ")}`);
   }
   lines.push(
     `Direction budget: ${direction.budget.browserActions} browser actions, ` +

@@ -997,12 +997,17 @@ async function evaluateCandidate(
   budget: { exhausted: boolean },
 ): Promise<CandidateEvaluation> {
   const candidate = task.candidate;
-  const base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual"> = {
+  const base: Pick<
+    Finding,
+    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+  > = {
     id: candidate.id,
     title: candidate.title,
     severity: candidate.severity,
     expected: candidate.expected,
     actual: candidate.actual,
+    invariantId: candidate.invariantId ?? null,
+    oracleSignature: JSON.stringify(candidate.oracle),
   };
   const steps = task.steps;
   const stepsText = scenarioStepsText(steps);
@@ -1133,7 +1138,10 @@ async function evaluateCandidate(
 }
 
 function buildQuarantined(
-  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  base: Pick<
+    Finding,
+    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+  >,
   stepsText: string,
   evidence: readonly FindingEvidence[],
   attempts: number,
@@ -1157,7 +1165,10 @@ function buildQuarantined(
 }
 
 function quarantined(
-  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  base: Pick<
+    Finding,
+    "id" | "title" | "severity" | "expected" | "actual" | "invariantId" | "oracleSignature"
+  >,
   stepsText: string,
   evidencePaths: readonly string[],
   options: RefereeOptions,

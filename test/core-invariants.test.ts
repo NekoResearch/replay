@@ -46,7 +46,15 @@ import {
 } from "../src/core/invariants/policy.ts";
 import { validateInvariants } from "../src/core/invariants/validation.ts";
 import type { ProbeTask } from "../src/core/invariants/probe.ts";
-import { buildCoverageMatrix, planProbes } from "../src/core/invariants/probe.ts";
+import {
+  buildCoverageMatrix,
+  invariantCoverageGaps,
+  planProbes,
+} from "../src/core/invariants/probe.ts";
+import { linkCrossLensFindings } from "../src/core/invariants/links.ts";
+import { directionPromptLines } from "../src/core/directions.ts";
+import { buildVerificationPlan } from "../src/verifier/planner.ts";
+import { buildCrossLensLinks } from "../src/server/cross-lens-links.ts";
 import {
   evaluateInvariant,
   evaluateInvariants,
@@ -90,6 +98,7 @@ import { StateGraph } from "../src/verifier/state-graph.ts";
 import { modelWithStateGraph } from "../src/verifier/state-graph-model.ts";
 import {
   applyRuntimeInvariants,
+  buildPlanningInvariants,
   buildSessionInvariants,
   finalizeInvariants,
   profileStamp,
@@ -765,6 +774,171 @@ describe("online invariant feedback and probe rendering", () => {
   });
 });
 
+describe("planner priorities, coverage gaps and cross-lens links", () => {
+  test("consumes probe and invariant priorities in planner directions", () => {
+    const highInvariant = manualInvariant({
+      id: "role_security.protected_route_auth.role-priority",
+      kind: "role_security",
+      scope: "role",
+      templateId: "role_security.protected_route_auth",
+      templatePack: "role_security",
+    });
+    const lowInvariant = manualInvariant({
+      id: "collection.count_equals_rows.low",
+      kind: "collection",
+      scope: "query",
+      templateId: "collection.count_equals_rows",
+      templatePack: "collection",
+    });
+    const probes: ProbeTask[] = [
+      {
+        id: "probe.high",
+        invariantId: highInvariant.id,
+        title: "Protected route priority",
+        kind: "role_security",
+        priority: 18,
+        rationale: "user contract",
+        probe: makeProbe({ strategy: "Open protected route" }),
+        cost: { actions: 2, tokens: 200 },
+        coverageKeys: [],
+      },
+      {
+        id: "probe.low",
+        invariantId: lowInvariant.id,
+        title: "List count priority",
+        kind: "collection",
+        priority: 4,
+        rationale: "template",
+        probe: makeProbe({ strategy: "Count rows" }),
+        cost: { actions: 2, tokens: 200 },
+        coverageKeys: [],
+      },
+    ];
+    const plan = buildVerificationPlan({
+      profile: null,
+      kind: "explore",
+      revision: null,
+      base: null,
+      targetMode: null,
+      freshTargets: false,
+      changedFiles: [],
+      arms: ["black-box"],
+      probes,
+      invariants: [highInvariant, lowInvariant],
+      maxSteps: 24,
+    });
+    const first = plan.directions[0];
+    expect(first?.label).toBe("Auth and roles");
+    expect(first?.probeTaskIds).toEqual(["probe.high"]);
+    expect(first?.invariantIds).toEqual([highInvariant.id]);
+    expect(first?.suggestedChecks).toContain("auth_boundary");
+    expect(plan.directionStrategy).toContain("2 probe priority task(s)");
+    const prompt = directionPromptLines(first as NonNullable<typeof first>).join("\n");
+    expect(prompt).toContain("Prioritized probe tasks: probe.high");
+    expect(prompt).toContain("Priority invariants: " + highInvariant.id);
+  });
+
+  test("reports coverage gaps and preserves provenance in cross-lens links", () => {
+    const result = deriveFor();
+    const custom = result.validated.accepted.find((invariant) =>
+      invariant.id === "contract.cart-total-matches-items"
+    );
+    expect(custom).toBeDefined();
+    const gaps = invariantCoverageGaps([custom as Invariant], []);
+    expect(gaps.length).toBe(1);
+    expect(gaps[0]?.invariantId).toBe(custom?.id);
+    expect(gaps[0]?.reason).toContain("not evaluated");
+    const held = evaluateInvariant(custom as Invariant, {
+      observations: [observationFromSymbols({
+        cart: { total: 26, rows: [{ price: 2, quantity: 3 }, { price: 4, quantity: 5 }] },
+      })],
+    });
+    expect(invariantCoverageGaps([custom as Invariant], [held]).length).toBe(0);
+    const blackSession = {
+      id: "s-black-12345678",
+      groupId: "g-links-12345678",
+      arm: "black-box" as const,
+      findings: [{
+        id: "cand-01",
+        title: "Cart total mismatch",
+        severity: "major" as const,
+        steps: "",
+        expected: "total matches",
+        actual: "total mismatch",
+        invariantId: "contract.cart-total-matches-items",
+        oracleSignature: "{\"kind\":\"invariant_expression\"}",
+      }],
+    } as unknown as SessionRecord;
+    const whiteSession = {
+      id: "s-white-12345678",
+      groupId: "g-links-12345678",
+      arm: "white-box" as const,
+      findings: [{
+        id: "cand-01",
+        title: "Total equality violated",
+        severity: "major" as const,
+        steps: "",
+        expected: "total matches",
+        actual: "total mismatch",
+        invariantId: "contract.cart-total-matches-items",
+        oracleSignature: "{\"kind\":\"invariant_expression\"}",
+      }],
+    } as unknown as SessionRecord;
+    const links = buildCrossLensLinks([blackSession, whiteSession], "g-links-12345678");
+    expect(links.length).toBe(1);
+    expect(links[0]).toMatchObject({
+      groupId: "g-links-12345678",
+      blackBoxSessionId: "s-black-12345678",
+      whiteBoxSessionId: "s-white-12345678",
+      match: "invariant",
+      confidence: 1,
+    });
+    const titleOnly = linkCrossLensFindings([
+      {
+        sessionId: "s-b",
+        groupId: "g-1",
+        arm: "black-box",
+        findingId: "f1",
+        title: "Duplicate save creates two records",
+        oracleSignature: "{a}",
+        invariantId: null,
+      },
+      {
+        sessionId: "s-w",
+        groupId: "g-1",
+        arm: "white-box",
+        findingId: "f2",
+        title: "duplicate save creates two records!",
+        oracleSignature: "{b}",
+        invariantId: null,
+      },
+    ]);
+    expect(titleOnly[0]?.match).toBe("title");
+    expect(buildCrossLensLinks([blackSession], "g-links-12345678")).toEqual([]);
+    const planned = buildPlanningInvariants({
+      binding: {
+        id: "shop",
+        revision: "r3",
+        hash: hashInvariantProfile(contractProfile()),
+        config: contractProfile(),
+        source: "file",
+      },
+      arm: "black-box",
+      targetId: "demo",
+      targetName: "Demo",
+      targetDescription: null,
+      targetUrl: "http://demo.test/",
+      instruction: "Test cart",
+      source: null,
+      revision: null,
+      base: null,
+    });
+    expect(planned.probes.some((probe) =>
+      probe.invariantId === "contract.cart-total-matches-items"
+    )).toBe(true);
+  });
+});
+
 describe("observer extraction and custom oracle integration", () => {
   test("extracts network, JSON pointer and header symbols from cached responses", () => {
     const records: NetworkResponseRecord[] = [];
@@ -943,8 +1117,14 @@ describe("observer extraction and custom oracle integration", () => {
       join(repo, "app.ts"),
       "app.post('/api/items', handler)\nconst schema = { email: { required: true } }\n",
     );
-    const claims = extractSourceClaims({
-      repoRoot: realpathSync(repo),
+    writeFileSync(
+      join(repo, "app.ts"),
+      "app.post('/api/items', handler)\nconst schema = { email: { required: true } }\n" +
+        "if (count < max) { return count }\n",
+    );
+    const realRepo = realpathSync(repo);
+    const source = {
+      repoRoot: realRepo,
       branch: "feature",
       revision: "abc123",
       baseBranch: "main",
@@ -953,12 +1133,45 @@ describe("observer extraction and custom oracle integration", () => {
       diff: "diff --git a/app.ts b/app.ts",
       dirty: false,
       truncated: false,
-    });
+    };
+    const claims = extractSourceClaims(source);
     expect(claims.length).toBeGreaterThan(0);
     expect(claims.some((claim) =>
       claim.kind === "api" && claim.subject.includes("POST")
     )).toBe(true);
     expect(claims.some((claim) => claim.provenance === "diff")).toBe(true);
+    expect(claims.some((claim) =>
+      claim.kind === "branch" && claim.templateId === "differential.source_path"
+    )).toBe(true);
+    const apiClaim = claims.find((claim) => claim.kind === "api");
+    expect(apiClaim?.entryPath).toBe("/api/items");
+    const whiteModel = buildWhiteBoxModel({
+      blackBox: snapshotEvidence(),
+      changedFiles: ["app.ts"],
+      diff: source.diff,
+      revision: source.revision,
+      base: source.baseBranch,
+      claims,
+    }, contractProfile(), null);
+    const whiteInvariants = validateInvariants(
+      deriveInvariantCandidates({
+        model: whiteModel,
+        arm: "white-box",
+        brief: "Users must be able to save a book.",
+        instruction: "Test the API",
+        profile: contractProfile(),
+        profileHash: null,
+        sourceClaims: claims,
+      }),
+      { model: whiteModel, arm: "white-box" },
+    ).accepted;
+    expect(whiteInvariants.some((invariant) =>
+      invariant.templateId === "differential.source_path"
+    )).toBe(true);
+    expect(whiteInvariants.some((invariant) =>
+      invariant.templateId === "differential.api_render" &&
+      invariant.probe.navigate === "/api/items"
+    )).toBe(true);
     expect(profileExtractors(contractProfile()).cart).toBeDefined();
     expect(makeInvariant({
       id: "x.y",
@@ -1235,5 +1448,74 @@ describe("invariant profile HTTP API", () => {
       },
     ));
     expect(bad.status).toBe(400);
+  });
+
+  test("exposes cross-lens finding links for a session group", async () => {
+    const root = join(tempRoot, "links-api");
+    mkdirSync(root, { recursive: true });
+    const targets = new TargetStore(join(tempRoot, "links-targets.json"));
+    const store = new SessionStore(join(tempRoot, "links-sessions"));
+    const handler = createHandler({ targets, store });
+    const base = {
+      instruction: "test",
+      targetUrl: "http://127.0.0.1:50800/",
+      maxSteps: 4,
+      targetRoot: null,
+      targetInstance: null,
+      model: "zai/glm-4.7",
+      status: "completed" as const,
+      verdict: "failed" as const,
+      summary: null,
+      error: null,
+      startedAt: 1,
+      finishedAt: 2,
+      durationMs: 1,
+      stepCount: 0,
+      artifacts: { video: null, trace: null, telemetry: null },
+    };
+    const groupId = "g-links-12345678";
+    const black = {
+      ...base,
+      id: "s-black-12345678",
+      groupId,
+      arm: "black-box",
+      findings: [{
+        id: "cand-01",
+        title: "Cart total mismatch",
+        severity: "major",
+        steps: "",
+        expected: "total matches",
+        actual: "mismatch",
+        invariantId: "contract.cart",
+        oracleSignature: "{same}",
+      }],
+    } as unknown as SessionRecord;
+    const white = {
+      ...base,
+      id: "s-white-12345678",
+      groupId,
+      arm: "white-box",
+      findings: [{
+        id: "cand-01",
+        title: "Cart total mismatch",
+        severity: "major",
+        steps: "",
+        expected: "total matches",
+        actual: "mismatch",
+        invariantId: "contract.cart",
+        oracleSignature: "{same}",
+      }],
+    } as unknown as SessionRecord;
+    store.create(black);
+    store.create(white);
+    const response = await handler(new Request(
+      `http://127.0.0.1:4174/api/groups/${groupId}/cross-lens-links`,
+    ));
+    expect(response.status).toBe(200);
+    const body = await response.json() as {
+      readonly links: readonly { readonly match: string }[];
+    };
+    expect(body.links.length).toBe(1);
+    expect(body.links[0]?.match).toBe("invariant");
   });
 });

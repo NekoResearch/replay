@@ -285,3 +285,54 @@ export function planProbesForProfile(
     riskWeights: options.riskWeights ?? profile.explorationPolicy.riskWeights,
   });
 }
+
+
+export interface InvariantCoverageGap {
+  readonly invariantId: string;
+  readonly provenance: string;
+  readonly reason: string;
+  readonly statement: string;
+}
+
+export function invariantCoverageGaps(
+  invariants: readonly Invariant[],
+  evaluations: readonly import("./eval.ts").InvariantEvaluationResult[],
+): readonly InvariantCoverageGap[] {
+  assert(invariants.length <= 256, "coverage gap invariants bounded");
+  assert(evaluations.length <= 256, "coverage gap evaluations bounded");
+  const evaluationById = new Map(evaluations.map((item) => [item.invariantId, item]));
+  const gaps: InvariantCoverageGap[] = [];
+  for (const invariant of invariants) {
+    if (gaps.length >= 64) break;
+    if (invariant.validationStatus === "held" || invariant.validationStatus === "falsified") {
+      continue;
+    }
+    if (invariant.oracle.kind === "legacy" && invariant.provenance === "template_pack") {
+      continue;
+    }
+    const evaluation = evaluationById.get(invariant.id);
+    if (evaluation !== undefined && evaluation.status === "held") continue;
+    if (evaluation !== undefined && evaluation.status === "falsified") continue;
+    const reason = evaluation === undefined
+      ? "not evaluated at runtime"
+      : evaluation.status === "unverifiable"
+        ? evaluation.reason
+        : "not exercised by an applied probe";
+    gaps.push({
+      invariantId: invariant.id,
+      provenance: invariant.provenance,
+      reason: reason.slice(0, 200),
+      statement: invariant.statement.slice(0, 200),
+    });
+  }
+  const sourceFirst = gaps.sort((left, right) => {
+    const leftSource = left.provenance === "source" || left.provenance === "diff" ||
+      left.provenance === "database";
+    const rightSource = right.provenance === "source" || right.provenance === "diff" ||
+      right.provenance === "database";
+    if (leftSource !== rightSource) return leftSource ? -1 : 1;
+    return left.invariantId.localeCompare(right.invariantId);
+  });
+  assert(sourceFirst.length <= 64, "coverage gaps bounded");
+  return sourceFirst;
+}

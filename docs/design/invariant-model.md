@@ -808,6 +808,27 @@ The design is implemented in the following modules and adapters.
   or unsupported candidates.
 - `src/server/runtime-api.ts` exposes target invariant profile reads and writes
   through `/api/targets/:id/invariant-profile`.
+- `src/verifier/planner.ts` consumes prioritized probe and invariant plans when
+  ordering and enriching exploration directions. Directions carry their
+  prioritized `probeTaskIds`, `invariantIds` and matching oracle templates, and
+  core direction prompts render those priorities.
+- `src/server/spec-extractor.ts` emits white-box source claims for routes,
+  validation rules, role guards, database constraints, tests, error paths,
+  branch conditions, finite enums and numeric bounds. Source claims carry entry
+  paths when known so their probes navigate to the affected route.
+- `src/server/invariant-session.ts` computes invariant coverage gaps and records
+  them alongside runtime evaluation summaries. `coverage.json` now includes
+  `invariantGaps` in addition to the full capability and invariant matrix.
+- `src/core/invariants/links.ts` and `src/server/cross-lens-links.ts` link
+  black-box and white-box findings in the same group by invariant id, oracle
+  signature, normalized title or title-token overlap while preserving both
+  session and arm identities. Session runs write `cross-lens-links.json` and
+  `/api/groups/:id/cross-lens-links` returns the group links.
+- `evals/invariant-calibration.ts` and `test/invariant-calibration.test.ts`
+  provide the phase 7 clean-versus-buggy calibration corpus across content,
+  forms, query, commerce, project-management and auth/admin archetypes. The
+  calibration command reports precision, recall, per-archetype detections,
+  clean false positives, estimated tokens and duration.
 - `web/src/components/SessionView.tsx` shows profile identity, invariant
   provenance, confidence, validation status and coverage counts from the
   session artifacts.

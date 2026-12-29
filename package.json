@@ -51,7 +51,8 @@
     "evals:real:persist": "bun run evals/real/persist.ts",
     "evals:real:compare": "bun run evals/real/compare.ts",
     "evals:self": "bun run evals/self/run.ts",
-    "evals:audit": "bun run evals/audit.ts"
+    "evals:audit": "bun run evals/audit.ts",
+    "calibrate:invariants": "bun run evals/invariant-calibration.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",

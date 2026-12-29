@@ -9,6 +9,11 @@ import {
   type RiskHypothesis,
 } from "../core/directions.ts";
 import type { VerificationKind } from "../core/verification.ts";
+import type { Invariant, InvariantKind } from "../core/invariants/invariant.ts";
+import type { ProbeTask } from "../core/invariants/probe.ts";
+import { invariantVisibleToArm } from "../core/invariants/policy.ts";
+import { BUILTIN_TEMPLATES } from "../core/invariants/templates.ts";
+import type { DiscoveryOracleTemplate } from "../core/discovery.ts";
 import type { VerificationClaim, VerificationProfile } from "./profile.ts";
 import { REGRESSION_SELECTED_MAX, type RegressionScenario } from "./regressions.ts";
 export { MAX_PLANNED_DIRECTIONS, type PlannedDirection } from "../core/directions.ts";
@@ -27,6 +32,8 @@ export interface PlanInput {
   readonly requestedDirections?: number | null;
   readonly arms?: readonly DiscoveryArm[];
   readonly riskDirections?: readonly PlannedDirection[];
+  readonly probes?: readonly ProbeTask[];
+  readonly invariants?: readonly Invariant[];
   readonly maxSteps?: number;
 }
 
@@ -348,15 +355,170 @@ function roleIdsForClaims(
   return roles;
 }
 
+const LEGACY_BY_TEMPLATE = new Map(
+  BUILTIN_TEMPLATES.map((template) => [template.id, template.legacyOracleTemplate]),
+);
+const PROBE_LENS_BY_KIND: Readonly<Record<InvariantKind, number>> = {
+  universal_runtime: 6,
+  contract: 0,
+  schema: 7,
+  field: 1,
+  collection: 5,
+  operation: 0,
+  transition: 3,
+  temporal: 6,
+  metamorphic: 5,
+  differential: 7,
+  role_security: 4,
+  visual_layout: 3,
+  inferred_observed: 3,
+};
+
+interface LensProbeBundle {
+  readonly lensIndex: number;
+  readonly tasks: ProbeTask[];
+  score: number;
+}
+
+function probeLensIndex(task: ProbeTask): number {
+  assert(task.kind in PROBE_LENS_BY_KIND, "probe kind must map to an exploration lens");
+  const lens = PROBE_LENS_BY_KIND[task.kind];
+  assert(lens !== undefined && lens >= 0 && lens < EXPLORATION_LENSES.length, "probe lens index");
+  return lens;
+}
+
+function visibleProbeTasks(
+  probes: readonly ProbeTask[],
+  invariants: readonly Invariant[],
+  arm: DiscoveryArm,
+): ProbeTask[] {
+  assert(probes.length <= 128, "planner probes must stay bounded");
+  const byId = new Map(invariants.map((invariant) => [invariant.id, invariant]));
+  const visible = probes.filter((task) => {
+    const invariant = byId.get(task.invariantId);
+    return invariant === undefined || invariantVisibleToArm(invariant, arm);
+  });
+  assert(visible.length <= probes.length, "visible probes cannot exceed input");
+  return visible;
+}
+
+function lensProbeBundles(
+  probes: readonly ProbeTask[],
+  invariants: readonly Invariant[],
+  arm: DiscoveryArm,
+): LensProbeBundle[] {
+  const bundles: LensProbeBundle[] = Array.from(
+    { length: EXPLORATION_LENSES.length },
+    (_, lensIndex) => ({ lensIndex, tasks: [], score: 0 }),
+  );
+  for (const task of visibleProbeTasks(probes, invariants, arm)) {
+    const bundle = bundles[probeLensIndex(task)];
+    assert(bundle !== undefined, "probe lens bundle must exist");
+    bundle.tasks.push(task);
+    bundle.score += task.priority;
+  }
+  assert(bundles.length === EXPLORATION_LENSES.length, "all lens bundles must exist");
+  return bundles;
+}
+
+function orderedLensIndices(bundles: readonly LensProbeBundle[]): number[] {
+  assert(bundles.length === EXPLORATION_LENSES.length, "lens order needs all bundles");
+  return [...bundles].sort((left, right) =>
+    right.score - left.score || left.lensIndex - right.lensIndex
+  ).map((bundle) => bundle.lensIndex);
+}
+
+function suggestedChecksFor(
+  tasks: readonly ProbeTask[],
+  invariants: readonly Invariant[],
+): DiscoveryOracleTemplate[] {
+  const byId = new Map(invariants.map((invariant) => [invariant.id, invariant]));
+  const checks: DiscoveryOracleTemplate[] = [];
+  for (const task of tasks) {
+    const invariant = byId.get(task.invariantId);
+    if (invariant === undefined) continue;
+    const legacy = LEGACY_BY_TEMPLATE.get(invariant.templateId);
+    if (legacy !== undefined && !checks.includes(legacy)) checks.push(legacy);
+    if (checks.length >= 6) break;
+  }
+  assert(checks.length <= 6, "direction suggested checks must stay bounded");
+  return checks;
+}
+
+function probeEnrichment(
+  lensIndex: number,
+  bundles: readonly LensProbeBundle[],
+  invariants: readonly Invariant[],
+  arm: DiscoveryArm,
+): {
+  readonly probeTaskIds: readonly string[];
+  readonly invariantIds: readonly string[];
+  readonly suggestedChecks: readonly DiscoveryOracleTemplate[];
+  readonly averagePriority: number | null;
+} {
+  const bundle = bundles[lensIndex];
+  assert(bundle !== undefined, "probe enrichment lens must exist");
+  const ranked = [...bundle.tasks].sort((left, right) =>
+    right.priority - left.priority || left.id.localeCompare(right.id)
+  );
+  const visible = ranked.slice(0, 6).filter((task) =>
+    visibleProbeTasks([task], invariants, arm).length === 1
+  );
+  const averagePriority = visible.length === 0
+    ? null
+    : Math.round((visible.reduce((sum, task) => sum + task.priority, 0) / visible.length) * 100) /
+      100;
+  return {
+    probeTaskIds: visible.map((task) => task.id),
+    invariantIds: visible.map((task) => task.invariantId),
+    suggestedChecks: suggestedChecksFor(visible, invariants),
+    averagePriority,
+  };
+}
+
+function enrichRiskDirections(
+  riskDirections: readonly PlannedDirection[],
+  probes: readonly ProbeTask[],
+  invariants: readonly Invariant[],
+  arm: DiscoveryArm,
+): PlannedDirection[] {
+  if (probes.length === 0) return [...riskDirections];
+  const byId = new Map(invariants.map((invariant) => [invariant.id, invariant]));
+  const visible = visibleProbeTasks(probes, invariants, arm);
+  return riskDirections.map((direction) => {
+    const matching = visible.filter((task) => {
+      const invariant = byId.get(task.invariantId);
+      if (invariant === undefined) return false;
+      const legacy = LEGACY_BY_TEMPLATE.get(invariant.templateId);
+      return legacy !== undefined && direction.suggestedChecks.includes(legacy);
+    }).sort((left, right) => right.priority - left.priority || left.id.localeCompare(right.id))
+      .slice(0, 6);
+    if (matching.length === 0) return direction;
+    return {
+      ...direction,
+      probeTaskIds: matching.map((task) => task.id),
+      invariantIds: matching.map((task) => task.invariantId),
+    };
+  });
+}
+
 function lensDirection(
   index: number,
   arm: DiscoveryArm,
   source: "black-box-lens" | "white-box-lens",
   maxSteps: number,
   priority: number,
+  options?: {
+    readonly lensIndex?: number;
+    readonly bundles?: readonly LensProbeBundle[];
+    readonly invariants?: readonly Invariant[];
+  },
 ): PlannedDirection {
-  const lens = EXPLORATION_LENSES[index % EXPLORATION_LENSES.length];
+  const lensIndex = options?.lensIndex ?? index;
+  const lens = EXPLORATION_LENSES[lensIndex % EXPLORATION_LENSES.length];
   assert(lens !== undefined, "planner lens must exist");
+  const bundles = options?.bundles ?? lensProbeBundles([], [], arm);
+  const enrichment = probeEnrichment(lensIndex, bundles, options?.invariants ?? [], arm);
   const direction: PlannedDirection = {
     id: `dir-${String(index + 1).padStart(2, "0")}`,
     label: lens.label,
@@ -369,7 +531,9 @@ function lensDirection(
     riskHypotheses: [],
     entryPaths: ["/"],
     scope: [],
-    suggestedChecks: [],
+    suggestedChecks: [...enrichment.suggestedChecks],
+    probeTaskIds: [...enrichment.probeTaskIds],
+    invariantIds: [...enrichment.invariantIds],
     priority,
     budget: defaultDirectionBudget(arm, maxSteps, priority),
   };
@@ -406,10 +570,16 @@ function buildWorkDirections(
   const regressionBuckets = partitionIds(selectedRegressionIds, count);
   const maxSteps = input.maxSteps ?? 40;
   const arm = input.arms?.[0] ?? "black-box";
+  const probes = input.probes ?? [];
+  const invariants = input.invariants ?? [];
+  const bundles = lensProbeBundles(probes, invariants, arm);
+  const lensOrder = orderedLensIndices(bundles);
   const directions: PlannedDirection[] = [];
   for (let index = 0; index < count; index += 1) {
-    const lens = EXPLORATION_LENSES[index % EXPLORATION_LENSES.length];
+    const lensIndex = lensOrder[index % lensOrder.length] ?? 0;
+    const lens = EXPLORATION_LENSES[lensIndex % EXPLORATION_LENSES.length];
     assert(lens !== undefined, "planner lens must exist");
+    const enrichment = probeEnrichment(lensIndex, bundles, invariants, arm);
     const claimIds = claimBuckets[index] ?? [];
     const regressionIds = regressionBuckets[index] ?? [];
     const priority = Math.min(5, index + 1);
@@ -426,7 +596,9 @@ function buildWorkDirections(
       riskHypotheses: [],
       entryPaths: ["/"],
       scope: [],
-      suggestedChecks: [],
+      suggestedChecks: [...enrichment.suggestedChecks],
+      probeTaskIds: [...enrichment.probeTaskIds],
+      invariantIds: [...enrichment.invariantIds],
       priority,
       budget: defaultDirectionBudget(arm, maxSteps, priority),
     });
@@ -447,8 +619,17 @@ function buildArmDiscoveryDirections(
 ): { readonly directions: PlannedDirection[]; readonly strategy: string } {
   assert(arms.length >= 1, "discovery arms must not be empty");
   const maxSteps = input.maxSteps ?? 40;
-  const riskDirections = (input.riskDirections ?? []).filter((direction) =>
-    direction.arm === "white-box" && direction.source === "code-risk"
+  const probes = input.probes ?? [];
+  const invariants = input.invariants ?? [];
+  const bundles = lensProbeBundles(probes, invariants, arms[0] ?? "black-box");
+  const lensOrder = orderedLensIndices(bundles);
+  const riskDirections = enrichRiskDirections(
+    (input.riskDirections ?? []).filter((direction) =>
+      direction.arm === "white-box" && direction.source === "code-risk"
+    ),
+    probes,
+    invariants,
+    "white-box",
   );
   const defaultCap = arms.length > 1
     ? 4
@@ -464,8 +645,12 @@ function buildArmDiscoveryDirections(
   if (arms.includes("black-box")) {
     blackCount = arms.length > 1 ? 1 : totalCap;
     for (let index = 0; index < blackCount; index += 1) {
+      const lensIndex = lensOrder[index % lensOrder.length] ?? index;
+      const priority = probes.length > 0
+        ? Math.max(1, Math.min(5, 6 - index))
+        : Math.min(5, index + 1);
       directions.push(lensDirection(index, "black-box", "black-box-lens", maxSteps,
-        Math.min(5, index + 1)));
+        priority, { lensIndex, bundles, invariants }));
     }
   }
   let whiteCount = 0;
@@ -476,19 +661,19 @@ function buildArmDiscoveryDirections(
       directions.push(...selectedRisk);
       whiteCount = selectedRisk.length;
     } else {
-      const fallbackCount = Math.min(
-        EXPLORATION_LENSES.length,
-        Math.max(1, remaining),
-      );
+      const fallbackCount = Math.min(EXPLORATION_LENSES.length, Math.max(1, remaining));
       for (let index = 0; index < fallbackCount; index += 1) {
+        const rank = blackCount + index;
+        const lensIndex = lensOrder[rank % lensOrder.length] ?? rank;
+        const priority = probes.length > 0
+          ? Math.max(1, Math.min(5, 6 - rank))
+          : Math.min(5, rank + 1);
         directions.push(
-          lensDirection(
-            (blackCount + index) % EXPLORATION_LENSES.length,
-            "white-box",
-            "white-box-lens",
-            maxSteps,
-            Math.min(5, blackCount + index + 1),
-          ),
+          lensDirection(rank, "white-box", "white-box-lens", maxSteps, priority, {
+            lensIndex,
+            bundles,
+            invariants,
+          }),
         );
       }
       whiteCount = fallbackCount;
@@ -496,9 +681,10 @@ function buildArmDiscoveryDirections(
   }
   const finalDirections = renumberDirections(directions);
   const whiteSource = riskDirections.length > 0 ? "code-risk" : "white-box lens fallback";
+  const probeNote = probes.length > 0 ? `; ${probes.length} probe priority task(s)` : "";
   const strategy =
     `arms ${arms.join(",")}; ${blackCount} black-box lens, ` +
-    `${whiteCount} white-box ${whiteSource}; maxParallel ${capacity.maxParallel}`;
+    `${whiteCount} white-box ${whiteSource}; maxParallel ${capacity.maxParallel}${probeNote}`;
   assert(finalDirections.length >= 1, "arm plan needs at least one direction");
   assert(finalDirections.every((direction) => arms.includes(direction.arm)), "arms match");
   return { directions: finalDirections, strategy };
@@ -533,17 +719,26 @@ function buildDirections(
   const count = capacity.requestedDirections !== null
     ? capacity.requestedDirections
     : Math.max(1, Math.min(capacity.maxParallel, EXPLORATION_LENSES.length));
+  const probes = input.probes ?? [];
+  const invariants = input.invariants ?? [];
+  const bundles = lensProbeBundles(probes, invariants, "black-box");
+  const lensOrder = orderedLensIndices(bundles);
   const directions: PlannedDirection[] = [];
   for (let index = 0; index < count; index += 1) {
+    const lensIndex = lensOrder[index % lensOrder.length] ?? index;
+    const priority = probes.length > 0
+      ? Math.max(1, Math.min(5, 6 - index))
+      : Math.min(5, index + 1);
     directions.push(
       lensDirection(index, "black-box", "black-box-lens", input.maxSteps ?? 40,
-        Math.min(5, index + 1)),
+        priority, { lensIndex, bundles, invariants }),
     );
   }
+  const probeNote = probes.length > 0 ? `; ${probes.length} probe priority task(s)` : "";
   const strategy = capacity.requestedDirections !== null
-    ? `explicit ${count} lens direction(s), maxParallel ${capacity.maxParallel}`
+    ? `explicit ${count} lens direction(s), maxParallel ${capacity.maxParallel}${probeNote}`
     : `planner selected ${count} exploration lens direction(s), maxParallel ` +
-      `${capacity.maxParallel}`;
+      `${capacity.maxParallel}${probeNote}`;
   assert(directions.length === count, "direction count must match planner decision");
   assert(strategy.length <= 500, "direction strategy must stay bounded");
   return { directions, maxParallel: capacity.maxParallel, strategy };

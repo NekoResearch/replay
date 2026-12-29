@@ -27,7 +27,7 @@ import type {
 import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
 import { renderInvariantCoverageSummary } from "../core/invariants/render.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
-import type { BrowserSnapshot, SessionRecord } from "./types.ts";
+import type { BrowserSnapshot, SessionRecord, SourceContext } from "./types.ts";
 import { extractSourceClaims } from "./spec-extractor.ts";
 
 const MAX_INVARIANT_ARTIFACT_CHARS = 1_000_000;
@@ -72,8 +72,35 @@ function coreSnapshot(
   };
 }
 
+export interface InvariantRecordInput {
+  readonly id: string;
+  readonly targetId?: string | null;
+  readonly targetName?: string | null;
+  readonly targetDescription?: string | null;
+  readonly targetUrl: string;
+  readonly instruction: string;
+  readonly source?: SourceContext | null;
+  readonly verification?: {
+    readonly revision: string;
+    readonly base: string | null;
+  } | null;
+}
+
+export interface PlanningInvariantInput {
+  readonly binding: InvariantProfileBinding;
+  readonly arm: DiscoveryArm;
+  readonly targetId: string;
+  readonly targetName: string | null;
+  readonly targetDescription: string | null;
+  readonly targetUrl: string;
+  readonly instruction: string;
+  readonly source: SourceContext | null;
+  readonly revision: string | null;
+  readonly base: string | null;
+}
+
 export function buildSessionInvariants(args: {
-  readonly record: SessionRecord;
+  readonly record: InvariantRecordInput;
   readonly binding: InvariantProfileBinding;
   readonly snapshot: BrowserSnapshot;
   readonly shellAvailable: boolean;
@@ -125,6 +152,42 @@ export function buildSessionInvariants(args: {
   };
   assert(context.invariants.length <= 256, "session invariants bounded");
   assert(context.probes.length <= 128, "session probes bounded");
+  return context;
+}
+
+export function buildPlanningInvariants(
+  input: PlanningInvariantInput,
+): SessionInvariantContext {
+  assert(input.binding.hash.length === 64, "planning profile hash must be valid");
+  const snapshot: BrowserSnapshot = {
+    url: input.targetUrl.length > 0 ? input.targetUrl : "http://127.0.0.1/",
+    title: input.targetName ?? "",
+    elements: [],
+    text: "",
+    layout: [],
+    symbols: {},
+  };
+  const record: InvariantRecordInput = {
+    id: "planning",
+    targetId: input.targetId,
+    targetName: input.targetName,
+    targetDescription: input.targetDescription,
+    targetUrl: input.targetUrl,
+    instruction: input.instruction,
+    source: input.source,
+    verification: input.revision === null && input.base === null
+      ? null
+      : { revision: input.revision ?? "HEAD", base: input.base },
+  };
+  const context = buildSessionInvariants({
+    record,
+    binding: input.binding,
+    snapshot,
+    shellAvailable: false,
+    arm: input.arm,
+  });
+  assert(context.probes.length <= 128, "planning probes bounded");
+  assert(context.invariants.length <= 256, "planning invariants bounded");
   return context;
 }
 
