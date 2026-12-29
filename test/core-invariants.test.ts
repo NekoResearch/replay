@@ -2584,6 +2584,42 @@ describe("live replay browser integration", () => {
   }, 120_000);
 
   test.skipIf(!chromiumStatus().installed)(
+    "captures bare progressbar roles as loading snapshots",
+    async () => {
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(
+            "<html><body><div role=\"progressbar\" aria-label=\"Loading\"></div></body></html>",
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        },
+      });
+      const artifactsDir = join(tempRoot, "progressbar-snapshot");
+      mkdirSync(artifactsDir, { recursive: true });
+      const browser = new BrowserDriver({
+        targetUrl: `http://127.0.0.1:${server.port}/`,
+        sessionId: "s-progress-12345678",
+        artifactsDir,
+        recording: "fast",
+        onLog: () => {},
+      });
+      try {
+        const snapshot = await browser.launch();
+        expect(snapshot.elements.some((element) => element.role === "progressbar")).toBe(true);
+        expect(snapshot.symbols?.["page.loading"]).toBe(true);
+        expect(snapshot.symbols?.["page.ready"]).toBe(false);
+        expect(snapshot.symbols?.["page.content"]).toBe(false);
+      } finally {
+        await browser.close().catch(() => undefined);
+        server.stop(true);
+      }
+    },
+    120_000,
+  );
+
+  test.skipIf(!chromiumStatus().installed)(
     "blocks clicks and back navigation to profile-ignored routes",
     async () => {
       const server = Bun.serve({

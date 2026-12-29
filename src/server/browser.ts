@@ -284,6 +284,10 @@ const ELEMENT_SELECTORS = [
   '[role="checkbox"]',
   '[role="switch"]',
   '[role="radio"]',
+  '[role="progressbar"]',
+  '[role="status"]',
+  '[role="alert"]',
+  '[aria-busy="true"]',
   '[contenteditable="true"]',
   "[onclick]",
 ];
@@ -379,9 +383,13 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     seen.add(node);
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
-    const hidden = rect.width <= 0 || rect.height <= 0 || style.visibility === "hidden" ||
-      style.display === "none" || Number(style.opacity) === 0;
-    if (hidden) {
+    const explicitRole = (node.getAttribute("role") || "").toLowerCase();
+    const structuralLoading = explicitRole === "progressbar" || explicitRole === "status" ||
+      explicitRole === "alert" || node.getAttribute("aria-busy") === "true";
+    const invisible = style.visibility === "hidden" || style.display === "none" ||
+      Number(style.opacity) === 0;
+    const zeroSize = rect.width <= 0 || rect.height <= 0;
+    if (invisible || (zeroSize && !structuralLoading)) {
       continue;
     }
     const tag = node.tagName.toLowerCase();
