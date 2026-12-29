@@ -440,7 +440,10 @@ describe("profile schema, hash, layering and files", () => {
         extractors: { x: { from: "dom", selector: bad, type: "string" } },
       })).toThrow(/selector/);
     }
-    for (const good of ['a[href="#"]', 'a[href^="#"]', '[data-x="1#2"]']) {
+    for (const good of [
+      'a[href="#"]', 'a[href^="#"]', '[data-x="1#2"]', 'input[type="text" i]',
+      "input[type=text i]",
+    ]) {
       const profile = parseInvariantProfile({
         version: 1,
         extractors: { x: { from: "dom", selector: good, type: "string" } },
@@ -550,6 +553,15 @@ describe("profile schema, hash, layering and files", () => {
       }],
     });
     expect(ordinaryLiteral.extractors["x"]?.value).toBe("user01");
+    const uiWords = parseInvariantProfile({
+      version: 1,
+      extractors: { label: { from: "literal", value: "Password", type: "string" } },
+      contracts: [
+        { id: "label-copy", statement: 'label == "Password"' },
+        { id: "secret-copy", statement: 'label == "secret"' },
+      ],
+    });
+    expect(uiWords.contracts).toHaveLength(2);
     expect(() => parseInvariantProfile({
       version: 1,
       extractors: { x: { from: "literal", value: "hunter2", type: "string" } },
@@ -859,6 +871,56 @@ describe("software model and invariant derivation", () => {
     expect(candidates.map((item) => item.statement).sort()).toEqual([
       "a == 1", "b == 2", "c == 3", "d == 4",
     ]);
+    const generatedForm = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile: parseInvariantProfile({
+        version: 1,
+        contracts: [
+          { id: "cart_total", statement: "a == 1" },
+          { id: "cart-total-e8130f40", statement: "b == 2" },
+        ],
+      }),
+      profileHash: null,
+    }).filter((item) => item.templateId === "profile.contract");
+    expect(generatedForm).toHaveLength(2);
+    expect(new Set(generatedForm.map((item) => item.id)).size).toBe(2);
+  });
+
+  test("keeps long field template ids distinct across entity names", () => {
+    const entities = [
+      {
+        id: "alpha",
+        name: "Customer Account Configuration",
+        fields: [{ name: "value", required: true }],
+      },
+      {
+        id: "beta",
+        name: "Customer Account Configurator",
+        fields: [{ name: "value", required: true }],
+      },
+      {
+        id: "gamma",
+        name: "Customer Account Configuration Extended",
+        fields: [{ name: "value", required: true }],
+      },
+    ];
+    const profile = parseInvariantProfile({ version: 1, domainPriors: { entities } });
+    const model = buildBlackBoxModel(snapshotEvidence(), profile, null);
+    const fieldCandidates = deriveInvariantCandidates({
+      model,
+      arm: "black-box",
+      brief: "",
+      instruction: "",
+      profile,
+      profileHash: hashInvariantProfile(profile),
+    }).filter((item) => item.templatePack === "field" &&
+      (item.templateId === "field.equality" || item.templateId === "field.required") &&
+      item.statement.includes("Customer Account"));
+    expect(fieldCandidates).toHaveLength(6);
+    expect(new Set(fieldCandidates.map((item) => item.id)).size).toBe(6);
   });
 
   test("maps unexpected_4xx runtime template to the 4xx detector", () => {
@@ -1744,15 +1806,24 @@ describe("observer extraction and custom oracle integration", () => {
     expect(genericSnapshotSymbols({ elements: [], text: "" })).toEqual({
       "page.ready": false,
       "page.loading": false,
+      "page.content": false,
     });
     expect(genericSnapshotSymbols({
       elements: [{ ref: "e1", role: "progressbar", label: "Loading", detail: "" }],
       text: "Loading",
-    })).toEqual({ "page.ready": false, "page.loading": true });
+    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": true });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "generic", label: "Loading...", detail: "" }],
+      text: "Loading...",
+    })).toEqual({ "page.ready": false, "page.loading": true, "page.content": true });
+    expect(genericSnapshotSymbols({
+      elements: [{ ref: "e1", role: "button", label: "Help", detail: "" }],
+      text: "Loading images is explained here.",
+    })).toEqual({ "page.ready": true, "page.loading": false, "page.content": true });
     expect(genericSnapshotSymbols({
       elements: [{ ref: "e1", role: "button", label: "Save", detail: "" }],
       text: "Ready",
-    })).toEqual({ "page.ready": true, "page.loading": false });
+    })).toEqual({ "page.ready": true, "page.loading": false, "page.content": true });
   });
 
   test("extracts network, JSON pointer and header symbols from cached responses", () => {
@@ -1920,6 +1991,44 @@ describe("observer extraction and custom oracle integration", () => {
     expect(domOutcome?.reason).toContain("fresh target unavailable");
     expect(domOutcome?.reason).not.toContain("unknown invariant");
     expect(sourceOutcome?.reason).toContain("not admissible");
+  });
+
+  test("propagates invariant collation from oracle-only candidate references", async () => {
+    const artifactsDir = join(tempRoot, "referee-collation-policy");
+    mkdirSync(artifactsDir, { recursive: true });
+    const invariant = manualInvariant({
+      id: "contract.case-insensitive",
+      tags: ["collation:case-insensitive"],
+    });
+    const result = await runReferee({
+      sessionId: "s-collation-12345678",
+      artifactsDir,
+      mode: "ad-hoc",
+      target: null,
+      profile: null,
+      scenario: [],
+      scenarioOverflow: false,
+      candidates: [{
+        id: "cand-case",
+        title: "Case mismatch",
+        severity: "major",
+        expected: "alpha",
+        actual: "ALPHA",
+        oracle: {
+          kind: "invariant_expression",
+          invariantId: invariant.id,
+          expression: 'name == "alpha"',
+        },
+        stepCount: 0,
+      }],
+      invariants: [invariant],
+      arm: "black-box",
+      legacyFindings: [],
+      detectors: { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] },
+      budgetExhausted: false,
+      signal: new AbortController().signal,
+    });
+    expect(result.quarantinedFindings[0]?.oracleSignature).toContain("case-insensitive");
   });
 
   test("merges crawled state graph nodes and edges into the software model", () => {

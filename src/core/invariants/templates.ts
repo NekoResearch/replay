@@ -110,7 +110,7 @@ const DEFAULT_TEMPLATE_FORMULAS: Readonly<Record<string, string>> = {
   "temporal.loading_resolves": "page.loading == false",
   "temporal.error_clears_or_actionable": "page.ready == true",
   "temporal.validation_preserves_input": "page.ready == true",
-  "temporal.implies": "page.loading == true",
+  "temporal.implies": "page.loading implies page.content == true",
   "metamorphic.input_permutation":
     "len(permuted) == len(rows) && subset(permuted, rows) && subset(rows, permuted)",
   "metamorphic.inclusion_exclusion": "len(restored) == len(rows)",

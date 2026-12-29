@@ -813,8 +813,10 @@ The design is implemented in the following modules and adapters.
 - `src/verifier/oracle.ts` adds the typed `invariant_expression` oracle so
   custom profile contracts execute against extracted symbols during immediate
   checks and fresh referee replays. The oracle records tolerance and optional
-  profile collation, and referee candidates inherit the referenced invariant's
-  collation tag when the oracle omits one.
+  profile collation, referee candidates inherit the referenced invariant's
+  collation tag when the oracle omits one (including when the invariant id is
+  only carried by the oracle), and immediate agent oracle checks apply the same
+  invariant collation before rejecting a candidate.
 - `src/verifier/state-graph-model.ts` merges crawled states and transitions
   into the software model with trace provenance, giving trace states self
   checks and trace transitions preconditions and postconditions.
@@ -869,20 +871,25 @@ The design is implemented in the following modules and adapters.
   duplicate grouping, severity mapping and active waivers. Profile aliases
   accept `applies_when` contracts, validate extractor and contract-symbol limits,
   selectors (including empty attributes, malformed attribute operators,
-  unquoted values with spaces and quoted attribute contents, while accepting
-  valid quoted selectors such as `a[href="#"]`), literal and probe-action
-  secrets using token/weak-password/word-boundary/high-entropy heuristics
-  without rejecting ordinary identifiers or words such as `user01` and
-  `secretary`, and template pack collisions at the boundary, and bound
+  unquoted values with spaces, quoted attribute contents and CSS case flags,
+  while accepting valid quoted selectors such as `a[href="#"]` and
+  `input[type="text" i]`), literal and probe-action secrets using
+  token/weak-password/assignment/high-entropy heuristics without rejecting
+  ordinary identifiers, UI words such as `Password` or `secret`, or examples
+  such as `user01`, `secretary` and `Welcome1234567890`, and template pack
+  collisions at the boundary, and bound
   capability creation and object traversal for large valid domain profiles.
   CLI `--file` profile input checks its byte size before reading and parsing,
   and numeric flags report typed usage errors rather than assertion failures.
 - Built-in templates carry executable expression, temporal, detector or layout
   predicates. Runtime snapshots automatically provide generic `page.ready`
-  (visible content present and not loading) and `page.loading` symbols, so
-  implicit runtime, temporal and navigation templates execute without profile
-  authoring rather than remaining unconditionally true; loading resolution
-  templates evaluate `page.loading == false` over the trace. Domain-data
+  (visible content present and not loading), `page.loading` (structural
+  loading roles or exact loading/please-wait labels and messages) and
+  `page.content` symbols, so implicit runtime, temporal and navigation templates
+  execute without profile authoring rather than remaining unconditionally true;
+  loading resolution templates evaluate `page.loading == false` over the trace
+  and state implication uses loading to content rather than a contradictory
+  ready value. Domain-data
   templates remain
   profile-dependent: their formula symbols must be supplied by profile
   extractors or observed symbols, and otherwise evaluate as unverifiable and
@@ -902,7 +909,11 @@ The design is implemented in the following modules and adapters.
   and lambda syntax for `unique`, `distinct`, `sorted` and `sorted_by` are
   supported. Distinct profile contracts are deduplicated by invariant identity
   rather than statement text, and temporal contracts derive one contract
-  invariant without duplicate temporal-template entries. Required symbol
+  invariant without duplicate temporal-template entries. Contract ids use
+  hash-marked colon suffixes for ids that need normalization or exceed the
+  short stable form, keeping them disjoint from literal contract ids, and
+  derived-id collisions between distinct template invariants are resolved with
+  deterministic hash suffixes instead of dropping candidates. Required symbol
   applicability ignores null placeholder symbols from the model, so missing or
   unextracted symbols are detected while profile contracts remain applicable
   through their probes.

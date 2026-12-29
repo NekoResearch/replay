@@ -57,6 +57,7 @@ import {
   defaultConfidenceFor,
   filterInvariantsForArm,
   isProvenanceAdmissible,
+  isSourceDerived,
 } from "./policy.ts";
 import {
   defaultInvariantProfile,
@@ -163,10 +164,10 @@ function stableContractId(contractId: string): string {
   assert(contractId.length > 0 && contractId.length <= 64, "contract id must be bounded");
   const base = slug(contractId, 24);
   if (base === contractId && contractId.length <= 24) return `contract.${base}`;
-  const digest = sha256Hex(contractId).slice(0, 8);
+  const digest = sha256Hex(contractId).slice(0, 16);
   const prefix = base.slice(0, Math.max(1, 24 - digest.length - 1)).replace(/-+$/g, "");
-  const id = `contract.${prefix.length > 0 ? prefix : "item"}-${digest}`;
-  assert(digest.length === 8, "contract id digest must be bounded");
+  const id = `contract.${prefix.length > 0 ? prefix : "item"}:${digest}`;
+  assert(digest.length === 16, "contract id digest must be bounded");
   assert(id.length <= INVARIANT_ID_CHARS_MAX, "contract id must stay bounded");
   return id;
 }
@@ -1237,6 +1238,19 @@ function templateFormulaState(
   return { formula: parseExpression(template.formulaText), temporal: null };
 }
 
+function templatePackPolicy(
+  profile: InvariantProfile,
+  template: InvariantTemplate,
+): { readonly priority: number; readonly confirmationPolicy: string } {
+  assert(profile.version === 1 && template.id.length > 0, "template policy needs inputs");
+  const config = profile.templatePacks.find((pack) => pack.id === template.packId);
+  const priority = config?.priority ?? template.priority ?? 3;
+  const confirmationPolicy = config?.confirmationPolicy ?? template.confirmationPolicy ?? "default";
+  assert(Number.isInteger(priority) && priority >= 1 && priority <= 5, "priority must be bounded");
+  assert(confirmationPolicy.length > 0, "confirmation policy must exist");
+  return { priority, confirmationPolicy };
+}
+
 function instantiateTemplate(
   template: InvariantTemplate,
   input: {
@@ -1269,10 +1283,7 @@ function instantiateTemplate(
     input.formula ?? null,
     input.temporal ?? null,
   );
-  const packConfig = input.profile.templatePacks.find((pack) => pack.id === template.packId);
-  const priority = packConfig?.priority ?? template.priority ?? 3;
-  const confirmationPolicy = packConfig?.confirmationPolicy ??
-    template.confirmationPolicy ?? "default";
+  const policy = templatePackPolicy(input.profile, template);
   const invariant = makeInvariant({
     id: input.id,
     title: template.title,
@@ -1300,8 +1311,8 @@ function instantiateTemplate(
     symbols: [...input.symbols],
     tags: [
       ...template.tags,
-      `priority:${priority}`,
-      `confirmation:${confirmationPolicy}`,
+      `priority:${policy.priority}`,
+      `confirmation:${policy.confirmationPolicy}`,
       `collation:${input.profile.tolerances.collation}`,
     ],
   });
@@ -2069,6 +2080,71 @@ function traceInvariants(input: DerivationInput): Invariant[] {
   return output;
 }
 
+function invariantSignature(invariant: Invariant): string {
+  assert(invariant.id.length > 0, "invariant signature needs id");
+  assert(invariant.statement.length > 0, "invariant signature needs statement");
+  return JSON.stringify({
+    templateId: invariant.templateId,
+    statement: invariant.statement,
+    provenance: invariant.provenance,
+    kind: invariant.kind,
+    sourceRefs: invariant.sourceRefs.slice(0, 8),
+    symbols: invariant.symbols.slice(0, 8),
+  });
+}
+
+function uniqueInvariantId(
+  baseId: string,
+  signature: string,
+  seen: Map<string, string>,
+): string | null {
+  assert(baseId.length > 0, "candidate invariant id must exist");
+  assert(signature.length > 0, "candidate signature must exist");
+  const existing = seen.get(baseId);
+  if (existing === undefined) {
+    seen.set(baseId, signature);
+    return baseId;
+  }
+  if (existing === signature) return null;
+  const digest = sha256Hex(`${baseId}\n${signature}`).slice(0, 12);
+  const prefix = baseId.slice(0, Math.max(1, INVARIANT_ID_CHARS_MAX - digest.length - 1))
+    .replace(/[-:]+$/g, "") || "inv";
+  const candidate = `${prefix}:${digest}`;
+  assert(candidate.length <= INVARIANT_ID_CHARS_MAX, "unique invariant id must be bounded");
+  if (seen.get(candidate) === signature) return null;
+  assert(!seen.has(candidate), "hash collision must not overwrite another invariant");
+  seen.set(candidate, signature);
+  return candidate;
+}
+
+function dedupeInvariantCandidates(
+  raw: readonly Invariant[],
+  maxInvariants: number,
+  arm: DerivationInput["arm"],
+  disabled: ReadonlySet<string>,
+): Invariant[] {
+  assert(Array.isArray(raw), "raw invariants must be an array");
+  assert(maxInvariants >= 1 && maxInvariants <= INVARIANTS_MAX, "dedupe cap must be bounded");
+  const seen = new Map<string, string>();
+  const deduped: Invariant[] = [];
+  for (const invariant of raw) {
+    if (deduped.length >= maxInvariants) break;
+    if (!isProvenanceAdmissible(invariant.provenance, "black-box") &&
+      !isProvenanceAdmissible(invariant.provenance, "white-box")) {
+      continue;
+    }
+    if (arm === "black-box" && isSourceDerived(invariant.provenance)) {
+      continue;
+    }
+    if (invariant.templatePack !== "profile" && disabled.has(invariant.templatePack)) continue;
+    const uniqueId = uniqueInvariantId(invariant.id, invariantSignature(invariant), seen);
+    if (uniqueId === null) continue;
+    deduped.push(uniqueId === invariant.id ? invariant : { ...invariant, id: uniqueId });
+  }
+  assert(deduped.length <= maxInvariants, "deduped invariants must stay bounded");
+  return deduped;
+}
+
 export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
   assert(input.model.version === 1, "derivation needs a valid model");
   assert(input.brief.length <= 40_000 && input.instruction.length <= 4_000, "brief bounded");
@@ -2088,24 +2164,7 @@ export function deriveInvariantCandidates(input: DerivationInput): Invariant[] {
     input.profile.explorationPolicy.maxInvariants,
   );
   assert(maxInvariants >= 1 && maxInvariants <= INVARIANTS_MAX, "invariant cap bounded");
-  const seenIds = new Set<string>();
-  const deduped: Invariant[] = [];
-  for (const invariant of raw) {
-    if (deduped.length >= maxInvariants) break;
-    if (!isProvenanceAdmissible(invariant.provenance, "black-box") &&
-      !isProvenanceAdmissible(invariant.provenance, "white-box")) {
-      continue;
-    }
-    if (input.arm === "black-box" && PROVENANCE_POLICIES[invariant.provenance].sourceDerived) {
-      continue;
-    }
-    if (invariant.templatePack !== "profile" && disabled.has(invariant.templatePack)) {
-      continue;
-    }
-    if (seenIds.has(invariant.id)) continue;
-    seenIds.add(invariant.id);
-    deduped.push(invariant);
-  }
+  const deduped = dedupeInvariantCandidates(raw, maxInvariants, input.arm, disabled);
   const visible = filterInvariantsForArm(deduped, input.arm);
   assert(visible.length <= maxInvariants, "derived invariants bounded");
   assert(visible.every((item) => item.profileHash === input.profileHash), "profile hash kept");

@@ -210,21 +210,23 @@ function boundSnapshotSymbols(
 export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements" | "text">): {
   readonly "page.ready": boolean;
   readonly "page.loading": boolean;
+  readonly "page.content": boolean;
 } {
   assert(snapshot !== null && typeof snapshot === "object", "generic symbols need snapshot");
   assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
   const pageText = snapshot.text.trim();
+  const loadingLabel = /^(?:loading|please wait)(?:[.!\u2026]*)$/i;
   const loading = snapshot.elements.some((element) =>
     /^(loading|spinner|progressbar)$/i.test(element.role) ||
-    /(?:^|\s)(loading|please wait)(?:\s|$)/i.test(element.label)
-  ) || /(?:^|\s)(loading|please wait)(?:\s|$)/i.test(pageText.slice(0, 500));
-  const ready = !loading && (snapshot.elements.length > 0 || pageText.length > 0);
+    loadingLabel.test(element.label.trim())
+  ) || loadingLabel.test(pageText);
+  const content = snapshot.elements.length > 0 || pageText.length > 0;
+  const ready = !loading && content;
   assert(typeof ready === "boolean" && typeof loading === "boolean", "generic symbol result");
   assert(snapshot.text.length <= 100_000, "snapshot text bounded for generic symbols");
   assert(snapshot.elements.length <= 500, "snapshot elements bounded for generic symbols");
-  return { "page.ready": ready, "page.loading": loading };
+  return { "page.ready": ready, "page.loading": loading, "page.content": content };
 }
-
 const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
@@ -672,6 +674,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   lifecycleState(): DriverLifecycleState {
+    assert(this.lifecycle !== null && typeof this.lifecycle.current === "string",
+      "browser lifecycle state must exist");
+    assert(this.lifecycle.current.length > 0, "browser lifecycle state must be named");
     return this.lifecycle.current;
   }
 
@@ -774,6 +779,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private matchFault(pathname: string, method: string): FaultRule | null {
     assert(pathname.startsWith("/"), "fault path must be absolute");
+    assert(pathname.length <= 2_000, "fault path must be bounded");
+    assert(method.length > 0 && method.length <= 16, "fault method must be bounded");
     for (const rule of this.faults) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
       if (remaining <= 0) {
@@ -798,6 +805,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     abort(errorCode?: string): Promise<void>;
     fulfill(options: { status?: number; contentType?: string; body?: string }): Promise<void>;
   }): Promise<void> {
+    assert(route !== null && typeof route.request === "function", "route handler needs route");
+    assert(typeof route.abort === "function", "route handler needs abort control");
     const raw = route.request().url();
     let parsed: URL;
     try {
@@ -844,6 +853,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private emitLog(channel: BrowserLogChannel, data: Record<string, unknown>): void {
+    assert(channel.length > 0, "browser log channel must not be empty");
+    assert(data !== null && typeof data === "object", "browser log data must be an object");
     try {
       this.onLog({ channel, data });
     } catch {
@@ -852,6 +863,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private attachListeners(page: Page): void {
+    assert(page !== null && typeof page.on === "function", "listener attachment needs a page");
+    assert(this.lifecycle.current.length > 0, "listener attachment needs lifecycle state");
     page.on("console", (message) => {
       const level = message.type();
       const text = message.text();
@@ -903,6 +916,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private async captureResponse(response: Response): Promise<void> {
     assert(this.responseRecords.length <= 32, "response cache must be bounded");
+    assert(response !== null && typeof response.url === "function", "capture needs response");
     try {
       const headers = await response.allHeaders();
       const contentType = headers["content-type"] ?? "";
@@ -949,7 +963,11 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private logResponse(response: Response): void {
+    assert(response !== null && typeof response.status === "function",
+      "response log needs response");
+    assert(Number.isInteger(response.status()), "response status must be an integer");
     const type = response.request().resourceType();
+    assert(type.length > 0, "response resource type must exist");
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
     }
@@ -984,10 +1002,13 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private requirePage(): Page {
     assert(this.page !== null, "browser page is not ready");
+    assert(this.lifecycle.current.length > 0, "browser page requires lifecycle state");
     return this.page;
   }
 
   private async pageIsClosed(): Promise<boolean> {
+    assert(this.lifecycle.current.length > 0, "page closed check needs lifecycle state");
+    assert(this.targetUrl.length > 0, "page closed check needs target URL");
     try {
       return this.requirePage().isClosed();
     } catch {
@@ -1046,6 +1067,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private async trySnapshot(): Promise<BrowserSnapshot | null> {
+    assert(this.lifecycle.current.length > 0, "snapshot attempt needs lifecycle state");
+    assert(this.artifactsDir.length > 0, "snapshot attempt needs artifacts dir");
     try {
       return await this.captureSnapshot();
     } catch {
@@ -1055,6 +1078,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private async screenshotFile(relative: string): Promise<string | null> {
     assert(relative.startsWith("steps/"), "screenshots must live under steps/");
+    assert(relative.length <= 200, "screenshot path must be bounded");
+    assert(this.artifactsDir.length > 0, "screenshot needs artifacts dir");
     try {
       if (await this.pageIsClosed()) {
         return null;
@@ -1075,6 +1100,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     error: string | null,
     startedAt: number,
   ): Promise<BrowserToolOutcome> {
+    assert(Number.isInteger(stepSeq) && stepSeq >= 0, "outcome step sequence must be valid");
+    assert(typeof summary === "string" && typeof ok === "boolean", "outcome fields valid");
     const snapshot = await this.trySnapshot();
     const screenshot = await this.screenshotFile(`steps/${String(stepSeq).padStart(4, "0")}.png`);
     const baseText = snapshot === null ? "(snapshot failed)" : formatSnapshot(snapshot);
@@ -1092,6 +1119,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private async pointToLocator(page: Page, locator: Locator): Promise<void> {
     assert(!page.isClosed(), "cursor target page must be open");
+    assert(locator !== null && typeof locator.boundingBox === "function", "locator must exist");
     try {
       const box = await locator.boundingBox({ timeout: 1_000 });
       if (box !== null) {
@@ -1152,6 +1180,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     page: Page,
     args: Record<string, unknown>,
   ): Promise<ResolvedTarget> {
+    assert(page !== null && !page.isClosed(), "target resolution needs an open page");
+    assert(args !== null && typeof args === "object", "target resolution needs args");
     const ref = this.readRef(args);
     const role = this.optionalStringArg(args, "targetRole", 40);
     const label = this.optionalStringArg(args, "targetLabel", 160);
@@ -1186,6 +1216,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private async settleAfterAction(page: Page): Promise<void> {
+    assert(page !== null && !page.isClosed(), "settle needs an open page");
+    assert(this.eventualConsistencyMs >= 100, "eventual consistency bound must be valid");
     try {
       await page.waitForLoadState("domcontentloaded", { timeout: this.eventualConsistencyMs });
     } catch {
@@ -1214,6 +1246,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private async restoreIfIgnored(page: Page, forward: boolean): Promise<boolean> {
+    assert(page !== null && typeof forward === "boolean", "restore ignored route needs inputs");
+    assert(this.targetUrl.length > 0, "restore ignored route needs target URL");
     if (this.isIgnoredRoute === null) return false;
     const route = this.routeForUrl(page.url());
     if (route === null || !this.isIgnoredRoute(route)) return false;
@@ -1261,6 +1295,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private async perform(name: string, args: Record<string, unknown>): Promise<string> {
+    assert(name.length > 0 && name.length <= 40, "browser action needs a bounded name");
+    assert(args !== null && typeof args === "object", "browser action needs args");
     const page = this.requirePage();
     if (name === "snapshot") return "Captured page snapshot";
     if (name === "click") {
@@ -1325,6 +1361,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private scrollDelta(direction: string, amount: number): { x: number; y: number } {
+    assert(Number.isFinite(amount) && amount >= 0, "scroll amount must be finite");
+    assert(direction.length > 0, "scroll direction must be named");
     if (direction === "up") {
       return { x: 0, y: -amount };
     }
@@ -1347,6 +1385,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private readRef(args: Record<string, unknown>): string {
+    assert(args !== null && typeof args === "object", "ref arguments must be an object");
+    assert(args["ref"] !== undefined, "ref argument must be present");
     const ref = this.readStringArg(args, "ref", 8);
     if (!REF_PATTERN.test(ref)) {
       throw new Error("ref must look like e1");
@@ -1370,6 +1410,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private readStringArg(args: Record<string, unknown>, key: string, max: number): string {
+    assert(key.length > 0, "argument key must not be empty");
+    assert(Number.isInteger(max) && max > 0, "argument max must be positive");
     const value = args[key];
     if (typeof value !== "string" || value.length === 0 || value.length > max) {
       throw new Error(`argument ${key} must be a non-empty string up to ${max} chars`);
@@ -1378,6 +1420,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private readTextArg(args: Record<string, unknown>, key: string, max: number): string {
+    assert(key.length > 0, "text argument key must not be empty");
+    assert(Number.isInteger(max) && max > 0, "text argument max must be positive");
     const value = args[key];
     if (typeof value !== "string" || value.length > max) {
       throw new Error(`argument ${key} must be a string up to ${max} chars`);
@@ -1457,14 +1501,17 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   blockedCount(): number {
+    assert(this.blockedRequests >= 0, "blocked count must be non-negative");
     return this.blockedRequests;
   }
 
   errorCount(): number {
+    assert(this.consoleErrors >= 0, "console error count must be non-negative");
     return this.consoleErrors;
   }
 
   detectors(): BrowserDetectors {
+    assert(this.lifecycle.current.length > 0, "detector read needs lifecycle state");
     return {
       consoleErrors: [...this.consoleErrorDetails],
       pageErrors: [...this.pageErrorDetails],

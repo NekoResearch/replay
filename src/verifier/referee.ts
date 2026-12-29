@@ -1555,10 +1555,11 @@ function withInvariantCollation(
 ): CandidateFinding {
   assert(candidate.id.length > 0, "candidate collation projection needs id");
   if (candidate.oracle.kind !== "invariant_expression" ||
-    candidate.oracle.collation !== undefined || candidate.invariantId === undefined) {
+    candidate.oracle.collation !== undefined) {
     return candidate;
   }
-  const invariant = (options.invariants ?? []).find((item) => item.id === candidate.invariantId);
+  const invariantId = candidate.invariantId ?? candidate.oracle.invariantId;
+  const invariant = (options.invariants ?? []).find((item) => item.id === invariantId);
   const tag = invariant?.tags.find((item) => item.startsWith("collation:"));
   if (tag === undefined) return candidate;
   const collation = tag.slice("collation:".length);

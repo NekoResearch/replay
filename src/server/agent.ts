@@ -206,6 +206,8 @@ const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "no
 const VERDICTS: readonly SessionVerdict[] = ["passed", "failed", "blocked"];
 
 function visibleSource(ctx: AgentContext): SourceContext | null {
+  assert(ctx !== null && typeof ctx === "object", "visible source needs context");
+  assert(ctx.arm === undefined || ctx.arm.length > 0, "visible source arm must be valid");
   if (ctx.source === null) {
     return null;
   }
@@ -234,6 +236,8 @@ function effectiveBudget(ctx: AgentContext): DirectionBudget {
 }
 
 function sourceReadsEnabled(ctx: AgentContext): boolean {
+  assert(ctx !== null && typeof ctx === "object", "source read check needs context");
+  assert(typeof effectiveBudget(ctx).sourceReads === "number", "source read budget exists");
   if (visibleSource(ctx) === null) {
     return false;
   }
@@ -293,17 +297,21 @@ const finishSchema = z.object({
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
+  assert(value !== undefined, "record check input must exist");
+  assert(typeof value !== "function" && typeof value !== "symbol", "record check needs data");
   const record = typeof value === "object" && value !== null && !Array.isArray(value);
   assert(record || value === null || typeof value !== "object", "record type check");
   return record;
 }
 
 function truncate(value: string, limit: number): string {
-  assert(limit > 0, "truncate limit must be positive");
+  assert(limit > 0 && limit <= 1_000_000, "truncate limit must be positive and bounded");
+  assert(typeof value === "string", "truncate value must be text");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function errorText(error: unknown): string {
+  assert(error !== undefined, "error text input must exist");
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 800);
   assert(message.length <= 800, "error text must stay bounded");
   return message;
@@ -1576,7 +1584,9 @@ function emitShellEvent(
 }
 
 function shellBudgetText(state: RunState): string {
+  assert(state !== null && state.ctx.shell !== null, "shell budget needs shell context");
   const budget = effectiveBudget(state.ctx);
+  assert(budget.shellCalls >= 0, "shell budget must be non-negative");
   return (
     `[Budget: ${state.shellCalls.value}/${budget.shellCalls} shell calls, ` +
     `${state.shellMs.value}/${SHELL_TOTAL_MS_MAX} ms; ` +
@@ -1677,6 +1687,17 @@ function shellOracleUnavailable(state: RunState, oracle: OracleSpec): string | n
   return null;
 }
 
+function oracleWithInvariantCollation(state: RunState, oracle: OracleSpec): OracleSpec {
+  assert(oracle.kind.length > 0, "oracle collation needs an oracle kind");
+  if (oracle.kind !== "invariant_expression" || oracle.collation !== undefined) return oracle;
+  const invariant = state.targetInvariants.find((item) => item.id === oracle.invariantId);
+  const tag = invariant?.tags.find((item) => item.startsWith("collation:"));
+  const collation = tag?.slice("collation:".length) ?? "";
+  if (collation.length === 0 || collation.length > 40) return oracle;
+  assert(collation.length <= 40, "invariant collation must be bounded");
+  return { ...oracle, collation };
+}
+
 async function immediateOracleRejection(
   state: RunState,
   oracle: OracleSpec,
@@ -1689,10 +1710,11 @@ async function immediateOracleRejection(
   if (state.discoveryPrepass === null || !IMMEDIATE_ORACLE_KINDS.has(oracle.kind)) {
     return null;
   }
+  const effectiveOracle = oracleWithInvariantCollation(state, oracle);
   const snapshot = state.lastSnapshot ?? state.ctx.initialSnapshot;
   const detectors = state.ctx.browser.detectors();
   const probeHttp = state.ctx.browser.probeHttp;
-  const evaluation = await evaluateOracle(oracle, {
+  const evaluation = await evaluateOracle(effectiveOracle, {
     snapshot,
     detectors,
     fetchHttp: probeHttp === undefined
