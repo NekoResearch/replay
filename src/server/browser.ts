@@ -568,6 +568,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly requestFailureDetails: string[] = [];
   private layoutIssueDetails: string[] = [];
   private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
+  private readonly needsNetworkSymbols: boolean;
   private readonly responseRecords: NetworkResponseRecord[] = [];
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
@@ -582,6 +583,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.engineFactory = options.engineFactory;
     this.faults = options.faults ?? [];
     this.symbolExtractors = options.symbolExtractors ?? {};
+    this.needsNetworkSymbols = Object.values(this.symbolExtractors).some((extractor) =>
+      extractor.from === "network" || extractor.from === "json" || extractor.from === "header"
+    );
     assert(Object.keys(this.symbolExtractors).length <= 128, "symbol extractors bounded");
     assert(this.faults.length <= 16, "browser fault rules must stay bounded");
     for (const rule of this.faults) {
@@ -865,7 +869,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
     }
-    void this.captureResponse(response);
+    if (this.needsNetworkSymbols) {
+      void this.captureResponse(response);
+    }
     if (response.status() >= 500) {
       this.remember(
         this.httpErrorDetails,
