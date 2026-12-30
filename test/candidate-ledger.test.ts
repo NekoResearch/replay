@@ -134,6 +134,28 @@ describe("candidate ledger", () => {
     expect(deriveCandidates(ledger)[0]?.status).toBe("confirmed");
   });
 
+  test("event cap compacts a verifying candidate without breaking the next result", () => {
+    let ledger = createCandidateLedger();
+    ledger = proposeCandidate(ledger, proposed("cand-01", "Broken save")).ledger;
+    ledger = beginVerification(ledger, "cand-01", 1, 5_000, 200);
+    for (let index = 0; index < 3_999; index += 1) {
+      ledger = proposeCandidate(ledger, {
+        ...proposed("cand-01", "Broken save"),
+        dedupeKey: "key-cand-01",
+      }).ledger;
+    }
+    ledger = finishVerification(ledger, "cand-01", {
+      attempt: 1,
+      sliceMs: 5_000,
+      outcome: "confirmed",
+      deterministic: true,
+      confidence: "confirmed",
+      reason: "matched",
+    }, 300);
+    expect(deriveCandidates(ledger).find((item) => item.id === "cand-01")?.status)
+      .toBe("confirmed");
+  });
+
   test("ledger round-trips through json and rejects invalid data", () => {
     let ledger = createCandidateLedger();
     ledger = proposeCandidate(ledger, proposed("cand-01", "Broken save")).ledger;

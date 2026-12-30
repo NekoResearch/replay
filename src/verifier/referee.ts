@@ -494,7 +494,7 @@ async function replaySteps(
     }
     replay.shellCalls += 1;
     const outcome = await replay.shell.execute(
-      "exec", args, replay.shellCalls, deadline ?? replay.deadline ?? undefined,
+      "exec", args, replay.shellCalls, deadline ?? replay.deadline ?? undefined, signal,
     );
     replay.shellMs += Math.max(0, Math.round(outcome.durationMs));
     if (outcome.exitCode === -1) {
@@ -532,7 +532,7 @@ async function replayShellCommand(
   }
   replay.shellCalls += 1;
   const result = await replay.shell.execute(
-    "exec", args, replay.shellCalls, replay.deadline ?? undefined,
+    "exec", args, replay.shellCalls, replay.deadline ?? undefined, signal,
   );
   replay.shellMs += Math.max(0, Math.round(result.durationMs));
   if (result.exitCode === -1) {

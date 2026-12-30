@@ -107,6 +107,7 @@ export interface ShellCapability {
     args: Record<string, unknown>,
     callSeq: number,
     deadline?: DeadlineView,
+    signal?: AbortSignal,
   ): Promise<ShellObservation>;
   close(): Promise<void>;
   cancel?(): Promise<void>;

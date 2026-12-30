@@ -26,7 +26,7 @@ import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
 import { chromiumStatus } from "./chromium.ts";
-import { readManifest, targetPaths } from "../state.ts";
+import { readInstanceState, readManifest, targetPaths } from "../state.ts";
 import { prepareTargetSnapshot } from "../target.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
 import { RemoteShellDriver } from "../verifier/remote-shell.ts";
@@ -226,6 +226,8 @@ interface RunState {
   timeLedger: SessionTimeLedger | null;
   measuredVerifyReserveMs: number;
   completionReason: SessionRecord["completionReason"];
+  candidateReport: SessionRecord["candidateReport"];
+  explorationOverrunMs: number;
 }
 
 function emptyUsage(): SessionUsage {
@@ -448,14 +450,25 @@ function normalizeMaxCostUsd(raw: Partial<StartSessionRequest>): number {
   return value;
 }
 
-function verificationAttemptCostMs(): number {
+function verificationAttemptCostMs(record?: SessionRecord): number {
   const raw = process.env["REPLAY_VERIFY_ATTEMPT_COST_MS"];
   assert(raw === undefined || raw.length >= 0, "verification attempt cost env string");
-  if (raw === undefined || raw.length === 0) return 30_000;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < 0 || value > 600_000) return 30_000;
-  assert(value >= 0 && value <= 600_000, "verification attempt cost bounded");
-  return Math.trunc(value);
+  if (raw !== undefined && raw.length > 0) {
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= 0 && value <= 600_000) return Math.trunc(value);
+  }
+  if (record !== undefined && record.targetRoot !== null && record.targetInstance !== null) {
+    try {
+      const state = readInstanceState(targetPaths(record.targetRoot), record.targetInstance);
+      if (state?.lastResetMs !== undefined) {
+        const measured = Math.min(120_000, Math.max(10_000, state.lastResetMs + 10_000));
+        return Math.trunc(measured);
+      }
+    } catch {
+      return 30_000;
+    }
+  }
+  return 30_000;
 }
 
 function normalizeBindingTarget(
@@ -1968,6 +1981,7 @@ export class SessionManager {
       error: state.error,
       failureKind: state.failureKind,
       completionReason: state.completionReason,
+      candidateReport: state.candidateReport,
       finishedAt,
       durationMs,
       stepCount: state.stepCount,
@@ -2127,6 +2141,8 @@ export class SessionManager {
       timeLedger: null,
       measuredVerifyReserveMs: 0,
       completionReason: null,
+      candidateReport: null,
+      explorationOverrunMs: 0,
     };
     const existing = this.store.readEvents(id);
     const lastSeq = existing[existing.length - 1]?.seq ?? -1;
@@ -2284,7 +2300,7 @@ export class SessionManager {
               Math.min(timeBudgetMs, savedCheckpoint.remainingMs ?? timeBudgetMs),
             ),
             pendingCandidates: 0,
-            measuredAttemptCostMs: verificationAttemptCostMs(),
+            measuredAttemptCostMs: verificationAttemptCostMs(record),
           });
         } else {
           const remaining = savedCheckpoint.deadlineAtMs - executionStartedAt;
@@ -2295,7 +2311,7 @@ export class SessionManager {
             startedAtMs: startedAt,
             totalMs: timeBudgetMs,
             pendingCandidates: 0,
-            measuredAttemptCostMs: verificationAttemptCostMs(),
+            measuredAttemptCostMs: verificationAttemptCostMs(record),
           });
           durationStart = record.startedAt;
         }
@@ -2304,7 +2320,7 @@ export class SessionManager {
           startedAtMs: executionStartedAt,
           totalMs: timeBudgetMs,
           pendingCandidates: 0,
-          measuredAttemptCostMs: verificationAttemptCostMs(),
+          measuredAttemptCostMs: verificationAttemptCostMs(record),
         });
       }
       state.schedule = schedule;
@@ -2371,11 +2387,11 @@ export class SessionManager {
         startedAtMs: schedule.startedAtMs,
         totalMs: timeBudgetMs,
         pendingCandidates: result.candidates.length,
-        measuredAttemptCostMs: verificationAttemptCostMs(),
+        measuredAttemptCostMs: verificationAttemptCostMs(record),
       });
       state.timeLedger = new SessionTimeLedger(measuredSchedule);
       state.measuredVerifyReserveMs = computeVerifyReserveMs(
-        timeBudgetMs, result.candidates.length, verificationAttemptCostMs(),
+        timeBudgetMs, result.candidates.length, verificationAttemptCostMs(record),
       );
       const finalInvariantContext: SessionInvariantContext = {
         ...invariantContext,
@@ -2566,8 +2582,10 @@ export class SessionManager {
       this.store.writeLedger(id, referee.ledger.events);
       if (state.timeLedger !== null && state.schedule !== null) {
         const explorationUsed = Math.max(0, explorationEndedAt - executionStartedAt);
+        const explorationSpent = Math.min(explorationUsed, measuredSchedule.exploreMs);
+        state.explorationOverrunMs = Math.max(0, explorationUsed - explorationSpent);
         const verificationUsed = Math.max(0, Date.now() - refereeStartedAt);
-        state.timeLedger.spendExploration(explorationUsed);
+        state.timeLedger.spendExploration(explorationSpent);
         if (verificationUsed > 0) {
           const boundedVerify = Math.min(
             verificationUsed,
@@ -2677,6 +2695,29 @@ export class SessionManager {
         confirmed: projectedReport.submitted.filter((item) => item.status === "confirmed").length,
         unverified: projectedReport.submitted.filter((item) => item.status === "unverified").length,
       };
+      const findingById = new Map(
+        [...referee.findings, ...referee.unverifiedFindings].map((finding) => [
+          finding.id,
+          finding,
+        ]),
+      );
+      state.candidateReport = {
+        omitted: projectedReport.omitted,
+        submitted: projectedReport.submitted.map((candidate) => {
+          const finding = findingById.get(candidate.id);
+          return {
+            id: candidate.id,
+            status: candidate.status === "confirmed" ? "confirmed" as const : "unverified" as const,
+            title: candidate.title,
+            severity: candidate.severity,
+            expected: candidate.expected,
+            actual: candidate.actual,
+            steps: finding?.steps ?? "",
+            occurrenceCount: candidate.occurrenceCount,
+            limitations: candidate.limitations.slice(0, 8),
+          };
+        }),
+      };
       const timelineText = `${JSON.stringify({
         version: 1,
         sessionId: id,
@@ -2694,6 +2735,8 @@ export class SessionManager {
         verificationLedger: referee.ledger.events.length,
         timeLedger: state.timeLedger?.snapshot() ?? null,
         measuredVerifyReserveMs: state.measuredVerifyReserveMs,
+        reservePolicy: "sequential-no-borrowing",
+        explorationOverrunMs: state.explorationOverrunMs,
         ledgerReport: ledgerReportSummary,
         explorerAttachedDuringVerification: verificationExplorerAttached,
       }, null, 2)}\n`;

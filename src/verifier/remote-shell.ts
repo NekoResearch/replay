@@ -117,6 +117,7 @@ export class RemoteShellDriver implements ShellCapability {
     parsed: ParsedShellArgs,
     callSeq: number,
     deadline?: DeadlineView,
+    signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assert(callSeq >= 1, "remote shell call sequence must be positive");
     const startedAt = performance.now();
@@ -126,9 +127,15 @@ export class RemoteShellDriver implements ShellCapability {
     if (remaining <= 0) {
       return invalidObservation(callSeq, parsed.service, "shell deadline reached");
     }
+    if (remaining < SHELL_TIMEOUT_MIN_MS) {
+      return invalidObservation(callSeq, parsed.service, "shell deadline below minimum slice");
+    }
     const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs + REMOTE_TIMEOUT_GRACE_MS);
+    const onAbort = (): void => controller.abort();
+    if (signal?.aborted === true) controller.abort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
     this.activeController = controller;
     try {
       const response = await this.fetchImpl(this.endpoint.toString(), {
@@ -186,6 +193,7 @@ export class RemoteShellDriver implements ShellCapability {
       return invalidObservation(callSeq, parsed.service, remoteErrorMessage(error));
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       if (this.activeController === controller) this.activeController = null;
     }
   }
@@ -195,6 +203,7 @@ export class RemoteShellDriver implements ShellCapability {
     args: Record<string, unknown>,
     callSeq: number,
     deadline?: DeadlineView,
+    signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assertShellAction(action);
     assert(callSeq >= 1, "remote shell call sequence must be positive");
@@ -204,7 +213,7 @@ export class RemoteShellDriver implements ShellCapability {
     if (parsed.parsed === null) {
       return invalidObservation(callSeq, parsed.service, parsed.error ?? "invalid shell arguments");
     }
-    return this.runRemote(parsed.parsed, callSeq, deadline);
+    return this.runRemote(parsed.parsed, callSeq, deadline, signal);
   }
 
   async cancel(): Promise<void> {

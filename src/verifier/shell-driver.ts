@@ -282,6 +282,7 @@ export class TargetShellDriver implements ShellCapability {
     parsed: ParsedShellArgs,
     callSeq: number,
     deadline?: DeadlineView,
+    signal?: AbortSignal,
   ): Promise<ShellObservation> {
     const remaining = deadline === undefined
       ? parsed.timeoutMs
@@ -289,9 +290,15 @@ export class TargetShellDriver implements ShellCapability {
     if (remaining <= 0) {
       return invalidObservation(callSeq, parsed.service, "shell deadline reached");
     }
+    if (remaining < SHELL_TIMEOUT_MIN_MS) {
+      return invalidObservation(callSeq, parsed.service, "shell deadline below minimum slice");
+    }
     const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = (): void => controller.abort();
+    if (signal?.aborted === true) controller.abort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
     this.activeController = controller;
     let result: CaptureExecResult;
     try {
@@ -308,6 +315,7 @@ export class TargetShellDriver implements ShellCapability {
       return invalidObservation(callSeq, parsed.service, message);
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       if (this.activeController === controller) this.activeController = null;
     }
     assert(result.stdout.length + result.stderr.length <= SHELL_OUTPUT_CHARS_MAX, "output bounded");
@@ -332,6 +340,7 @@ export class TargetShellDriver implements ShellCapability {
     args: Record<string, unknown>,
     callSeq: number,
     deadline?: DeadlineView,
+    signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assertShellAction(action);
     assert(callSeq >= 1, "shell call sequence must be positive");
@@ -343,7 +352,7 @@ export class TargetShellDriver implements ShellCapability {
       assert(message.length > 0, "invalid shell args need a reason");
       return invalidObservation(callSeq, parsed.service, message);
     }
-    return this.runCapture(parsed.parsed, callSeq, deadline);
+    return this.runCapture(parsed.parsed, callSeq, deadline, signal);
   }
 
   async cancel(): Promise<void> {

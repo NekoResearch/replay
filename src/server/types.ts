@@ -149,6 +149,23 @@ export interface SourceContext {
   readonly truncated: boolean;
 }
 
+export interface SessionCandidateReportEntry {
+  readonly id: string | null;
+  readonly status: "confirmed" | "unverified";
+  readonly title: string;
+  readonly severity: FindingSeverity;
+  readonly expected: string;
+  readonly actual: string;
+  readonly steps: string;
+  readonly occurrenceCount: number;
+  readonly limitations: readonly string[];
+}
+
+export interface SessionCandidateReport {
+  readonly submitted: readonly SessionCandidateReportEntry[];
+  readonly omitted: number;
+}
+
 export interface SessionRecord {
   readonly id: string;
   readonly label?: string | null;
@@ -187,6 +204,7 @@ export interface SessionRecord {
   readonly findings: readonly Finding[];
   readonly unverifiedFindings?: readonly Finding[];
   readonly referee?: RefereeReport | null;
+  readonly candidateReport?: SessionCandidateReport | null;
   readonly error: string | null;
   readonly failureKind?: string | null;
   readonly startedAt: number;

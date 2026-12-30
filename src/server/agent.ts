@@ -2039,7 +2039,7 @@ function createShellTool(state: RunState) {
       state.shellCalls.value = seq;
       saveCheckpoint(state);
       const observation = await state.ctx.shell.execute(
-        "exec", args, seq, state.exploreDeadline,
+        "exec", args, seq, state.exploreDeadline, state.ctx.signal,
       );
       state.shellMs.value = Math.min(
         SHELL_TOTAL_MS_MAX,

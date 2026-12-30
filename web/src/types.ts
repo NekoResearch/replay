@@ -286,6 +286,20 @@ export interface SessionRecord {
   readonly findings: readonly Finding[];
   readonly unverifiedFindings?: readonly Finding[];
   readonly referee?: RefereeReport | null;
+  readonly candidateReport?: {
+    readonly submitted: readonly {
+      readonly id: string | null;
+      readonly status: "confirmed" | "unverified";
+      readonly title: string;
+      readonly severity: string;
+      readonly expected: string;
+      readonly actual: string;
+      readonly steps: string;
+      readonly occurrenceCount: number;
+      readonly limitations: readonly string[];
+    }[];
+    readonly omitted: number;
+  } | null;
   readonly error: string | null;
   readonly startedAt: number;
   readonly finishedAt: number | null;

@@ -106,6 +106,7 @@ export interface InstanceState {
   readonly createdAt: number;
   readonly readyMs: number;
   readonly resetInterrupted?: boolean;
+  readonly lastResetMs?: number;
 }
 
 export function instanceFile(paths: TargetPaths, name: string): string {
@@ -180,6 +181,9 @@ export function parseInstanceState(raw: unknown, expectedName: string): Instance
   const imageId = readNullableString(raw, "imageId");
   const imageFingerprint = readOptionalNullableString(raw, "imageFingerprint");
   const resetInterrupted = raw["resetInterrupted"] === true;
+  const lastResetRaw = raw["lastResetMs"];
+  const lastResetMs = typeof lastResetRaw === "number" && Number.isFinite(lastResetRaw) &&
+    lastResetRaw >= 0 ? Math.round(lastResetRaw) : undefined;
   if (
     containerName === undefined ||
     projectName === undefined ||
@@ -209,6 +213,7 @@ export function parseInstanceState(raw: unknown, expectedName: string): Instance
     createdAt,
     readyMs,
     ...(resetInterrupted ? { resetInterrupted: true } : {}),
+    ...(lastResetMs === undefined ? {} : { lastResetMs }),
   };
 }
 

@@ -1657,9 +1657,9 @@ async function resetTargetLocked(
       next = await startCompose(paths, manifest, name, state.rev, state.entryPort, mode, signal);
     }
     assert(next.entryUrl === state.entryUrl, "reset must keep the same entry url");
-    const cleaned: InstanceState = { ...next };
-    writeInstanceState(paths, cleaned);
     const resetMs = performance.now() - startedAt;
+    const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
+    writeInstanceState(paths, cleaned);
     assert(resetMs >= 0, "reset duration must not be negative");
     appendRuntimeEvent(paths, name, "target.reset", {
       targetId: manifest.id,
@@ -2090,28 +2090,40 @@ export async function resetTargetSnapshot(
     const mode = resolveMode(manifest, state.targetMode);
     const startedAt = performance.now();
     writeInstanceState(paths, { ...state, resetInterrupted: true });
-    await destroyInstance(paths, manifest, state, options.signal);
-    const next = await startContainer(
-      paths,
-      manifest,
-      name,
-      record.image,
-      record.imageId,
-      record.imageFingerprint,
-      state.rev,
-      state.entryPort,
-      mode,
-      options.signal,
-    );
-    assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
-    const resetMs = performance.now() - startedAt;
-    appendRuntimeEvent(paths, name, "target.reset", {
-      targetId: manifest.id,
-      mode: next.targetMode,
-      resetMs: Math.round(resetMs),
-      strategy: "snapshot",
-    });
-    return next;
+    try {
+      await destroyInstance(paths, manifest, state, options.signal);
+      const next = await startContainer(
+        paths,
+        manifest,
+        name,
+        record.image,
+        record.imageId,
+        record.imageFingerprint,
+        state.rev,
+        state.entryPort,
+        mode,
+        options.signal,
+      );
+      assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
+      const resetMs = performance.now() - startedAt;
+      const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
+      writeInstanceState(paths, cleaned);
+      appendRuntimeEvent(paths, name, "target.reset", {
+        targetId: manifest.id,
+        mode: next.targetMode,
+        resetMs: Math.round(resetMs),
+        strategy: "snapshot",
+      });
+      return cleaned;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      appendRuntimeEvent(paths, name, "reset.interrupted", {
+        targetId: manifest.id,
+        reason: reason.slice(0, 400),
+        strategy: "snapshot",
+      });
+      throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
+    }
   });
 }
 

@@ -482,6 +482,9 @@ For total session budget `T` (minimum 120s; configurable per session/benchmark):
   `verifyReserve = max(verifyReserve, min(0.35*T, pending * measuredAttemptCost))`
   (measured attempt cost includes target reset/seed/launch + replay).
 - `exploreDeadline = D - finalize - verifyReserve`
+- In post-exploration sequential verification mode, the verification reserve is
+  held and never loaned to exploration; borrowing applies only when isolated
+  concurrent verification is available and unused reserve is known.
 - `internalDeadline = D - finalize`
 - `externalKill = D + 30s` negotiated with harness; Replay must finish/report
   before `internalDeadline` and leave artifacts durable.
