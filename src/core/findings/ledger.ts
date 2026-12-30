@@ -112,9 +112,9 @@ const SEVERITY_ORDER: Readonly<Record<CandidateSeverity, number>> = {
 
 function boundedText(value: string, limit: number, label: string): string {
   assert(typeof value === "string", `${label} must be text`);
+  assert(value.length <= 1_000_000, `${label} input is too large`);
   const text = value.trim();
   assert(text.length > 0, `${label} must not be empty`);
-  assert(text.length <= limit * 2, `${label} must stay bounded`);
   return text.slice(0, limit);
 }
 
@@ -169,14 +169,77 @@ function normalizeProposed(input: ProposedCandidateInput): ProposedCandidateInpu
   return candidate;
 }
 
+function compactLedger(ledger: CandidateLedger): CandidateLedger {
+  assert(ledger.version === 1, "ledger compaction needs version 1");
+  const candidates = deriveCandidates(ledger);
+  const events: CandidateLedgerEvent[] = [];
+  let seq = 0;
+  type LedgerEventInput = CandidateLedgerEvent extends infer T
+    ? T extends { readonly seq: number } ? Omit<T, "seq"> : never
+    : never;
+  const push = (event: LedgerEventInput): void => {
+    seq += 1;
+    events.push({ ...event, seq } as CandidateLedgerEvent);
+  };
+  for (const candidate of candidates) {
+    push({
+      tsMs: candidate.createdAtMs,
+      type: "proposed",
+      candidate: {
+        id: candidate.id,
+        area: candidate.area,
+        title: candidate.title,
+        severity: candidate.severity,
+        expected: candidate.expected,
+        actual: candidate.actual,
+        invariantId: candidate.invariantId,
+        oracleKind: candidate.oracleKind,
+        oracleSignature: candidate.oracleSignature,
+        replayAnchor: candidate.replayAnchor,
+        evidencePaths: candidate.evidencePaths,
+        dedupeKey: candidate.dedupeKey,
+        createdAtMs: candidate.createdAtMs,
+      },
+    });
+    if (candidate.status === "confirmed" || candidate.status === "unverified" ||
+      candidate.status === "disproved") {
+      push({
+        tsMs: candidate.updatedAtMs,
+        type: "verification",
+        candidateId: candidate.id,
+        attempt: Math.max(1, Math.min(16, candidate.verification.length || 1)),
+        sliceMs: 0,
+        outcome: candidate.status,
+        deterministic: candidate.confidence === "confirmed",
+        confidence: candidate.confidence,
+        reason: candidate.verification.at(-1)?.reason ?? `compacted ${candidate.status}`,
+        limitations: candidate.limitations.slice(0, 8),
+      });
+    } else if (candidate.status === "rejected") {
+      push({
+        tsMs: candidate.updatedAtMs,
+        type: "rejected",
+        candidateId: candidate.id,
+        reason: candidate.limitations.at(-1) ?? "rejected",
+      });
+    }
+  }
+  const compacted: CandidateLedger = { version: 1, events };
+  assert(compacted.events.length <= CANDIDATE_LEDGER_EVENTS_MAX, "compacted ledger bounded");
+  return compacted;
+}
+
 function appendEvent(ledger: CandidateLedger, event: CandidateLedgerEvent): CandidateLedger {
   assert(ledger.version === 1, "ledger version must be 1");
-  assert(ledger.events.length < CANDIDATE_LEDGER_EVENTS_MAX, "candidate ledger event cap reached");
-  const last = ledger.events[ledger.events.length - 1];
-  assert(event.seq === (last?.seq ?? 0) + 1, "ledger event sequence must be contiguous");
-  assert(!Number.isNaN(event.tsMs) && event.tsMs >= 0, "ledger event time valid");
-  const next: CandidateLedger = { version: 1, events: [...ledger.events, event] };
-  assert(next.events.length === ledger.events.length + 1, "ledger event append must grow by one");
+  assert(event.tsMs >= 0, "ledger event time valid");
+  const base = ledger.events.length >= CANDIDATE_LEDGER_EVENTS_MAX
+    ? compactLedger(ledger)
+    : ledger;
+  assert(base.events.length < CANDIDATE_LEDGER_EVENTS_MAX, "candidate ledger compacted cap");
+  const last = base.events[base.events.length - 1];
+  const withSeq = { ...event, seq: (last?.seq ?? 0) + 1 } as CandidateLedgerEvent;
+  const next: CandidateLedger = { version: 1, events: [...base.events, withSeq] };
+  assert(next.events.length === base.events.length + 1, "ledger append must grow by one");
   return next;
 }
 
@@ -262,10 +325,9 @@ export function deriveCandidates(ledger: CandidateLedger): LedgerCandidate[] {
       continue;
     }
     if (event.type === "duplicate") {
-      assert(candidate.occurrenceCount < CANDIDATE_OCCURRENCES_MAX, "occurrence cap reached");
       candidates[index] = {
         ...candidate,
-        occurrenceCount: candidate.occurrenceCount + 1,
+        occurrenceCount: Math.min(CANDIDATE_OCCURRENCES_MAX, candidate.occurrenceCount + 1),
         updatedAtMs: event.tsMs,
       };
       continue;
@@ -451,9 +513,11 @@ export function flushLedgerForDeadline(
       reason: reason.slice(0, 200),
     });
   }
-  assert(deriveCandidates(next).every((candidate) =>
-    candidate.status !== "verifying" || candidate.id.length > 0
-  ), "deadline flush must leave no verifying candidates");
+  const flushed = deriveCandidates(next);
+  assert(flushed.every((candidate) => candidate.status !== "verifying"),
+    "deadline flush must leave no verifying candidates");
+  assert(flushed.every((candidate) => candidate.status !== "proposed"),
+    "deadline flush must flush all proposed candidates");
   return next;
 }
 

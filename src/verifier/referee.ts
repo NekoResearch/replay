@@ -189,17 +189,6 @@ function errorMessage(error: unknown): string {
   return truncate(message, ERROR_CHARS);
 }
 
-function checkedSignal(signal: AbortSignal, deadline: number): void {
-  assert(signal !== null && typeof signal.aborted === "boolean", "signal must be valid");
-  assert(deadline > 0, "referee deadline must be positive");
-  if (signal.aborted) {
-    throw new Error("session stopped");
-  }
-  if (performance.now() > deadline) {
-    throw new Error("referee time budget exhausted");
-  }
-}
-
 function stepSummary(step: ScenarioStep, index: number): string {
   assert(step.driver.length > 0 && step.action.length > 0, "step needs driver and action");
   assert(index >= 0, "step index must be non-negative");
@@ -368,9 +357,12 @@ async function resetForAttempt(
       if (response.status < 200 || response.status >= 300) {
         throw new Error(`endpoint reset returned ${response.status}`);
       }
+      const probeTimeout = options.deadline === undefined
+        ? 5_000
+        : Math.max(1, Math.min(5_000, options.deadline.remainingMs()));
       const probe = await probeHttp(
         `${current.entryUrl}${context.manifest.health.path}`,
-        5_000,
+        probeTimeout,
       );
       if (!probe.ok || probe.status !== context.manifest.health.expectStatus) {
         throw new Error("endpoint reset did not return the target to healthy state");
@@ -483,13 +475,19 @@ async function replaySteps(
     }
     const rawTimeout = step.args["timeoutMs"];
     const requested = typeof rawTimeout === "number" ? rawTimeout : SHELL_REPLAY_TIMEOUT_MS;
-    const timeoutMs = Math.max(1_000, Math.min(requested, remainingMs));
+    const deadlineRemaining = deadline?.remainingMs() ?? replay.deadline?.remainingMs();
+    const timeoutMs = Math.max(
+      1_000,
+      Math.min(requested, remainingMs, deadlineRemaining ?? remainingMs),
+    );
     const args: Record<string, unknown> = { command: step.args["command"], timeoutMs };
     if (typeof step.args["service"] === "string") {
       args["service"] = step.args["service"];
     }
     replay.shellCalls += 1;
-    const outcome = await replay.shell.execute("exec", args, replay.shellCalls);
+    const outcome = await replay.shell.execute(
+      "exec", args, replay.shellCalls, deadline ?? replay.deadline ?? undefined,
+    );
     replay.shellMs += Math.max(0, Math.round(outcome.durationMs));
     if (outcome.exitCode === -1) {
       return { ok: false, reason: outcome.error ?? "shell step rejected" };
@@ -525,7 +523,9 @@ async function replayShellCommand(
     args["service"] = service;
   }
   replay.shellCalls += 1;
-  const result = await replay.shell.execute("exec", args, replay.shellCalls);
+  const result = await replay.shell.execute(
+    "exec", args, replay.shellCalls, replay.deadline ?? undefined,
+  );
   replay.shellMs += Math.max(0, Math.round(result.durationMs));
   if (result.exitCode === -1) {
     throw new Error(result.error ?? "shell oracle rejected");
@@ -657,6 +657,7 @@ async function openReplay(
   label: string,
   profile: VerificationProfile | null,
   deadline?: DeadlineView,
+  signal?: AbortSignal,
 ): Promise<{ readonly browser: BrowserDriver; readonly replay: ReplayState }> {
   assert(entryUrl.length > 0, "replay entry URL must not be empty");
   assert(label.length > 0, "replay label must not be empty");
@@ -666,7 +667,8 @@ async function openReplay(
     artifactsDir: replayDir,
     recording: "fast",
     isolated: true,
-    browserKey: "referee-verification",
+    browserKey: options.sessionId,
+    ...(signal === undefined ? {} : { signal }),
     faults: faultRulesFor(profile, options.faultPlan ?? null),
     symbolExtractors: options.symbolExtractors ?? {},
     actionWaitMs: options.invariantProfileConfig?.tolerances.debounceMs,
@@ -976,6 +978,14 @@ async function runScenario(
       ...(deadlineReached ? { deadlineReached: true } : {}),
     };
   }
+  if (options.explorerAttached === true && options.target !== null &&
+    options.targetLease?.mode !== "isolated-clone") {
+    return {
+      outcome: "blocked",
+      reason: "explorer attached: active target reset forbidden",
+      evidence: [],
+    };
+  }
   const replayDirRelative = `repro/${label}`;
   const replayDir = join(options.artifactsDir, replayDirRelative);
   mkdirSync(replayDir, { recursive: true });
@@ -1005,7 +1015,9 @@ async function runScenario(
   let replayState: ReplayState | null = null;
   const replayUrl = options.proxyUrl ?? reset.state.entryUrl;
   try {
-    const opened = await openReplay(options, replayUrl, replayDir, label, profile, deadline);
+    const opened = await openReplay(
+      options, replayUrl, replayDir, label, profile, deadline, attemptController.signal,
+    );
     browser = opened.browser;
     replayState = opened.replay;
     const roleBlocked = await scenarioRoleBlock(
@@ -1076,6 +1088,7 @@ function detectorCandidates(
   candidates: readonly CandidateFinding[],
   detectors: BrowserDetectors,
   stepCount: number,
+  scenarioOverflow: boolean,
 ): CandidateFinding[] {
   assert(stepCount >= 0 && stepCount <= SCENARIO_STEPS_MAX, "detector step count bounded");
   assert(detectors !== null, "detector candidates need detectors");
@@ -1090,6 +1103,7 @@ function detectorCandidates(
     "page_error",
     "http_5xx",
     "request_failure",
+    "stuck_loading",
   ];
   for (const kind of kinds) {
     if (merged.length >= MAX_CANDIDATE_FINDINGS) {
@@ -1109,6 +1123,9 @@ function detectorCandidates(
       actual: excerpt.length > 0 ? excerpt : kind,
       oracle: { kind: "detector", detector: kind },
       stepCount,
+      replayStart: 0,
+      replayEnd: stepCount,
+      ...(scenarioOverflow ? { scenarioOverflow: true } : {}),
     });
   }
   assert(merged.length <= MAX_CANDIDATE_FINDINGS, "detector candidates must stay bounded");
@@ -1170,6 +1187,12 @@ function sortCandidateTasks(tasks: readonly CandidateTask[]): CandidateTask[] {
     if (left.regression !== right.regression) return left.regression ? -1 : 1;
     const rank = severityRank(left.candidate.severity) - severityRank(right.candidate.severity);
     if (rank !== 0) return rank;
+    const provenanceLeft = left.candidate.invariantId === undefined ? 1 : 0;
+    const provenanceRight = right.candidate.invariantId === undefined ? 1 : 0;
+    if (provenanceLeft !== provenanceRight) return provenanceLeft - provenanceRight;
+    const stepsLeft = left.candidate.stepCount;
+    const stepsRight = right.candidate.stepCount;
+    if (stepsLeft !== stepsRight) return stepsLeft - stepsRight;
     return left.candidate.id.localeCompare(right.candidate.id);
   });
 }
@@ -1251,11 +1274,11 @@ function recordLedgerOutcome(
   }
   const ledgerOutcome = outcome === "confirmed" ? "confirmed"
     : outcome === "disproved" ? "disproved" : "unverified";
-  if (current.status === "proposed") {
+  if (current.status !== "verifying") {
     ledger = beginVerification(ledger, candidate.id, 1, sliceMs, tsMs);
   }
   ledger = finishVerification(ledger, candidate.id, {
-    attempt: 1,
+    attempt: Math.max(1, Math.min(16, attempts)),
     sliceMs,
     outcome: ledgerOutcome,
     deterministic,
@@ -1428,6 +1451,7 @@ async function reproduceCandidate(
   assert(context.instance.length > 0, "reproduction needs target instance");
   assert(deadline.deadlineAtMs > 0, "reproduction needs deadline");
   assert(task.candidate.id.length > 0, "reproduction task needs candidate id");
+  assert(typeof budget.exhausted === "boolean", "reproduction budget flag must be boolean");
   let attempts = 0;
   let reproduced = 0;
   let blockedOrError = false;
@@ -1446,8 +1470,6 @@ async function reproduceCandidate(
       break;
     }
     if (deadline.expired()) {
-      budget.exhausted = true;
-      budget.deadlineReached = true;
       deadlineReached = true;
       blockedOrError = true;
       lastReason = "verification time budget exhausted";
@@ -1467,7 +1489,6 @@ async function reproduceCandidate(
     extraEvidence.push(...run.evidence);
     lastReason = run.reason;
     if (run.deadlineReached === true) {
-      budget.deadlineReached = true;
       deadlineReached = true;
     }
     if (run.outcome === "pass") {
@@ -1670,6 +1691,22 @@ function triageCandidate(
       : "candidate trace incomplete: replay would not start from the recorded prefix";
     return { action: "unverified", reason, requiresFreshConfirmation: false };
   }
+  if (task.steps.length > 0 && task.steps.every((step) => step.ok === false) &&
+    !task.regression) {
+    return {
+      action: "reject",
+      reason: "all recorded candidate steps failed; no successful precondition",
+      requiresFreshConfirmation: false,
+    };
+  }
+  if (task.candidate.oracle.kind === "detector" &&
+    detectorIssuesFor(options.detectors, task.candidate.oracle.detector).length === 0) {
+    return {
+      action: "reject",
+      reason: "detector oracle has no captured detector issue",
+      requiresFreshConfirmation: false,
+    };
+  }
   if (context === null) {
     return {
       action: "unverified",
@@ -1848,7 +1885,37 @@ async function evaluateAllClaims(
       });
       continue;
     }
-    outcomes.push(await evaluateClaim(options, context, claim, deadline));
+    if (options.explorerAttached === true && options.target !== null &&
+      options.targetLease?.mode !== "isolated-clone") {
+      outcomes.push({
+        claimId: claim.id,
+        required: claim.required,
+        outcome: "blocked",
+        reason: "explorer attached: active target reset forbidden",
+      });
+      continue;
+    }
+    const pendingClaims = claims.length - outcomes.length;
+    const slice = fairVerificationSliceMs({
+      pendingCandidates: Math.max(1, pendingClaims),
+      remainingVerifyMs: deadline.remainingMs(),
+      attemptCapMs: 120_000,
+    });
+    if (slice < MIN_ATTEMPT_SLICE_MS) {
+      outcomes.push({
+        claimId: claim.id,
+        required: claim.required,
+        outcome: "inconclusive",
+        reason: "referee time budget exhausted before claim start",
+      });
+      continue;
+    }
+    outcomes.push(await evaluateClaim(
+      options,
+      context,
+      claim,
+      narrowDeadline(deadline, Math.max(slice, 30_000)),
+    ));
   }
   assert(outcomes.length <= 200, "claim outcomes must stay bounded");
   return outcomes;
@@ -1934,7 +2001,10 @@ async function evaluateAllCandidates(
       evidence.options, evidence.context, evidence.profile, task, evidence.deadline,
     );
     if (triage.action === "verify") {
-      const pending = ordered.length - index;
+      const pendingHighPriority = ordered.slice(index).filter((item) =>
+        item.traceComplete && !item.regression
+      ).length;
+      const pending = Math.max(1, pendingHighPriority);
       const slice = fairVerificationSliceMs({
         pendingCandidates: pending,
         remainingVerifyMs: evidence.deadline.remainingMs(),
@@ -1974,6 +2044,10 @@ async function evaluateAllCandidates(
     persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
   }
   persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
+  if (evidence.deadline.expired()) {
+    evidence.budget.exhausted = true;
+    evidence.budget.deadlineReached = true;
+  }
   assert(results.length <= tasks.length, "candidate results cannot exceed tasks");
   return results;
 }
@@ -2304,14 +2378,7 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
     (options.regressionScenarios ?? []).length <= MAX_REGRESSION_SCENARIOS,
     "referee regressions must stay bounded",
   );
-  if (options.target !== null && options.targetLease !== undefined &&
-    options.targetLease !== null) {
-    assertTargetLeaseAllowed(
-      verificationTargetCapabilities(loadTargetContext(options.target).context?.manifest ??
-        readManifest(targetPaths(options.target.root))),
-      options.explorerAttached === true,
-      false,
-    );
+  if (options.targetLease !== undefined && options.targetLease !== null) {
     assert(options.targetLease.mode === "post-exploration-sequential" ||
       options.targetLease.mode === "isolated-clone", "target lease mode must be valid");
   }
@@ -2329,11 +2396,20 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
   };
   const loaded = loadTargetContext(options.target);
   const runtimeBlocked = options.target !== null && loaded.error !== null;
+  if (loaded.context !== null && options.targetLease !== undefined &&
+    options.targetLease !== null) {
+    assertTargetLeaseAllowed(
+      verificationTargetCapabilities(loaded.context.manifest),
+      options.explorerAttached === true,
+      false,
+    );
+  }
   const claimOutcomes = await evaluateAllClaims(options, loaded.context, deadline, budget);
   const detectorList = detectorCandidates(
     options.candidates,
     options.detectors,
     options.scenario.length,
+    options.scenarioOverflow,
   );
   const tasks = buildCandidateTasks(options, detectorList);
   const ledgerSeed = options.ledger === undefined

@@ -244,3 +244,17 @@ export function scenarioStepSeq(recorder: ScenarioRecorder): number {
   assert(recorder.steps.length <= SCENARIO_STEPS_MAX, "scenario steps count must be bounded");
   return recorder.steps.length;
 }
+
+export const CANDIDATE_REPLAY_STEPS_MAX = 1_000;
+
+export function compressScenarioSteps(steps: readonly ScenarioStep[]): ScenarioStep[] {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "scenario compress bounded");
+  const kept: ScenarioStep[] = [];
+  for (const step of steps) {
+    if (step.driver === "browser" && step.action === "snapshot") continue;
+    kept.push(step);
+    if (kept.length > CANDIDATE_REPLAY_STEPS_MAX) break;
+  }
+  assert(kept.length <= CANDIDATE_REPLAY_STEPS_MAX, "compressed scenario bounded");
+  return kept;
+}

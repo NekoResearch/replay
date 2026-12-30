@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import type { DeadlineView } from "../core/time-budget.ts";
 import {
   DriverLifecycle,
   SHELL_OUTPUT_CHARS_MAX,
   SHELL_TIMEOUT_MAX_MS,
+  SHELL_TIMEOUT_MIN_MS,
   assertShellAction,
   createDriverDescriptor,
   type DriverDescriptor,
@@ -75,6 +77,7 @@ export class RemoteShellDriver implements ShellCapability {
   private readonly endpoint: URL;
   private readonly fetchImpl: typeof fetch;
   private readonly lifecycle = new DriverLifecycle();
+  private activeController: AbortController | null = null;
 
   constructor(options: RemoteShellDriverOptions) {
     assert(options.profile.shell.enabled, "remote shell driver requires an enabled profile");
@@ -110,9 +113,23 @@ export class RemoteShellDriver implements ShellCapability {
     return headers;
   }
 
-  private async runRemote(parsed: ParsedShellArgs, callSeq: number): Promise<ShellObservation> {
+  private async runRemote(
+    parsed: ParsedShellArgs,
+    callSeq: number,
+    deadline?: DeadlineView,
+  ): Promise<ShellObservation> {
     assert(callSeq >= 1, "remote shell call sequence must be positive");
     const startedAt = performance.now();
+    const remaining = deadline === undefined
+      ? parsed.timeoutMs
+      : deadline.sliceMs(parsed.timeoutMs, 1);
+    if (remaining <= 0) {
+      return invalidObservation(callSeq, parsed.service, "shell deadline reached");
+    }
+    const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs + REMOTE_TIMEOUT_GRACE_MS);
+    this.activeController = controller;
     try {
       const response = await this.fetchImpl(this.endpoint.toString(), {
         method: "POST",
@@ -121,15 +138,10 @@ export class RemoteShellDriver implements ShellCapability {
           action: "exec",
           service: parsed.service,
           command: parsed.command,
-          timeoutMs: parsed.timeoutMs,
+          timeoutMs,
           outputCharsMax: SHELL_OUTPUT_CHARS_MAX,
         }),
-        signal: AbortSignal.timeout(
-          Math.min(
-            SHELL_TIMEOUT_MAX_MS + REMOTE_TIMEOUT_GRACE_MS,
-            parsed.timeoutMs + REMOTE_TIMEOUT_GRACE_MS,
-          ),
-        ),
+        signal: controller.signal,
       });
       if (!response.ok) {
         throw new Error(`remote runner returned HTTP ${response.status}`);
@@ -172,6 +184,9 @@ export class RemoteShellDriver implements ShellCapability {
       );
     } catch (error) {
       return invalidObservation(callSeq, parsed.service, remoteErrorMessage(error));
+    } finally {
+      clearTimeout(timer);
+      if (this.activeController === controller) this.activeController = null;
     }
   }
 
@@ -179,6 +194,7 @@ export class RemoteShellDriver implements ShellCapability {
     action: string,
     args: Record<string, unknown>,
     callSeq: number,
+    deadline?: DeadlineView,
   ): Promise<ShellObservation> {
     assertShellAction(action);
     assert(callSeq >= 1, "remote shell call sequence must be positive");
@@ -188,10 +204,15 @@ export class RemoteShellDriver implements ShellCapability {
     if (parsed.parsed === null) {
       return invalidObservation(callSeq, parsed.service, parsed.error ?? "invalid shell arguments");
     }
-    return this.runRemote(parsed.parsed, callSeq);
+    return this.runRemote(parsed.parsed, callSeq, deadline);
+  }
+
+  async cancel(): Promise<void> {
+    this.activeController?.abort();
   }
 
   async close(): Promise<void> {
+    this.activeController?.abort();
     if (!this.lifecycle.close()) {
       assert(this.lifecycle.current === "closed", "closed remote shell must stay closed");
       return;

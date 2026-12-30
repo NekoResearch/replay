@@ -44,14 +44,17 @@ describe("target platform contract", () => {
     expect((caught as TargetError).kind).toBe("platform_incompatible");
     const allowed = manifest({ default: opposite, emulation: "auto" });
     expect(preflightTargetPlatform(allowed)).toBe(opposite);
+    const serviceBlocked = manifest({
+      services: { app: opposite },
+      emulation: "never",
+    });
+    expect(() => preflightTargetPlatform(serviceBlocked)).toThrow(TargetError);
   });
 
   test("absent platform uses host default without forcing emulation", () => {
     const parsed = manifest(undefined);
     expect(parsed.platform.default).toBeNull();
     expect(parsed.platform.emulation).toBe("auto");
-    expect(preflightTargetPlatform(parsed)).toBe(
-      process.env["DOCKER_DEFAULT_PLATFORM"] ?? null,
-    );
+    expect(preflightTargetPlatform(parsed)).toBeNull();
   });
 });

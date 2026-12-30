@@ -452,9 +452,21 @@ export function discoverCapabilities(input: CapabilityDiscoveryInput): Capabilit
     return ids;
   });
   const boundedCoverage = [...new Set(coverageIds)].slice(0, PORTFOLIO_COVERAGE_IDS_MAX);
-  assert(sorted.length <= PORTFOLIO_CAPABILITIES_MAX, "discovered capabilities bounded");
+  const hasLogin = sorted.some((item) => item.id === "auth.login");
+  const withPrerequisites = sorted.map((item) => {
+    if (item.id === "auth.login" || item.category === "navigation" ||
+      item.category === "responsive" || !hasLogin) {
+      return item;
+    }
+    const prerequisites = [...new Set([...item.prerequisites, "auth.login"])].slice(0, 8);
+    return prerequisites.length === item.prerequisites.length
+      ? item
+      : { ...item, prerequisites };
+  });
+  assert(withPrerequisites.length <= PORTFOLIO_CAPABILITIES_MAX,
+    "discovered capabilities bounded");
   assert(routes.length <= PORTFOLIO_ROUTES_MAX, "discovered routes bounded");
-  return { version: 1, capabilities: sorted, routes, coverageIds: boundedCoverage };
+  return { version: 1, capabilities: withPrerequisites, routes, coverageIds: boundedCoverage };
 }
 
 function missionTemplateForCapability(
@@ -462,7 +474,7 @@ function missionTemplateForCapability(
   index: number,
 ): MissionTemplate | null {
   assert(capability.id.length > 0 && index >= 0, "mission template input invalid");
-  const prefix = `mission-${String(index + 1).padStart(2, "0")}`;
+  const prefix = "mission";
   const base = {
     id: `${prefix}-${slug(capability.id)}`,
     capabilityId: capability.id,
@@ -742,6 +754,9 @@ export function selectNextMission(
       return state;
     }
   }
+  if (state.consecutiveNoYieldMissions >= PORTFOLIO_STALL_MISSIONS_MAX) {
+    return { ...state, activeMissionId: null, updatedAtMs: nowMs };
+  }
   const pending = state.missions.filter((mission) => mission.status === "pending");
   if (pending.length === 0) {
     return { ...state, activeMissionId: null, updatedAtMs: nowMs };
@@ -816,8 +831,9 @@ export function completeActiveMission(
       }
       : mission
   );
-  const noYieldMissions = noYield ? state.consecutiveNoYieldMissions + 1 : 0;
-  assert(noYieldMissions <= PORTFOLIO_STALL_MISSIONS_MAX + 1, "no-yield mission counter bounded");
+  const noYieldMissions = noYield
+    ? Math.min(PORTFOLIO_STALL_MISSIONS_MAX + 1, state.consecutiveNoYieldMissions + 1)
+    : 0;
   return {
     ...state,
     missions,
@@ -876,7 +892,43 @@ export function updateDiscovery(
 ): MissionPlannerState {
   assert(state.version === 1 && discovery.version === 1, "discovery update versions valid");
   const existingTemplates = new Set(state.missions.map((mission) => mission.templateId));
-  const templates = buildMissionTemplates(discovery, options);
+  const capabilityMap = new Map<string, DiscoveredCapability>();
+  for (const capability of [...state.discovery.capabilities, ...discovery.capabilities]) {
+    const existing = capabilityMap.get(capability.id);
+    if (existing === undefined) {
+      capabilityMap.set(capability.id, capability);
+      continue;
+    }
+    capabilityMap.set(capability.id, {
+      ...existing,
+      evidence: [...new Set([...existing.evidence, ...capability.evidence])].slice(0, 8),
+      controls: [...new Set([...existing.controls, ...capability.controls])].slice(0, 8),
+      confidence: existing.confidence === "high" || capability.confidence === "high"
+        ? "high"
+        : existing.confidence === "medium" || capability.confidence === "medium"
+          ? "medium"
+          : "low",
+      prerequisites: [...new Set([...existing.prerequisites, ...capability.prerequisites])]
+        .slice(0, 8),
+    });
+  }
+  const mergedCapabilities = [...capabilityMap.values()]
+    .sort((left, right) => left.category.localeCompare(right.category) ||
+      left.id.localeCompare(right.id))
+    .slice(0, PORTFOLIO_CAPABILITIES_MAX);
+  const coverageIds = [...new Set([
+    ...state.discovery.coverageIds,
+    ...discovery.coverageIds,
+  ])].slice(0, PORTFOLIO_COVERAGE_IDS_MAX);
+  const routes = [...new Set([...state.discovery.routes, ...discovery.routes])]
+    .slice(0, PORTFOLIO_ROUTES_MAX);
+  const mergedDiscovery: CapabilityDiscovery = {
+    version: 1,
+    capabilities: mergedCapabilities,
+    routes,
+    coverageIds,
+  };
+  const templates = buildMissionTemplates(mergedDiscovery, options);
   const added: PlannedMission[] = [];
   for (const template of templates) {
     if (existingTemplates.has(template.id)) continue;
@@ -896,16 +948,9 @@ export function updateDiscovery(
       stallCount: 0,
     });
   }
-  const coverageIds = [...new Set([
-    ...state.discovery.coverageIds,
-    ...discovery.coverageIds,
-  ])].slice(0, PORTFOLIO_COVERAGE_IDS_MAX);
-  const routes = [...new Set([...state.discovery.routes, ...discovery.routes])]
-    .slice(0, PORTFOLIO_ROUTES_MAX);
-  const capabilities = [...discovery.capabilities].slice(0, PORTFOLIO_CAPABILITIES_MAX);
   const next: MissionPlannerState = {
     ...state,
-    discovery: { ...discovery, capabilities, routes, coverageIds },
+    discovery: mergedDiscovery,
     missions: [...state.missions, ...added],
     updatedAtMs: options.nowMs ?? state.updatedAtMs,
   };

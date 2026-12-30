@@ -260,6 +260,7 @@ export interface SessionRecord {
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
+  readonly completionReason?: string | null;
   readonly timeBudgetMs?: number;
   readonly deadlineAtMs?: number | null;
   readonly maxTokens?: number;

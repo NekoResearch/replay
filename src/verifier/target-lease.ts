@@ -69,21 +69,55 @@ export function assertTargetLeaseAllowed(
   return "post-exploration-sequential";
 }
 
+const ACTIVE_LEASES = new Map<string, string>();
+const EXPLORER_ATTACHMENTS = new Map<string, Set<string>>();
+const TARGET_KEY_PATTERN = /^[^\u0000]{1,700}$/;
+
+function assertTargetKey(key: string): void {
+  assert(TARGET_KEY_PATTERN.test(key), "target ownership key must be valid");
+}
+
+export function registerExplorerAttachment(targetKey: string, sessionId: string): void {
+  assertTargetKey(targetKey);
+  assert(sessionId.length > 0, "explorer attachment needs session id");
+  const set = EXPLORER_ATTACHMENTS.get(targetKey) ?? new Set<string>();
+  assert(set.size < 64, "explorer attachment registry bounded");
+  set.add(sessionId);
+  EXPLORER_ATTACHMENTS.set(targetKey, set);
+}
+
+export function unregisterExplorerAttachment(targetKey: string, sessionId: string): void {
+  assertTargetKey(targetKey);
+  assert(sessionId.length > 0, "explorer detach needs session id");
+  const set = EXPLORER_ATTACHMENTS.get(targetKey);
+  if (set === undefined) return;
+  set.delete(sessionId);
+  if (set.size === 0) EXPLORER_ATTACHMENTS.delete(targetKey);
+}
+
+export function attachedExplorerCount(targetKey: string): number {
+  assertTargetKey(targetKey);
+  return EXPLORER_ATTACHMENTS.get(targetKey)?.size ?? 0;
+}
+
 export class SequentialVerificationTargetProvider implements VerificationTargetProvider {
   private readonly capabilitiesValue: VerificationTargetCapabilities;
   private readonly instance: string;
   private readonly releaseHook: () => Promise<void>;
-  private active = false;
+  private readonly targetKey: string;
 
   constructor(
     manifest: TargetManifest,
     instance: string,
     releaseHook: () => Promise<void>,
+    targetKey?: string,
   ) {
     assert(instance.length > 0, "lease provider needs instance");
     this.capabilitiesValue = verificationTargetCapabilities(manifest);
     this.instance = instance;
     this.releaseHook = releaseHook;
+    this.targetKey = targetKey ?? `${manifest.id}:${instance}`;
+    assertTargetKey(this.targetKey);
   }
 
   capabilities(): VerificationTargetCapabilities {
@@ -99,11 +133,15 @@ export class SequentialVerificationTargetProvider implements VerificationTargetP
     if (options.signal?.aborted === true) {
       throw new TargetLeaseError("target lease acquisition aborted");
     }
-    if (this.active) {
+    if (ACTIVE_LEASES.has(this.targetKey)) {
       throw new TargetLeaseError("target already has an active verification lease");
     }
+    if (attachedExplorerCount(this.targetKey) > 0 || options.explorerAttached) {
+      throw new TargetLeaseError("target has an attached explorer; reset is forbidden");
+    }
     const mode = assertTargetLeaseAllowed(this.capabilitiesValue, options.explorerAttached, false);
-    this.active = true;
+    const token = `${this.instance}:${Date.now()}`;
+    ACTIVE_LEASES.set(this.targetKey, token);
     let released = false;
     return {
       mode,
@@ -111,9 +149,12 @@ export class SequentialVerificationTargetProvider implements VerificationTargetP
       release: async () => {
         if (released) return;
         released = true;
-        this.active = false;
+        if (ACTIVE_LEASES.get(this.targetKey) === token) {
+          ACTIVE_LEASES.delete(this.targetKey);
+        }
         await this.releaseHook();
-        assert(this.active === false, "lease must stay released");
+        assert(!ACTIVE_LEASES.has(this.targetKey) || ACTIVE_LEASES.get(this.targetKey) !== token,
+          "lease must stay released");
       },
     };
   }

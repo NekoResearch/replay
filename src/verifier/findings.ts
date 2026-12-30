@@ -1,7 +1,13 @@
 import { assert } from "../manifest.ts";
 import type { FindingSeverity } from "../server/types.ts";
+import { createHash } from "node:crypto";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
-import { SCENARIO_STEPS_MAX } from "./scenario.ts";
+import {
+  CANDIDATE_REPLAY_STEPS_MAX,
+  SCENARIO_STEPS_MAX,
+  parseScenarioSteps,
+  type ScenarioStep,
+} from "./scenario.ts";
 
 export class CandidateFindingError extends Error {
   constructor(message: string) {
@@ -34,6 +40,7 @@ export interface CandidateFinding {
   readonly replayEnd?: number;
   readonly traceHash?: string;
   readonly scenarioOverflow?: boolean;
+  readonly replaySteps?: readonly ScenarioStep[];
 }
 
 export function candidateIdFor(index: number): string {
@@ -105,6 +112,18 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
   if (scenarioOverflowRaw !== undefined && typeof scenarioOverflowRaw !== "boolean") {
     throw new CandidateFindingError("candidate scenarioOverflow must be boolean");
   }
+  let replaySteps: ScenarioStep[] | undefined;
+  if (record["replaySteps"] !== undefined) {
+    if (!Array.isArray(record["replaySteps"]) ||
+      record["replaySteps"].length > CANDIDATE_REPLAY_STEPS_MAX) {
+      throw new CandidateFindingError("candidate replaySteps must be bounded");
+    }
+    try {
+      replaySteps = parseScenarioSteps(record["replaySteps"]);
+    } catch {
+      throw new CandidateFindingError("candidate replaySteps are invalid");
+    }
+  }
   let oracle: OracleSpec;
   try {
     oracle = parseOracle(record["oracle"]);
@@ -127,6 +146,7 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
     replayEnd,
     ...(typeof traceHashRaw === "string" ? { traceHash: traceHashRaw } : {}),
     ...(typeof scenarioOverflowRaw === "boolean" ? { scenarioOverflow: scenarioOverflowRaw } : {}),
+    ...(replaySteps === undefined ? {} : { replaySteps }),
   };
   assert(candidate.stepCount <= SCENARIO_STEPS_MAX, "candidate step count bounded");
   assert(candidate.oracle.kind.length > 0, "candidate oracle kind must exist");
@@ -164,6 +184,7 @@ export function makeCandidateInput(
     readonly replayEnd?: number;
     readonly traceHash?: string;
     readonly scenarioOverflow?: boolean;
+    readonly replaySteps?: readonly ScenarioStep[];
   },
   stepCount: number,
 ): CandidateFinding {
@@ -187,6 +208,10 @@ export function makeCandidateInput(
     ...(input.scenarioOverflow === undefined
       ? {}
       : { scenarioOverflow: input.scenarioOverflow }),
+    ...(input.replaySteps === undefined ? {} : { replaySteps: input.replaySteps.slice(
+      0,
+      CANDIDATE_REPLAY_STEPS_MAX,
+    ) }),
     ...(input.invariantId === undefined || input.invariantId.length === 0
       ? {}
       : { invariantId: input.invariantId.slice(0, 80) }),
@@ -204,9 +229,14 @@ export interface CandidateReplayWindow {
   readonly reason: string | null;
 }
 
+function scenarioStepsHash(steps: readonly ScenarioStep[]): string {
+  assert(Array.isArray(steps), "scenario hash needs steps");
+  return createHash("sha256").update(JSON.stringify(steps)).digest("hex").slice(0, 32);
+}
+
 export function candidateReplayWindow(
   candidate: CandidateFinding,
-  scenario: readonly import("./scenario.ts").ScenarioStep[],
+  scenario: readonly ScenarioStep[],
 ): CandidateReplayWindow {
   assert(candidate.stepCount >= 0 && candidate.stepCount <= SCENARIO_STEPS_MAX,
     "candidate replay window needs bounded step count");
@@ -216,30 +246,40 @@ export function candidateReplayWindow(
   const end = candidate.replayEnd ?? candidate.stepCount;
   if (candidate.scenarioOverflow === true) {
     return {
-      steps: [],
-      start,
-      end,
-      complete: false,
+      steps: [], start, end, complete: false,
       reason: "scenario trace overflow: exact replay trace unavailable",
     };
   }
+  if (candidate.replaySteps !== undefined) {
+    if (candidate.replaySteps.length > CANDIDATE_REPLAY_STEPS_MAX) {
+      return {
+        steps: [], start, end, complete: false,
+        reason: "candidate replay trace exceeds bounded window",
+      };
+    }
+    if (candidate.traceHash !== undefined &&
+      scenarioStepsHash(candidate.replaySteps) !== candidate.traceHash) {
+      return {
+        steps: [], start, end, complete: false,
+        reason: "candidate replay trace hash mismatch",
+      };
+    }
+    const replay = [...candidate.replaySteps];
+    assert(replay.length <= CANDIDATE_REPLAY_STEPS_MAX, "candidate replay trace bounded");
+    return { steps: replay, start, end: replay.length, complete: true, reason: null };
+  }
   if (start < 0 || end < start || end > candidate.stepCount || end > scenario.length) {
     return {
-      steps: [],
-      start,
-      end,
-      complete: false,
+      steps: [], start, end, complete: false,
       reason: "candidate trace incomplete: replay would not start from recorded prefix",
     };
   }
   const steps = scenario.slice(start, end);
-  if (steps.length !== end - start) {
+  if (candidate.traceHash !== undefined &&
+    scenarioStepsHash(scenario.slice(0, end)) !== candidate.traceHash) {
     return {
-      steps: [],
-      start,
-      end,
-      complete: false,
-      reason: "candidate trace incomplete: step window length mismatch",
+      steps: [], start, end, complete: false,
+      reason: "candidate replay trace hash mismatch",
     };
   }
   assert(steps.length <= SCENARIO_STEPS_MAX, "candidate replay steps bounded");

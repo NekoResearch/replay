@@ -116,6 +116,24 @@ describe("candidate ledger", () => {
     expect(report.omitted).toBe(1);
   });
 
+  test("deadline-flushed unverified candidates can be reverified without crashing", () => {
+    let ledger = createCandidateLedger();
+    ledger = proposeCandidate(ledger, proposed("cand-01", "Broken save")).ledger;
+    ledger = flushLedgerForDeadline(ledger, "deadline reached", 200);
+    expect(deriveCandidates(ledger)[0]?.status).toBe("unverified");
+    ledger = beginVerification(ledger, "cand-01", 2, 5_000, 210);
+    expect(deriveCandidates(ledger)[0]?.status).toBe("verifying");
+    ledger = finishVerification(ledger, "cand-01", {
+      attempt: 2,
+      sliceMs: 5_000,
+      outcome: "confirmed",
+      deterministic: true,
+      confidence: "confirmed",
+      reason: "matched after reserve",
+    }, 220);
+    expect(deriveCandidates(ledger)[0]?.status).toBe("confirmed");
+  });
+
   test("ledger round-trips through json and rejects invalid data", () => {
     let ledger = createCandidateLedger();
     ledger = proposeCandidate(ledger, proposed("cand-01", "Broken save")).ledger;

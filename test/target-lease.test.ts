@@ -31,6 +31,22 @@ describe("verification target lease provider", () => {
     expect(() => assertTargetLeaseAllowed(capabilities, false, true)).toThrow(TargetLeaseError);
   });
 
+  test("shared registry blocks a second concurrent lease for the same target", async () => {
+    const target = manifest("compose");
+    const firstProvider = new SequentialVerificationTargetProvider(
+      target, "default", async () => undefined, "/tmp/root:default",
+    );
+    const secondProvider = new SequentialVerificationTargetProvider(
+      target, "default", async () => undefined, "/tmp/root:default",
+    );
+    const lease = await firstProvider.acquireLease("first", { explorerAttached: false });
+    await expect(secondProvider.acquireLease("second", { explorerAttached: false }))
+      .rejects.toThrow(TargetLeaseError);
+    await lease.release();
+    const next = await secondProvider.acquireLease("next", { explorerAttached: false });
+    await next.release();
+  });
+
   test("leases sequentially and releases idempotently", async () => {
     let released = 0;
     const provider = new SequentialVerificationTargetProvider(

@@ -119,6 +119,47 @@ describe("capability discovery and mission portfolio", () => {
     expect(selected.activeMissionId).not.toBeNull();
   });
 
+  test("keeps stable mission ids and cumulative capabilities across discovery updates", () => {
+    const initial = discoverCapabilities({
+      snapshot: snapshot("http://app.test/settings", "Settings preferences", [
+        { ref: "e1", role: "link", label: "Settings" },
+      ]),
+    });
+    let state = buildMissionPortfolio(initial, { nowMs: 1 });
+    const before = state.missions.map((mission) => mission.id);
+    const nextDiscovery = discoverCapabilities({
+      snapshot: snapshot("http://app.test/", "Create record filter search", [
+        { ref: "e1", role: "button", label: "Create" },
+      ]),
+      routes: ["/create"],
+    });
+    state = updateDiscovery(state, nextDiscovery, { nowMs: 2 });
+    const ids = state.missions.map((mission) => mission.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.filter((id) => before.includes(id)).length).toBe(before.length);
+    expect(state.discovery.capabilities.some((item) =>
+      item.id === "settings.preferences"
+    )).toBe(true);
+    expect(state.discovery.capabilities.some((item) => item.id === "operation.create")).toBe(true);
+    expect(state.discovery.routes).toContain("/create");
+  });
+
+  test("repeated no-yield mission completions saturate without crashing", () => {
+    const discovery = discoverCapabilities({
+      snapshot: snapshot("http://app.test/", "Create record filter search", [
+        { ref: "e1", role: "button", label: "Create" },
+      ]),
+    });
+    let state = buildMissionPortfolio(discovery, { nowMs: 1 });
+    for (let turn = 0; turn < 8; turn += 1) {
+      state = selectNextMission(state, 10 + turn);
+      if (state.activeMissionId === null) break;
+      state = completeActiveMission(state, "no_yield", { nowMs: 20 + turn });
+    }
+    expect(state.consecutiveNoYieldMissions).toBeLessThanOrEqual(4);
+    expect(state.activeMissionId).toBeNull();
+  });
+
   test("merges new post-login capabilities into an existing portfolio", () => {
     const initial = discoverCapabilities({
       snapshot: snapshot("http://app.test/login", "Sign in password", [

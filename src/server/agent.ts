@@ -34,6 +34,7 @@ import {
   flushLedgerForDeadline,
   parseCandidateLedger,
   proposeCandidate,
+  rejectCandidate,
   type CandidateLedger,
 } from "../core/findings/ledger.ts";
 import {
@@ -102,6 +103,8 @@ import {
   type DiscoveryPrepass,
 } from "../core/discovery.ts";
 import {
+  CANDIDATE_REPLAY_STEPS_MAX,
+  compressScenarioSteps,
   createScenarioRecorder,
   parseScenarioSteps,
   recordScenarioStep,
@@ -225,8 +228,6 @@ const MAX_CHECKPOINT_CHARS = 3_000_000;
 const MAX_CHECKPOINT_MESSAGES = 200;
 const MAX_MODEL_CONTEXT_CHARS = 72_000;
 const MAX_MODEL_TEXT_EXCERPT_CHARS = 1_800;
-const RUN_TIMEOUT_MS = 15 * 60_000;
-const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
 const MAX_NON_BROWSER_STEPS = 16;
 const MAX_MODEL_TOKENS_SAFETY = 50_000_000;
@@ -365,20 +366,6 @@ function errorText(error: unknown): string {
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 800);
   assert(message.length <= 800, "error text must stay bounded");
   return message;
-}
-
-function runTimeoutMs(): number {
-  const raw = process.env["REPLAY_WEB_RUN_TIMEOUT_MS"];
-  assert(raw === undefined || raw.length >= 0, "timeout env must be a string");
-  if (raw === undefined || raw.length === 0) {
-    return RUN_TIMEOUT_MS;
-  }
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 10_000 || value > MAX_RUN_TIMEOUT_MS) {
-    return RUN_TIMEOUT_MS;
-  }
-  assert(value <= MAX_RUN_TIMEOUT_MS, "run timeout must stay bounded");
-  return value;
 }
 
 function shellPromptLines(shellServices: readonly string[]): string[] {
@@ -547,8 +534,8 @@ function systemPrompt(
       "detector; do not use subjective prose as the oracle.",
     "- Finish status is advisory. The referee reproduces candidates from fresh state and " +
       "derives the final verdict.",
-    "- Findings passed directly to finish are quarantined, not confirmed.",
-    "- You must call finish before the action budget is exhausted. Reserve an action for finish.",
+    "- Findings passed directly to finish are unverified candidates, not confirmed.",
+    "- Call finish before the time budget expires; finish is never blocked by action counts.",
     "- Finish by calling finish with status, summary and any advisory findings.",
     ...(portfolio === null ? [] : missionPromptLines(portfolio)),
     "- Prefer complete_mission to mark an active mission complete, blocked or no-yield.",
@@ -1039,6 +1026,15 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
     messages = messages.slice(2);
     candidate = { ...state, messages };
   }
+  while (JSON.stringify(candidate).length > MAX_CHECKPOINT_CHARS &&
+    candidate.scenario.length > 1) {
+    const keep = Math.max(1, Math.floor(candidate.scenario.length / 2));
+    candidate = {
+      ...candidate,
+      scenario: candidate.scenario.slice(-keep),
+      scenarioOverflow: true,
+    };
+  }
   const serialized = JSON.stringify(candidate);
   assert(candidate.messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint message count");
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
@@ -1268,12 +1264,12 @@ function finishReserveNotice(state: RunState): string {
   if (state.discoveryPrepass === null) {
     return "";
   }
-  const remaining = Math.max(0, state.ctx.maxSteps - state.actions.value);
-  if (remaining > FINISH_RESERVE_ACTIONS) {
+  const remainingSec = Math.ceil(state.exploreDeadline.remainingMs() / 1_000);
+  if (remainingSec > 30) {
     return "";
   }
   return (
-    `\n\nFINISH RESERVE ACTIVE: ${remaining} browser action(s) left. ` +
+    `\n\nTIME RESERVE ACTIVE: ~${Math.max(0, remainingSec)}s left. ` +
     "Call propose_finding for any observed bug and then finish instead of starting a new flow."
   );
 }
@@ -1498,13 +1494,15 @@ function detectorKindsFor(browser: BrowserCapability): string[] {
   if (detectors.httpErrors.length > 0) kinds.push("http_5xx");
   if ((detectors.http4xxErrors?.length ?? 0) > 0) kinds.push("http_4xx");
   if (detectors.requestFailures.length > 0) kinds.push("request_failure");
-  assert(kinds.length <= 5, "detector kind list must stay bounded");
+  if ((detectors.stuckLoading?.length ?? 0) > 0) kinds.push("stuck_loading");
+  assert(kinds.length <= 6, "detector kind list must stay bounded");
   return kinds;
 }
 
 function observationForSnapshot(
   state: RunState,
   snapshot: BrowserSnapshot,
+  stability?: string,
 ): SymbolObservation {
   assert(snapshot.url.length > 0, "observed snapshot needs URL");
   const symbols = { ...(snapshot.symbols ?? {}) };
@@ -1516,7 +1514,7 @@ function observationForSnapshot(
     stateId: state.graph.currentStateId,
     roleId: null,
     symbols,
-    layoutWarnings: [...(snapshot.layout ?? [])].slice(0, 24),
+    layoutWarnings: stability === "loading" ? [] : [...(snapshot.layout ?? [])].slice(0, 24),
     detectorKinds: detectorKindsFor(state.ctx.browser),
   };
   return observation;
@@ -1535,11 +1533,12 @@ function evaluatedProbeCount(state: RunState): number {
 function evaluateOnlineInvariants(
   state: RunState,
   snapshot: BrowserSnapshot | null,
+  stability?: string,
 ): readonly InvariantEvaluationResult[] {
   if (state.targetInvariants.length === 0) return [];
   const source = snapshot ?? state.lastSnapshot;
   if (source === null) return [];
-  state.observations.push(observationForSnapshot(state, source));
+  state.observations.push(observationForSnapshot(state, source, stability));
   if (state.observations.length > MAX_ONLINE_OBSERVATIONS) state.observations.shift();
   const evaluations = evaluateInvariants(state.targetInvariants, {
     observations: state.observations,
@@ -1691,7 +1690,9 @@ async function runBrowserPrimitive(
     outcome.screenshot === null ? [] : [outcome.screenshot],
     outcome.ok,
   );
-  const onlineEvaluations = evaluateOnlineInvariants(state, state.lastSnapshot);
+  const onlineEvaluations = evaluateOnlineInvariants(
+    state, state.lastSnapshot, outcome.stability,
+  );
   syncPortfolio(state, state.lastSnapshot, false);
   saveCheckpoint(state);
   const remainingSec = Math.ceil(state.exploreDeadline.remainingMs() / 1_000);
@@ -1865,8 +1866,7 @@ function createMacroTool(state: RunState) {
       }
       const combined = `Macro ${parsed.data.name} (${outputs.length}/${actions.length} steps):\n` +
         outputs.join("\n");
-      assert(combined.length <= MAX_TOOL_OUTPUT_CHARS, "macro output must stay bounded");
-      return combined;
+      return truncate(combined, MAX_TOOL_OUTPUT_CHARS);
     },
   });
 }
@@ -2151,6 +2151,62 @@ function createSubmitPlanTool(state: RunState) {
   });
 }
 
+function boundedDedupeKey(prefix: string, raw: string, maxChars = 400): string {
+  assert(prefix.length > 0 && raw.length >= 0, "dedupe key inputs required");
+  if (raw.length <= maxChars) return `${prefix}${raw}`;
+  const digest = createHash("sha256").update(raw).digest("hex");
+  const key = `${prefix}sha256:${digest}`;
+  assert(key.length <= 500, "dedupe key must stay bounded");
+  return key;
+}
+
+function scenarioEvidencePaths(steps: readonly ScenarioStep[]): string[] {
+  const paths: string[] = [];
+  for (let index = steps.length - 1; index >= 0 && paths.length < 32; index -= 1) {
+    const step = steps[index];
+    if (step === undefined) continue;
+    for (const evidence of step.evidence) {
+      if (paths.length >= 32) break;
+      if (evidence.length > 0 && !paths.includes(evidence)) paths.push(evidence);
+    }
+  }
+  return paths;
+}
+
+function recordAgentRejectedCandidate(
+  state: RunState,
+  input: { readonly title: string; readonly severity: "blocker" | "major" | "minor" | "note";
+    readonly expected: string; readonly actual: string; readonly oracle: OracleSpec;
+    readonly invariantId?: string },
+  reason: string,
+): void {
+  const rejectedCount = state.ledger.value.events.filter((event) =>
+    event.type === "rejected"
+  ).length;
+  const id = `cand-rej-${String(rejectedCount + 1).padStart(3, "0")}`;
+  let ledger = proposeCandidate(state.ledger.value, {
+    id,
+    area: input.invariantId ?? "exploration",
+    title: input.title,
+    severity: input.severity,
+    expected: input.expected.length > 0 ? input.expected : "(unspecified expected)",
+    actual: input.actual.length > 0 ? input.actual : "(unspecified actual)",
+    invariantId: input.invariantId ?? null,
+    oracleKind: input.oracle.kind,
+    oracleSignature: JSON.stringify(input.oracle),
+    replayAnchor: {
+      checkpointHash: scenarioTraceHash(state.scenario.steps),
+      startStep: 0,
+      endStep: scenarioStepSeq(state.scenario),
+    },
+    evidencePaths: scenarioEvidencePaths(state.scenario.steps),
+    dedupeKey: `rejected:${id}`,
+    createdAtMs: Date.now(),
+  }).ledger;
+  ledger = rejectCandidate(ledger, id, reason, Date.now());
+  state.ledger.value = ledger;
+}
+
 function deriveLedgerCandidate(
   ledger: CandidateLedger,
   id: string,
@@ -2254,6 +2310,7 @@ function createProposeFindingTool(state: RunState) {
       }
       const rejection = await immediateOracleRejection(state, parsed.data.oracle);
       if (rejection !== null) {
+        recordAgentRejectedCandidate(state, parsed.data, rejection);
         state.ctx.onEvent("finding_candidate_rejected", {
           title: parsed.data.title,
           oracle: parsed.data.oracle,
@@ -2266,7 +2323,11 @@ function createProposeFindingTool(state: RunState) {
         );
       }
       const stepCount = scenarioStepSeq(state.scenario);
-      const traceHash = scenarioTraceHash(state.scenario.steps);
+      const compressed = compressScenarioSteps(state.scenario.steps);
+      const replaySteps = compressed.slice(0, CANDIDATE_REPLAY_STEPS_MAX);
+      const replayOverflow = state.scenario.overflow ||
+        compressed.length > CANDIDATE_REPLAY_STEPS_MAX;
+      const traceHash = scenarioTraceHash(replaySteps);
       const candidate = makeCandidateInput(
         state.candidates.length + 1,
         {
@@ -2274,16 +2335,20 @@ function createProposeFindingTool(state: RunState) {
           replayStart: 0,
           replayEnd: stepCount,
           traceHash,
-          scenarioOverflow: state.scenario.overflow,
+          scenarioOverflow: replayOverflow,
+          replaySteps,
         },
         stepCount,
       );
       const grouping = state.ctx.invariantProfile?.reviewPolicy.duplicateGrouping ?? "oracle";
+      const oracleSignature = JSON.stringify(candidate.oracle);
       const dedupeKey = grouping === "title"
-        ? `title:${normalizeCandidateTitle(candidate.title)}`
+        ? boundedDedupeKey("title:", normalizeCandidateTitle(candidate.title))
         : grouping === "root-cause"
-          ? `root:${normalizeCandidateTitle(candidate.title)}|${JSON.stringify(candidate.oracle)}`
-          : `oracle:${JSON.stringify(candidate.oracle)}`;
+          ? boundedDedupeKey(
+            "root:", `${normalizeCandidateTitle(candidate.title)}|${oracleSignature}`,
+          )
+          : boundedDedupeKey("oracle:", oracleSignature);
       const proposed = proposeCandidate(state.ledger.value, {
         id: candidate.id,
         area: candidate.invariantId ?? "exploration",
@@ -2295,7 +2360,7 @@ function createProposeFindingTool(state: RunState) {
         oracleKind: candidate.oracle.kind,
         oracleSignature: JSON.stringify(candidate.oracle),
         replayAnchor: { checkpointHash: traceHash, startStep: 0, endStep: stepCount },
-        evidencePaths: [],
+        evidencePaths: scenarioEvidencePaths(state.scenario.steps),
         dedupeKey,
         createdAtMs: Date.now(),
       });

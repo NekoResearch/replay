@@ -23,6 +23,7 @@ import {
   type ShellCapability,
   type ShellObservation,
 } from "./contracts.ts";
+import type { DeadlineView } from "../core/time-budget.ts";
 import { shellServiceAllowed, type VerificationProfile } from "./profile.ts";
 
 type CaptureExecFn = (
@@ -243,6 +244,7 @@ export class TargetShellDriver implements ShellCapability {
   private readonly artifactsDir: string;
   private readonly capture: CaptureExecFn;
   private readonly lifecycle = new DriverLifecycle();
+  private activeController: AbortController | null = null;
 
   constructor(options: TargetShellDriverOptions) {
     assert(options.instanceName.length > 0, "shell driver needs an instance name");
@@ -279,19 +281,34 @@ export class TargetShellDriver implements ShellCapability {
   private async runCapture(
     parsed: ParsedShellArgs,
     callSeq: number,
+    deadline?: DeadlineView,
   ): Promise<ShellObservation> {
+    const remaining = deadline === undefined
+      ? parsed.timeoutMs
+      : deadline.sliceMs(parsed.timeoutMs, 1);
+    if (remaining <= 0) {
+      return invalidObservation(callSeq, parsed.service, "shell deadline reached");
+    }
+    const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    this.activeController = controller;
     let result: CaptureExecResult;
     try {
       result = await this.capture(this.paths, this.manifest, this.instanceName, {
         service: parsed.service,
         command: ["sh", "-c", parsed.command],
-        timeoutMs: parsed.timeoutMs,
+        timeoutMs,
         outputCharsMax: SHELL_OUTPUT_CHARS_MAX,
+        signal: controller.signal,
       });
     } catch (error) {
       const message = truncate(error instanceof Error ? error.message : String(error), 500);
       assert(message.length > 0, "shell execution error must not be empty");
       return invalidObservation(callSeq, parsed.service, message);
+    } finally {
+      clearTimeout(timer);
+      if (this.activeController === controller) this.activeController = null;
     }
     assert(result.stdout.length + result.stderr.length <= SHELL_OUTPUT_CHARS_MAX, "output bounded");
     return buildShellObservation(
@@ -314,6 +331,7 @@ export class TargetShellDriver implements ShellCapability {
     action: string,
     args: Record<string, unknown>,
     callSeq: number,
+    deadline?: DeadlineView,
   ): Promise<ShellObservation> {
     assertShellAction(action);
     assert(callSeq >= 1, "shell call sequence must be positive");
@@ -325,10 +343,15 @@ export class TargetShellDriver implements ShellCapability {
       assert(message.length > 0, "invalid shell args need a reason");
       return invalidObservation(callSeq, parsed.service, message);
     }
-    return this.runCapture(parsed.parsed, callSeq);
+    return this.runCapture(parsed.parsed, callSeq, deadline);
+  }
+
+  async cancel(): Promise<void> {
+    this.activeController?.abort();
   }
 
   async close(): Promise<void> {
+    this.activeController?.abort();
     if (!this.lifecycle.close()) {
       assert(this.lifecycle.current === "closed", "closed shell driver must stay closed");
       return;

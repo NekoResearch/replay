@@ -155,6 +155,12 @@ export interface SessionRecord {
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
+  readonly completionReason?:
+    | "completed"
+    | "deadline"
+    | "token_budget"
+    | "verification_deadline"
+    | null;
   readonly timeBudgetMs?: number;
   readonly deadlineAtMs?: number | null;
   readonly maxTokens?: number;
@@ -203,6 +209,12 @@ export interface StartSessionRequest {
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
+  readonly completionReason?:
+    | "completed"
+    | "deadline"
+    | "token_budget"
+    | "verification_deadline"
+    | null;
   readonly timeBudgetMs?: number;
   readonly deadlineAtMs?: number | null;
   readonly maxTokens?: number;
