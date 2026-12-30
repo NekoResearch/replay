@@ -3,6 +3,24 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join, relative, resolve, sep } from "node:path";
 import type { TargetManifest } from "../manifest.ts";
 import { assert } from "../manifest.ts";
+import {
+  createDeadlineView,
+  fairVerificationSliceMs,
+  type DeadlineView,
+} from "../core/time-budget.ts";
+import {
+  beginVerification,
+  createCandidateLedger,
+  deriveCandidates,
+  finishVerification,
+  flushLedgerForDeadline,
+  parseCandidateLedger,
+  proposeCandidate,
+  rejectCandidate,
+  type CandidateLedger,
+} from "../core/findings/ledger.ts";
+import { assertTargetLeaseAllowed, verificationTargetCapabilities,
+  type VerificationTargetLease } from "./target-lease.ts";
 import { BrowserDriver } from "../server/browser.ts";
 import type { DiscoveryArm } from "../core/arms.ts";
 import type { Invariant } from "../core/invariants/invariant.ts";
@@ -37,6 +55,7 @@ import {
 } from "./contracts.ts";
 import {
   MAX_CANDIDATE_FINDINGS,
+  candidateReplayWindow,
   type CandidateFinding,
 } from "./findings.ts";
 import { fetchHttpOracle } from "./http-oracle.ts";
@@ -67,6 +86,7 @@ import {
   classifyReproduction,
   deriveVerdict,
   type CandidateOutcome,
+  type CandidateOutcomeStatus,
   type ClaimOutcome,
   type RefereeReport,
   type ReproductionClassification,
@@ -107,6 +127,11 @@ export interface RefereeOptions {
   readonly faultPlan?: string | null;
   readonly proxyUrl?: string | null;
   readonly timeoutMs?: number;
+  readonly deadline?: DeadlineView;
+  readonly explorerAttached?: boolean;
+  readonly targetLease?: VerificationTargetLease | null;
+  readonly attemptCapMs?: number;
+  readonly ledger?: CandidateLedger;
   readonly shrink?: boolean;
   readonly reproductionRetries?: number;
   readonly signal: AbortSignal;
@@ -116,9 +141,10 @@ export interface RefereeResult {
   readonly verdict: Verdict;
   readonly summary: string;
   readonly findings: readonly Finding[];
-  readonly quarantinedFindings: readonly Finding[];
+  readonly unverifiedFindings: readonly Finding[];
   readonly report: RefereeReport;
   readonly scenarioJson: string;
+  readonly ledger: CandidateLedger;
 }
 
 interface TargetContext {
@@ -131,6 +157,7 @@ interface ScenarioRun {
   readonly outcome: "pass" | "fail" | "blocked" | "error";
   readonly reason: string;
   readonly evidence: readonly string[];
+  readonly deadlineReached?: boolean;
 }
 
 const REFEREE_TIMEOUT_MS = 300_000;
@@ -138,6 +165,9 @@ const REFEREE_TIMEOUT_MIN_MS = 1_000;
 const REFEREE_TIMEOUT_MAX_MS = 3_600_000;
 const MAX_REGRESSION_SCENARIOS = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
 const MAX_REPRO_ATTEMPTS = 2;
+const DEFAULT_ATTEMPT_CAP_MS = 120_000;
+const MIN_ATTEMPT_SLICE_MS = 1_000;
+const PERF_CLOCK = { nowMs: () => performance.now() };
 const MAX_EVIDENCE_LINKS = 32;
 const MAX_EVIDENCE_BYTES = 10_000_000;
 const MAX_FETCH_TIMEOUT_MS = 5_000;
@@ -285,6 +315,7 @@ function relevantEvidencePaths(
 async function resetForAttempt(
   context: TargetContext,
   profile: VerificationProfile | null,
+  options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
 ): Promise<{ readonly state: { readonly entryUrl: string }; readonly error: null } | {
   readonly state: null;
   readonly error: string;
@@ -292,10 +323,18 @@ async function resetForAttempt(
   assert(context.instance.length > 0, "reset needs target instance");
   assert(profile === null || profile.version === 1, "reset profile must be valid");
   try {
+    if (options.signal?.aborted === true || options.deadline?.expired() === true) {
+      throw new Error("reset cancelled by deadline");
+    }
     const resetProfile = profile?.reset ?? { strategy: "fresh" as const };
     const strategy = resetProfile.strategy;
     if (strategy === "snapshot") {
-      const next = await resetTargetSnapshot(context.paths, context.manifest, context.instance);
+      const next = await resetTargetSnapshot(
+        context.paths,
+        context.manifest,
+        context.instance,
+        { signal: options.signal, deadline: options.deadline },
+      );
       assert(next.entryUrl.length > 0, "snapshot reset state must have entry URL");
       return { state: next, error: null };
     }
@@ -309,10 +348,17 @@ async function resetForAttempt(
       if (resetUrl.origin !== base.origin) {
         throw new Error("endpoint reset must stay on the target origin");
       }
+      const timeoutMs = options.deadline === undefined
+        ? 5_000
+        : Math.max(1, Math.min(5_000, options.deadline.sliceMs(5_000, 1)));
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = options.signal === undefined
+        ? timeoutSignal
+        : AbortSignal.any([options.signal, timeoutSignal]);
       const response = await fetch(resetUrl, {
         method: "POST",
         redirect: "manual",
-        signal: AbortSignal.timeout(5_000),
+        signal,
       });
       try {
         await response.body?.cancel();
@@ -331,7 +377,12 @@ async function resetForAttempt(
       }
       return { state: current, error: null };
     }
-    const reset = await resetTarget(context.paths, context.manifest, context.instance);
+    const reset = await resetTarget(
+      context.paths,
+      context.manifest,
+      context.instance,
+      { signal: options.signal, deadline: options.deadline },
+    );
     assert(reset.state.entryUrl.length > 0, "reset state must have entry URL");
     return { state: reset.state, error: null };
   } catch (error) {
@@ -381,6 +432,7 @@ interface ReplayState {
   shellCalls: number;
   shellMs: number;
   lastScreenshot: string | null;
+  deadline: DeadlineView | null;
 }
 
 async function replaySteps(
@@ -390,6 +442,7 @@ async function replaySteps(
   artifactsDir: string,
   steps: readonly ScenarioStep[],
   signal: AbortSignal,
+  deadline?: DeadlineView,
 ): Promise<{ readonly ok: boolean; readonly reason: string }> {
   assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
   assert(replay.snapshot !== null || replay.browser !== null, "replay state must be initialized");
@@ -401,11 +454,19 @@ async function replaySteps(
     if (signal.aborted) {
       return { ok: false, reason: "session stopped" };
     }
+    if (deadline?.expired() === true) {
+      return { ok: false, reason: "verification deadline reached" };
+    }
     if (step.ok === false) {
       continue;
     }
     if (step.driver === "browser") {
-      const outcome = await replay.browser.execute(step.action, { ...step.args }, index + 1);
+      const outcome = await replay.browser.execute(
+        step.action,
+        { ...step.args },
+        index + 1,
+        deadline ?? replay.deadline ?? undefined,
+      );
       if (!outcome.ok) {
         return { ok: false, reason: `step ${index + 1} failed: ${outcome.error ?? "error"}` };
       }
@@ -495,7 +556,12 @@ async function evaluatePersistenceOracle(
   if (!before.passed) {
     return { passed: false, blocked: before.blocked, reason: `before reload: ${before.reason}` };
   }
-  const reloaded = await replay.browser.execute("reload", {}, reloadSeq);
+  const reloaded = await replay.browser.execute(
+    "reload",
+    {},
+    reloadSeq,
+    replay.deadline ?? undefined,
+  );
   if (!reloaded.ok) {
     return { passed: false, blocked: false, reason: `reload failed: ${reloaded.error ?? "error"}` };
   }
@@ -590,6 +656,7 @@ async function openReplay(
   replayDir: string,
   label: string,
   profile: VerificationProfile | null,
+  deadline?: DeadlineView,
 ): Promise<{ readonly browser: BrowserDriver; readonly replay: ReplayState }> {
   assert(entryUrl.length > 0, "replay entry URL must not be empty");
   assert(label.length > 0, "replay label must not be empty");
@@ -598,6 +665,8 @@ async function openReplay(
     sessionId: `${options.sessionId}-${label}`.slice(0, 80),
     artifactsDir: replayDir,
     recording: "fast",
+    isolated: true,
+    browserKey: "referee-verification",
     faults: faultRulesFor(profile, options.faultPlan ?? null),
     symbolExtractors: options.symbolExtractors ?? {},
     actionWaitMs: options.invariantProfileConfig?.tolerances.debounceMs,
@@ -609,7 +678,7 @@ async function openReplay(
         isIgnoredRoute(options.invariantProfileConfig as InvariantProfile, route),
     onLog: () => {},
   });
-  const initial = await browser.launch();
+  const initial = await browser.launch(deadline);
   return {
     browser,
     replay: {
@@ -620,6 +689,7 @@ async function openReplay(
       shellCalls: 0,
       shellMs: 0,
       lastScreenshot: "steps/0000.png",
+      deadline: deadline ?? null,
     },
   };
 }
@@ -627,6 +697,7 @@ async function openReplay(
 async function closeReplayQuietly(
   browser: BrowserDriver | null,
   replayState: ReplayState | null,
+  cancelFirst = false,
 ): Promise<void> {
   assert(browser === null || typeof browser.close === "function", "browser close must be callable");
   assert(replayState === null || typeof replayState === "object", "replay state must be valid");
@@ -639,6 +710,13 @@ async function closeReplayQuietly(
     }
   }
   if (browser !== null) {
+    if (cancelFirst) {
+      try {
+        await browser.cancel();
+      } catch (error) {
+        void error;
+      }
+    }
     try {
       await browser.close();
     } catch (error) {
@@ -829,19 +907,32 @@ async function finishScenarioReplay(input: {
   readonly replayUrl: string;
   readonly steps: readonly ScenarioStep[];
   readonly oracle: OracleSpec;
+  readonly deadline?: DeadlineView;
+  readonly signal: AbortSignal;
 }): Promise<ScenarioRun> {
   assert(input.replayDir.length > 0 && input.replayDirRelative.length > 0, "replay paths valid");
   assert(input.steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
+  if (input.deadline?.expired() === true) {
+    return { outcome: "blocked", reason: "verification deadline reached", evidence: [],
+      deadlineReached: true };
+  }
   const preShell = await preMetamorphicShell(
     input.replayState, input.context, input.profile, input.replayDir,
-    input.options.signal, input.oracle,
+    input.signal, input.oracle,
   );
   const replayed = await replaySteps(
     input.replayState, input.context, input.profile, input.replayDir,
-    input.steps, input.options.signal,
+    input.steps, input.signal, input.deadline,
   );
   const evidence = replayEvidence(input.replayDirRelative, input.replayState);
-  if (!replayed.ok) return { outcome: "error", reason: replayed.reason, evidence };
+  if (!replayed.ok) {
+    return {
+      outcome: input.deadline?.expired() === true ? "blocked" : "error",
+      reason: replayed.reason,
+      evidence,
+      ...(input.deadline?.expired() === true ? { deadlineReached: true } : {}),
+    };
+  }
   const evaluation = await evaluateScenarioOracle({
     replay: input.replayState,
     context: input.context,
@@ -849,7 +940,7 @@ async function finishScenarioReplay(input: {
     replayDir: input.replayDir,
     oracle: input.oracle,
     entryUrl: input.replayUrl,
-    signal: input.options.signal,
+    signal: input.signal,
     stepCount: input.steps.length,
     probeMode: input.options.probeMode,
     probeBase: input.options.probeBase,
@@ -871,22 +962,50 @@ async function runScenario(
   steps: readonly ScenarioStep[],
   oracle: OracleSpec,
   label: string,
+  deadline?: DeadlineView,
 ): Promise<ScenarioRun> {
   assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "scenario steps bounded");
   assert(oracle !== null, "scenario run needs oracle");
   assert(label.length > 0, "replay label must not be empty");
+  const deadlineReached = deadline?.expired() === true;
+  if (deadlineReached || options.signal.aborted) {
+    return {
+      outcome: "blocked",
+      reason: deadlineReached ? "verification deadline reached" : "session stopped",
+      evidence: [],
+      ...(deadlineReached ? { deadlineReached: true } : {}),
+    };
+  }
   const replayDirRelative = `repro/${label}`;
   const replayDir = join(options.artifactsDir, replayDirRelative);
   mkdirSync(replayDir, { recursive: true });
-  const reset = await resetForAttempt(context, profile);
+  const attemptController = new AbortController();
+  const onParentAbort = (): void => attemptController.abort();
+  options.signal.addEventListener("abort", onParentAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (deadline !== undefined) {
+    const remaining = deadline.remainingMs();
+    timer = setTimeout(() => attemptController.abort(), Math.max(1, remaining));
+  }
+  const reset = await resetForAttempt(context, profile, {
+    signal: attemptController.signal,
+    deadline,
+  });
   if (reset.state === null) {
-    return { outcome: "blocked", reason: `fresh reset failed: ${reset.error}`, evidence: [] };
+    options.signal.removeEventListener("abort", onParentAbort);
+    if (timer !== null) clearTimeout(timer);
+    return {
+      outcome: "blocked",
+      reason: `fresh reset failed: ${reset.error}`,
+      evidence: [],
+      ...(deadline?.expired() === true ? { deadlineReached: true } : {}),
+    };
   }
   let browser: BrowserDriver | null = null;
   let replayState: ReplayState | null = null;
   const replayUrl = options.proxyUrl ?? reset.state.entryUrl;
   try {
-    const opened = await openReplay(options, replayUrl, replayDir, label, profile);
+    const opened = await openReplay(options, replayUrl, replayDir, label, profile, deadline);
     browser = opened.browser;
     replayState = opened.replay;
     const roleBlocked = await scenarioRoleBlock(
@@ -900,12 +1019,21 @@ async function runScenario(
     }
     return await finishScenarioReplay({
       options, context, profile, replayState, replayDir, replayDirRelative,
-      replayUrl, steps, oracle,
+      replayUrl, steps, oracle, deadline, signal: attemptController.signal,
     });
   } catch (error) {
-    return { outcome: "error", reason: errorMessage(error), evidence: [] };
+    return {
+      outcome: "error",
+      reason: errorMessage(error),
+      evidence: [],
+      ...(deadline?.expired() === true ? { deadlineReached: true } : {}),
+    };
   } finally {
-    await closeReplayQuietly(browser, replayState);
+    options.signal.removeEventListener("abort", onParentAbort);
+    if (timer !== null) clearTimeout(timer);
+    const cancelFirst = deadline?.expired() === true || options.signal.aborted ||
+      attemptController.signal.aborted;
+    await closeReplayQuietly(browser, replayState, cancelFirst);
   }
 }
 
@@ -913,6 +1041,7 @@ async function evaluateClaim(
   options: RefereeOptions,
   context: TargetContext | null,
   claim: VerificationClaim,
+  deadline?: DeadlineView,
 ): Promise<ClaimOutcome> {
   assert(claim.steps.length <= SCENARIO_STEPS_MAX, "claim steps bounded");
   assert(typeof claim.required === "boolean", "claim required flag must be boolean");
@@ -933,6 +1062,7 @@ async function evaluateClaim(
     claim.steps,
     claim.oracle,
     `claim-${claim.id}`,
+    deadline,
   );
   const outcome = run.outcome === "pass"
     ? "passed"
@@ -994,52 +1124,180 @@ interface CandidateTask {
   readonly candidate: CandidateFinding;
   readonly steps: readonly ScenarioStep[];
   readonly regression: boolean;
+  readonly traceComplete: boolean;
 }
 
 const SHRINK_ATTEMPTS_MAX = 6;
 const SHRINK_RESERVE_MS = 20_000;
+
+function narrowDeadline(parent: DeadlineView, sliceMs: number): DeadlineView {
+  assert(parent !== null && typeof parent.remainingMs === "function", "narrow deadline needs view");
+  assert(Number.isFinite(sliceMs) && sliceMs > 0, "slice deadline must be positive");
+  const startedAt = performance.now();
+  const localDeadline = startedAt + Math.floor(sliceMs);
+  const child: DeadlineView = {
+    startedAtMs: parent.startedAtMs,
+    deadlineAtMs: parent.deadlineAtMs,
+    remainingMs: () => {
+      const parentRemaining = parent.remainingMs();
+      const localRemaining = Math.max(0, Math.floor(localDeadline - performance.now()));
+      return Math.min(parentRemaining, localRemaining);
+    },
+    sliceMs: (maxSliceMs: number, minStartMs = 1) => {
+      const remaining = child.remainingMs();
+      if (remaining < minStartMs || remaining <= 0) return 0;
+      return Math.max(1, Math.min(Math.floor(maxSliceMs), remaining));
+    },
+    expired: () => child.remainingMs() <= 0,
+    started: () => true,
+  };
+  assert(child.deadlineAtMs >= child.startedAtMs, "narrow deadline must be ordered");
+  assert(child.remainingMs() <= parent.remainingMs(), "narrow deadline bounded by parent");
+  return child;
+}
+
+function severityRank(severity: CandidateFinding["severity"]): number {
+  assert(severity.length > 0, "severity must exist");
+  if (severity === "blocker") return 0;
+  if (severity === "major") return 1;
+  if (severity === "minor") return 2;
+  return 3;
+}
+
+function sortCandidateTasks(tasks: readonly CandidateTask[]): CandidateTask[] {
+  assert(Array.isArray(tasks), "candidate tasks must be an array");
+  return [...tasks].sort((left, right) => {
+    if (left.regression !== right.regression) return left.regression ? -1 : 1;
+    const rank = severityRank(left.candidate.severity) - severityRank(right.candidate.severity);
+    if (rank !== 0) return rank;
+    return left.candidate.id.localeCompare(right.candidate.id);
+  });
+}
+
+function ensureCandidateInLedger(
+  ledger: CandidateLedger,
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+  tsMs: number,
+): CandidateLedger {
+  assert(candidate.id.length > 0, "ledger candidate needs id");
+  const existing = deriveCandidates(ledger).find((item) => item.id === candidate.id);
+  if (existing !== undefined) return ledger;
+  const anchor = {
+    checkpointHash: createHash("sha256")
+      .update(JSON.stringify({ oracle: candidate.oracle, stepCount: candidate.stepCount }))
+      .digest("hex")
+      .slice(0, 32),
+    startStep: candidate.replayStart ?? 0,
+    endStep: candidate.replayEnd ?? candidate.stepCount,
+  };
+  const proposed = proposeCandidate(ledger, {
+    id: candidate.id,
+    area: candidate.invariantId ?? "exploration",
+    title: candidate.title,
+    severity: candidate.severity,
+    expected: candidate.expected.length > 0 ? candidate.expected : "(unspecified expected)",
+    actual: candidate.actual.length > 0 ? candidate.actual : "(unspecified actual)",
+    invariantId: candidate.invariantId ?? null,
+    oracleKind: candidate.oracle.kind,
+    oracleSignature: JSON.stringify(candidate.oracle),
+    replayAnchor: anchor,
+    evidencePaths: relevantEvidencePaths(
+      options.scenario.slice(
+        candidate.replayStart ?? 0,
+        candidate.replayEnd ?? candidate.stepCount,
+      ),
+      32,
+      [],
+    ),
+    dedupeKey: `candidate:${candidate.id}`,
+    createdAtMs: tsMs,
+  });
+  assert(proposed.ledger.events.length === ledger.events.length + 1,
+    "ledger proposal must append one event");
+  return proposed.ledger;
+}
+
+function recordLedgerOutcome(
+  ledgerValue: { value: CandidateLedger },
+  options: RefereeOptions,
+  task: CandidateTask,
+  outcome: CandidateOutcomeStatus,
+  reason: string,
+  deterministic: boolean,
+  attempts: number,
+  sliceMs: number,
+  tsMs: number,
+): void {
+  if (task.regression) return;
+  assert(attempts >= 0 && sliceMs >= 0, "ledger verification counts must be non-negative");
+  const candidate = task.candidate;
+  let ledger = ensureCandidateInLedger(ledgerValue.value, options, candidate, tsMs);
+  const current = deriveCandidates(ledger).find((item) => item.id === candidate.id);
+  assert(current !== undefined, "ledger candidate must exist");
+  if (outcome === "rejected") {
+    ledger = rejectCandidate(ledger, candidate.id, reason || "rejected", tsMs);
+    ledgerValue.value = ledger;
+    return;
+  }
+  if (outcome === "passed") {
+    ledgerValue.value = ledger;
+    return;
+  }
+  if (current.status === "confirmed" || current.status === "disproved" ||
+    current.status === "rejected") {
+    ledgerValue.value = ledger;
+    return;
+  }
+  const ledgerOutcome = outcome === "confirmed" ? "confirmed"
+    : outcome === "disproved" ? "disproved" : "unverified";
+  if (current.status === "proposed") {
+    ledger = beginVerification(ledger, candidate.id, 1, sliceMs, tsMs);
+  }
+  ledger = finishVerification(ledger, candidate.id, {
+    attempt: 1,
+    sliceMs,
+    outcome: ledgerOutcome,
+    deterministic,
+    confidence: ledgerOutcome === "confirmed" ? "confirmed" : "hypothesis",
+    reason: reason.length > 0 ? reason : ledgerOutcome,
+  }, tsMs);
+  ledgerValue.value = ledger;
+  const finalCandidate = deriveCandidates(ledger).find((item) => item.id === candidate.id);
+  assert(finalCandidate?.status === ledgerOutcome, "ledger outcome must match evaluation");
+}
 
 async function shrinkScenario(
   options: RefereeOptions,
   context: TargetContext,
   profile: VerificationProfile | null,
   task: CandidateTask,
-  deadline: number,
+  deadline: DeadlineView,
 ): Promise<{ readonly steps: readonly ScenarioStep[]; readonly attempts: number }> {
   assert(task.candidate.id.length > 0, "shrink needs candidate id");
   assert(Array.isArray(task.steps) && task.steps.length <= SCENARIO_STEPS_MAX,
     "shrink steps bounded");
   let current = [...task.steps];
   let attempts = 0;
-  if (current.length <= 1) {
-    return { steps: current, attempts };
-  }
+  if (current.length <= 1) return { steps: current, attempts };
   let changed = true;
   while (changed && attempts < SHRINK_ATTEMPTS_MAX && current.length > 0) {
     changed = false;
     for (let index = 0; index < current.length && attempts < SHRINK_ATTEMPTS_MAX; index += 1) {
-      if (options.signal.aborted) {
-        return { steps: current, attempts };
-      }
-      if (deadline - performance.now() < SHRINK_RESERVE_MS) {
-        return { steps: current, attempts };
-      }
+      if (options.signal.aborted) return { steps: current, attempts };
+      if (deadline.remainingMs() < SHRINK_RESERVE_MS) return { steps: current, attempts };
       const candidate = [...current.slice(0, index), ...current.slice(index + 1)];
       attempts += 1;
       const run = await runScenario(
-        options,
-        context,
-        profile,
-        null,
-        candidate,
-        task.candidate.oracle,
-        `${task.candidate.id}-shrink-${attempts}`,
+        options, context, profile, null, candidate, task.candidate.oracle,
+        `${task.candidate.id}-shrink-${attempts}`, deadline,
       );
       if (run.outcome === "pass") {
         current = candidate;
         changed = true;
         break;
       }
+      if (run.deadlineReached === true) return { steps: current, attempts };
     }
   }
   assert(current.length <= task.steps.length, "shrink must not add steps");
@@ -1138,6 +1396,7 @@ interface ReproductionOutcome {
   readonly blockedOrError: boolean;
   readonly lastReason: string;
   readonly extraEvidence: readonly string[];
+  readonly deadlineReached: boolean;
 }
 
 function candidateBase(options: RefereeOptions, candidate: CandidateFinding): CandidateBase {
@@ -1163,15 +1422,16 @@ async function reproduceCandidate(
   context: TargetContext,
   profile: VerificationProfile | null,
   task: CandidateTask,
-  deadline: number,
-  budget: { exhausted: boolean },
+  deadline: DeadlineView,
+  budget: { exhausted: boolean; deadlineReached?: boolean },
 ): Promise<ReproductionOutcome> {
   assert(context.instance.length > 0, "reproduction needs target instance");
-  assert(Number.isFinite(deadline), "reproduction needs finite deadline");
+  assert(deadline.deadlineAtMs > 0, "reproduction needs deadline");
   assert(task.candidate.id.length > 0, "reproduction task needs candidate id");
   let attempts = 0;
   let reproduced = 0;
   let blockedOrError = false;
+  let deadlineReached = false;
   let lastReason = "oracle did not match";
   const extraEvidence: string[] = [];
   const retries = options.reproductionRetries === undefined
@@ -1185,53 +1445,41 @@ async function reproduceCandidate(
       lastReason = "session stopped";
       break;
     }
-    if (performance.now() > deadline) {
+    if (deadline.expired()) {
       budget.exhausted = true;
+      budget.deadlineReached = true;
+      deadlineReached = true;
       blockedOrError = true;
-      lastReason = "referee time budget exhausted";
+      lastReason = "verification time budget exhausted";
       break;
     }
+    const attemptsLeft = maxAttempts - attempt;
+    const perAttemptSlice = Math.max(
+      MIN_ATTEMPT_SLICE_MS,
+      Math.floor(deadline.remainingMs() / attemptsLeft),
+    );
+    const attemptDeadline = narrowDeadline(deadline, perAttemptSlice);
     attempts += 1;
-    const run = await runScenario(options, context, profile, null, task.steps,
-      task.candidate.oracle, `${task.candidate.id}-attempt-${attempts}`);
+    const run = await runScenario(
+      options, context, profile, null, task.steps, task.candidate.oracle,
+      `${task.candidate.id}-attempt-${attempts}`, attemptDeadline,
+    );
     extraEvidence.push(...run.evidence);
     lastReason = run.reason;
+    if (run.deadlineReached === true) {
+      budget.deadlineReached = true;
+      deadlineReached = true;
+    }
     if (run.outcome === "pass") {
       reproduced += 1;
       continue;
     }
     if (run.outcome === "blocked" || run.outcome === "error") blockedOrError = true;
     if (run.outcome === "blocked") lastReason = `blocked: ${run.reason}`;
+    if (deadlineReached) break;
   }
   assert(reproduced <= attempts, "reproduced count bounded by attempts");
-  return { attempts, reproduced, blockedOrError, lastReason, extraEvidence };
-}
-
-function policyQuarantine(
-  candidate: CandidateFinding,
-  base: CandidateBase,
-  stepsText: string,
-  hashed: readonly FindingEvidence[],
-  attempts: number,
-  reproduced: number,
-): CandidateEvaluation {
-  assert(base.id === candidate.id, "policy quarantine base must match candidate");
-  assert(attempts >= 0 && reproduced >= 0 && reproduced <= attempts, "policy attempt counts valid");
-  assert(candidate.id.length > 0, "policy quarantine needs candidate");
-  const reason = "fresh deterministic confirmation required by invariant policy";
-  return {
-    finding: buildQuarantined(base, stepsText, hashed, attempts, reproduced, reason),
-    outcome: {
-      candidateId: candidate.id,
-      title: candidate.title,
-      severity: candidate.severity,
-      outcome: "quarantined",
-      attempts,
-      reproduced,
-      deterministic: false,
-      reason,
-    },
-  };
+  return { attempts, reproduced, blockedOrError, lastReason, extraEvidence, deadlineReached };
 }
 
 async function confirmedCandidate(
@@ -1243,7 +1491,7 @@ async function confirmedCandidate(
   reproduction: ReproductionOutcome,
   classification: ReproductionClassification,
   hashed: readonly FindingEvidence[],
-  deadline: number,
+  deadline: DeadlineView,
 ): Promise<CandidateEvaluation> {
   assert(task.candidate.id.length > 0, "confirmed candidate needs identity");
   assert(context !== null, "confirmed candidate needs fresh target context");
@@ -1302,76 +1550,15 @@ function passedCandidate(
   };
 }
 
-async function evaluateCandidate(
-  options: RefereeOptions,
-  context: TargetContext | null,
-  profile: VerificationProfile | null,
-  task: CandidateTask,
-  deadline: number,
-  budget: { exhausted: boolean },
-): Promise<CandidateEvaluation> {
-  assert(deadline > 0, "candidate evaluation needs deadline");
-  assert(task.steps.length <= SCENARIO_STEPS_MAX, "candidate steps bounded");
-  assert(task.candidate.id.length > 0, "candidate evaluation needs id");
-  const candidate = task.candidate;
-  const base = candidateBase(options, candidate);
-  const steps = task.steps;
-  const stepsText = scenarioStepsText(steps);
-  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
-  const policyGate = invariantPolicyGate(options, candidate);
-  if (policyGate.failure !== null) {
-    return quarantined(base, stepsText, evidencePaths, options, 0, 0, policyGate.failure);
-  }
-  if (context === null) {
-    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
-  }
-  const run = await reproduceCandidate(options, context, profile, task, deadline, budget);
-  const classification = classifyReproduction(
-    run.attempts, run.reproduced, run.blockedOrError, task.regression,
-  );
-  const allEvidence = relevantEvidencePaths(steps, steps.length, run.extraEvidence);
-  const hashed = hashEvidence(options.artifactsDir, allEvidence);
-  if (classification.outcome === "confirmed" && policyGate.requiresFreshConfirmation &&
-    !classification.deterministic) {
-    return policyQuarantine(candidate, base, stepsText, hashed, run.attempts, run.reproduced);
-  }
-  if (classification.outcome === "confirmed") {
-    return confirmedCandidate(options, context, profile, task, base, run, classification,
-      hashed, deadline);
-  }
-  if (classification.outcome === "passed") return passedCandidate(candidate, run, classification);
-  const quarantinedFinding = buildQuarantined(
-    base, stepsText, hashed, run.attempts, run.reproduced, run.lastReason,
-  );
-  return {
-    finding: quarantinedFinding,
-    outcome: {
-      candidateId: candidate.id,
-      title: candidate.title,
-      severity: candidate.severity,
-      outcome: "quarantined",
-      attempts: run.attempts,
-      reproduced: run.reproduced,
-      deterministic: false,
-      reason: run.lastReason,
-    },
-  };
-}
-
-function buildQuarantined(
-  base: Pick<
-    Finding,
-    | "id" | "title" | "severity" | "expected" | "actual"
-    | "invariantId" | "oracleSignature"
-    | "profileId" | "profileRevision" | "profileHash"
-  >,
+function buildUnverified(
+  base: CandidateBase,
   stepsText: string,
   evidence: readonly FindingEvidence[],
   attempts: number,
   reproduced: number,
   reason: string,
 ): Finding {
-  assert(reason.length > 0, "quarantined finding needs a reason");
+  assert(reason.length > 0, "unverified finding needs a reason");
   assert(attempts >= 0 && reproduced >= 0, "reproduction counts must be non-negative");
   return {
     ...base,
@@ -1381,38 +1568,35 @@ function buildQuarantined(
       attempts,
       reproduced,
       deterministic: false,
-      outcome: "quarantined",
+      outcome: "unverified",
       reason,
     },
   };
 }
 
-function quarantined(
-  base: Pick<
-    Finding,
-    | "id" | "title" | "severity" | "expected" | "actual"
-    | "invariantId" | "oracleSignature"
-    | "profileId" | "profileRevision" | "profileHash"
-  >,
-  stepsText: string,
-  evidencePaths: readonly string[],
+function unverifiedEvaluation(
   options: RefereeOptions,
-  attempts: number,
-  reproduced: number,
+  candidate: CandidateFinding,
+  steps: readonly ScenarioStep[],
   reason: string,
+  attempts = 0,
+  reproduced = 0,
+  extraEvidence: readonly string[] = [],
 ): CandidateEvaluation {
-  assert(options !== null && options.artifactsDir.length > 0, "quarantine needs options");
-  assert(Array.isArray(evidencePaths), "quarantine evidence paths must be an array");
-  assert(options.artifactsDir.length > 0, "quarantine needs artifact dir");
-  const evidence = hashEvidence(options.artifactsDir, evidencePaths);
-  const finding = buildQuarantined(base, stepsText, evidence, attempts, reproduced, reason);
+  assert(candidate.id.length > 0 && reason.length > 0, "unverified evaluation needs identity");
+  const base = candidateBase(options, candidate);
+  const evidencePaths = relevantEvidencePaths(steps, steps.length, extraEvidence);
+  const hashed = hashEvidence(options.artifactsDir, evidencePaths);
+  const finding = buildUnverified(
+    base, scenarioStepsText(steps), hashed, attempts, reproduced, reason,
+  );
   return {
     finding,
     outcome: {
-      candidateId: base.id ?? "unknown",
-      title: base.title,
-      severity: base.severity,
-      outcome: "quarantined",
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "unverified",
       attempts,
       reproduced,
       deterministic: false,
@@ -1421,19 +1605,208 @@ function quarantined(
   };
 }
 
-function legacyQuarantine(finding: Finding, index: number): CandidateOutcome {
-  assert(index >= 0, "legacy index must be non-negative");
-  const id = `legacy-${String(index + 1).padStart(2, "0")}`;
-  assert(id.length > 0, "legacy finding must have an id");
+function rejectedEvaluation(candidate: CandidateFinding, reason: string): CandidateEvaluation {
+  assert(candidate.id.length > 0 && reason.length > 0, "rejected evaluation needs reason");
   return {
-    candidateId: id,
-    title: finding.title,
-    severity: finding.severity,
-    outcome: "quarantined",
-    attempts: 0,
-    reproduced: 0,
-    deterministic: false,
-    reason: "finish findings lack a typed oracle; use propose_finding",
+    finding: null,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "rejected",
+      attempts: 0,
+      reproduced: 0,
+      deterministic: false,
+      reason,
+    },
+  };
+}
+
+function expiredDeadlineEvaluation(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+  steps: readonly ScenarioStep[],
+  reason: string,
+): CandidateEvaluation {
+  return unverifiedEvaluation(options, candidate, steps, reason, 0, 0);
+}
+
+interface TriageResult {
+  readonly action: "verify" | "reject" | "unverified";
+  readonly reason: string;
+  readonly requiresFreshConfirmation: boolean;
+}
+
+function triageCandidate(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: DeadlineView,
+): TriageResult {
+  assert(task.candidate.id.length > 0, "triage needs candidate");
+  assert(deadline.deadlineAtMs > 0, "triage needs deadline");
+  const policyGate = invariantPolicyGate(options, task.candidate);
+  if (policyGate.failure !== null) {
+    return {
+      action: "reject",
+      reason: policyGate.failure,
+      requiresFreshConfirmation: false,
+    };
+  }
+  if (options.signal.aborted) {
+    return { action: "unverified", reason: "session stopped", requiresFreshConfirmation: false };
+  }
+  if (deadline.expired()) {
+    return {
+      action: "unverified",
+      reason: "verification time budget exhausted",
+      requiresFreshConfirmation: false,
+    };
+  }
+  if (!task.traceComplete) {
+    const reason = task.candidate.scenarioOverflow === true
+      ? "scenario trace overflow: exact replay trace unavailable"
+      : "candidate trace incomplete: replay would not start from the recorded prefix";
+    return { action: "unverified", reason, requiresFreshConfirmation: false };
+  }
+  if (context === null) {
+    return {
+      action: "unverified",
+      reason: "fresh target unavailable",
+      requiresFreshConfirmation: false,
+    };
+  }
+  if (options.explorerAttached === true &&
+    options.targetLease?.mode !== "isolated-clone" && options.target !== null) {
+    return {
+      action: "unverified",
+      reason: "explorer attached: active target reset forbidden",
+      requiresFreshConfirmation: false,
+    };
+  }
+  if (options.targetLease !== null && options.targetLease !== undefined) {
+    try {
+      assertTargetLeaseAllowed(
+        verificationTargetCapabilities(context.manifest),
+        false,
+        false,
+      );
+    } catch (error) {
+      return {
+        action: "unverified",
+        reason: error instanceof Error ? error.message : "target lease unavailable",
+        requiresFreshConfirmation: false,
+      };
+    }
+  }
+  assert(profile === null || profile.version === 1, "triage profile must be valid");
+  return {
+    action: "verify",
+    reason: policyGate.reason,
+    requiresFreshConfirmation: policyGate.requiresFreshConfirmation,
+  };
+}
+
+async function evaluateCandidate(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: DeadlineView,
+  budget: { exhausted: boolean; deadlineReached?: boolean },
+  ledgerValue: { value: CandidateLedger },
+  triage: TriageResult,
+): Promise<CandidateEvaluation> {
+  assert(deadline.deadlineAtMs > 0, "candidate evaluation needs deadline");
+  assert(task.steps.length <= SCENARIO_STEPS_MAX, "candidate steps bounded");
+  assert(task.candidate.id.length > 0, "candidate evaluation needs id");
+  const candidate = task.candidate;
+  const base = candidateBase(options, candidate);
+  const steps = task.steps;
+  const stepsText = scenarioStepsText(steps);
+  if (triage.action === "reject") {
+    recordLedgerOutcome(ledgerValue, options, task, "rejected", triage.reason, false, 0, 0,
+      Date.now());
+    return rejectedEvaluation(candidate, triage.reason);
+  }
+  if (triage.action === "unverified" || context === null) {
+    const reason = triage.action === "unverified" ? triage.reason : "fresh target unavailable";
+    recordLedgerOutcome(ledgerValue, options, task, "unverified", reason, false, 0, 0,
+      Date.now());
+    return unverifiedEvaluation(options, candidate, steps, reason);
+  }
+  const sliceMs = deadline.remainingMs();
+  const run = await reproduceCandidate(options, context, profile, task, deadline, budget);
+  const classification = classifyReproduction(
+    run.attempts, run.reproduced, run.blockedOrError, task.regression,
+  );
+  const allEvidence = relevantEvidencePaths(steps, steps.length, run.extraEvidence);
+  const hashed = hashEvidence(options.artifactsDir, allEvidence);
+  if (classification.outcome === "confirmed" && triage.requiresFreshConfirmation &&
+    !classification.deterministic) {
+    const reason = "fresh deterministic confirmation required by invariant policy";
+    recordLedgerOutcome(ledgerValue, options, task, "unverified", reason, false,
+      run.attempts, sliceMs, Date.now());
+    return {
+      finding: buildUnverified(base, stepsText, hashed, run.attempts, run.reproduced, reason),
+      outcome: {
+        candidateId: candidate.id,
+        title: candidate.title,
+        severity: candidate.severity,
+        outcome: "unverified",
+        attempts: run.attempts,
+        reproduced: run.reproduced,
+        deterministic: false,
+        reason,
+      },
+    };
+  }
+  if (classification.outcome === "confirmed") {
+    const result = await confirmedCandidate(
+      options, context, profile, task, base, run, classification, hashed, deadline,
+    );
+    recordLedgerOutcome(ledgerValue, options, task, "confirmed", run.lastReason,
+      classification.deterministic, run.attempts, sliceMs, Date.now());
+    return result;
+  }
+  if (classification.outcome === "passed") {
+    recordLedgerOutcome(ledgerValue, options, task, "passed", run.lastReason,
+      classification.deterministic, run.attempts, sliceMs, Date.now());
+    return passedCandidate(candidate, run, classification);
+  }
+  if (classification.outcome === "disproved") {
+    recordLedgerOutcome(ledgerValue, options, task, "disproved", run.lastReason,
+      classification.deterministic, run.attempts, sliceMs, Date.now());
+    return {
+      finding: null,
+      outcome: {
+        candidateId: candidate.id,
+        title: candidate.title,
+        severity: candidate.severity,
+        outcome: "disproved",
+        attempts: run.attempts,
+        reproduced: run.reproduced,
+        deterministic: classification.deterministic,
+        reason: run.lastReason,
+      },
+    };
+  }
+  recordLedgerOutcome(ledgerValue, options, task, "unverified", run.lastReason, false,
+    run.attempts, sliceMs, Date.now());
+  return {
+    finding: buildUnverified(base, stepsText, hashed, run.attempts, run.reproduced,
+      run.lastReason),
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "unverified",
+      attempts: run.attempts,
+      reproduced: run.reproduced,
+      deterministic: false,
+      reason: run.lastReason,
+    },
   };
 }
 
@@ -1441,18 +1814,19 @@ interface EvidenceContext {
   readonly options: RefereeOptions;
   readonly context: TargetContext | null;
   readonly profile: VerificationProfile | null;
-  readonly deadline: number;
-  readonly budget: { exhausted: boolean };
+  readonly deadline: DeadlineView;
+  readonly budget: { exhausted: boolean; deadlineReached?: boolean };
+  readonly ledger: { value: CandidateLedger };
 }
 
 async function evaluateAllClaims(
   options: RefereeOptions,
   context: TargetContext | null,
-  deadline: number,
-  budget: { exhausted: boolean },
+  deadline: DeadlineView,
+  budget: { exhausted: boolean; deadlineReached?: boolean },
 ): Promise<ClaimOutcome[]> {
   assert(Array.isArray(options.profile?.claims ?? []), "claims must be a list");
-  assert(deadline > 0, "claim evaluation needs deadline");
+  assert(deadline.deadlineAtMs > 0, "claim evaluation needs deadline");
   const outcomes: ClaimOutcome[] = [];
   const allClaims = options.profile?.claims ?? [];
   const selected = options.claimIds === undefined || options.claimIds === null
@@ -1462,11 +1836,10 @@ async function evaluateAllClaims(
     ? allClaims
     : allClaims.filter((claim) => selected.has(claim.id));
   for (const claim of claims) {
-    if (options.signal.aborted) {
-      throw new Error("session stopped");
-    }
-    if (performance.now() > deadline) {
+    if (options.signal.aborted) throw new Error("session stopped");
+    if (deadline.expired()) {
       budget.exhausted = true;
+      budget.deadlineReached = true;
       outcomes.push({
         claimId: claim.id,
         required: claim.required,
@@ -1475,48 +1848,62 @@ async function evaluateAllClaims(
       });
       continue;
     }
-    outcomes.push(await evaluateClaim(options, context, claim));
+    outcomes.push(await evaluateClaim(options, context, claim, deadline));
   }
   assert(outcomes.length <= 200, "claim outcomes must stay bounded");
   return outcomes;
 }
 
-function skipRemainingCandidates(
-  options: RefereeOptions,
+function deadlineUnverifiedRemaining(
+  evidence: EvidenceContext,
   tasks: readonly CandidateTask[],
   start: number,
-  results: CandidateEvaluation[],
-): void {
-  assert(start >= 0 && start <= tasks.length, "candidate skip index out of range");
+  reason: string,
+): CandidateEvaluation[] {
+  assert(start >= 0 && start <= tasks.length, "remaining candidate index valid");
+  let ledger = evidence.ledger.value;
   for (let index = start; index < tasks.length; index += 1) {
     const task = tasks[index];
-    if (task === undefined) {
+    if (task === undefined || task.regression) continue;
+    ledger = ensureCandidateInLedger(ledger, evidence.options, task.candidate, Date.now());
+  }
+  ledger = flushLedgerForDeadline(ledger, reason, Date.now());
+  evidence.ledger.value = ledger;
+  const evaluations: CandidateEvaluation[] = [];
+  for (let index = start; index < tasks.length; index += 1) {
+    const task = tasks[index];
+    if (task === undefined) continue;
+    if (task.regression) {
+      evaluations.push({
+        finding: null,
+        outcome: {
+          candidateId: task.candidate.id,
+          title: task.candidate.title,
+          severity: task.candidate.severity,
+          outcome: "unverified",
+          attempts: 0,
+          reproduced: 0,
+          deterministic: false,
+          reason,
+        },
+      });
       continue;
     }
-    const candidate = task.candidate;
-    results.push(
-      quarantined(
-        {
-          id: candidate.id,
-          title: candidate.title,
-          severity: candidate.severity,
-          expected: candidate.expected,
-          actual: candidate.actual,
-          invariantId: candidate.invariantId ?? null,
-          oracleSignature: JSON.stringify(candidate.oracle),
-          profileId: options.invariantProfile?.id ?? null,
-          profileRevision: options.invariantProfile?.revision ?? null,
-          profileHash: options.invariantProfile?.hash ?? null,
-        },
-        scenarioStepsText(task.steps),
-        relevantEvidencePaths(task.steps, task.steps.length, []),
-        options,
-        0,
-        0,
-        "candidate evaluation skipped after referee budget exhaustion",
-      ),
+    evaluations.push(
+      expiredDeadlineEvaluation(evidence.options, task.candidate, task.steps, reason),
     );
   }
+  return evaluations;
+}
+
+function persistLedgerArtifact(artifactsDir: string, ledger: CandidateLedger): void {
+  assert(artifactsDir.length > 0, "ledger persistence needs artifacts dir");
+  const text = `${JSON.stringify({ version: 1, ledger }, null, 2)}\n`;
+  assert(text.length <= MAX_ARTIFACT_CHARS, "ledger artifact must stay bounded");
+  const target = join(artifactsDir, "ledger.json");
+  mkdirSync(artifactsDir, { recursive: true });
+  writeFileSync(target, text);
+  assert(existsSync(target), "ledger artifact must exist after persistence");
 }
 
 async function evaluateAllCandidates(
@@ -1524,28 +1911,70 @@ async function evaluateAllCandidates(
   tasks: readonly CandidateTask[],
 ): Promise<CandidateEvaluation[]> {
   assert(Array.isArray(tasks), "candidate tasks must be a list");
-  assert(evidence.deadline > 0, "candidate evaluation needs deadline");
+  assert(evidence.deadline.deadlineAtMs > 0, "candidate evaluation needs deadline");
+  const ordered = sortCandidateTasks(tasks);
   const results: CandidateEvaluation[] = [];
-  for (let index = 0; index < tasks.length; index += 1) {
-    if (performance.now() > evidence.deadline) {
+  const attemptCapMs = evidence.options.attemptCapMs ?? DEFAULT_ATTEMPT_CAP_MS;
+  assert(Number.isFinite(attemptCapMs) && attemptCapMs >= MIN_ATTEMPT_SLICE_MS,
+    "attempt cap must be bounded");
+  for (let index = 0; index < ordered.length; index += 1) {
+    const task = ordered[index];
+    if (task === undefined) continue;
+    if (evidence.options.signal.aborted || evidence.deadline.expired()) {
       evidence.budget.exhausted = true;
-      skipRemainingCandidates(evidence.options, tasks, index, results);
+      evidence.budget.deadlineReached = true;
+      const reason = evidence.options.signal.aborted
+        ? "session stopped"
+        : "verification time budget exhausted";
+      results.push(...deadlineUnverifiedRemaining(evidence, ordered, index, reason));
+      persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
       break;
     }
-    const task = tasks[index];
-    if (task === undefined) {
+    const triage = triageCandidate(
+      evidence.options, evidence.context, evidence.profile, task, evidence.deadline,
+    );
+    if (triage.action === "verify") {
+      const pending = ordered.length - index;
+      const slice = fairVerificationSliceMs({
+        pendingCandidates: pending,
+        remainingVerifyMs: evidence.deadline.remainingMs(),
+        attemptCapMs,
+      });
+      if (slice < MIN_ATTEMPT_SLICE_MS) {
+        results.push(
+          expiredDeadlineEvaluation(
+            evidence.options, task.candidate, task.steps,
+            "verification time budget exhausted before attempt start",
+          ),
+        );
+        recordLedgerOutcome(
+          evidence.ledger, evidence.options, task, "unverified",
+          "verification time budget exhausted before attempt start", false, 0, 0, Date.now(),
+        );
+        continue;
+      }
+      const candidateDeadline = narrowDeadline(evidence.deadline, slice);
+      const evaluation = await evaluateCandidate(
+        evidence.options, evidence.context, evidence.profile, task, candidateDeadline,
+        evidence.budget, evidence.ledger, triage,
+      );
+      results.push(evaluation);
+      persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
       continue;
     }
-    const evaluation = await evaluateCandidate(
-      evidence.options,
-      evidence.context,
-      evidence.profile,
-      task,
-      evidence.deadline,
-      evidence.budget,
+    const evaluation = triage.action === "reject"
+      ? rejectedEvaluation(task.candidate, triage.reason)
+      : unverifiedEvaluation(evidence.options, task.candidate, task.steps, triage.reason);
+    recordLedgerOutcome(
+      evidence.ledger, evidence.options, task,
+      triage.action === "reject" ? "rejected" : "unverified",
+      triage.reason, false, 0, 0, Date.now(),
     );
     results.push(evaluation);
+    persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
   }
+  persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
+  assert(results.length <= tasks.length, "candidate results cannot exceed tasks");
   return results;
 }
 
@@ -1574,17 +2003,19 @@ function buildCandidateTasks(
 ): CandidateTask[] {
   assert(Array.isArray(normalCandidates), "candidate list must be an array");
   assert(options !== null, "candidate tasks need options");
-  const tasks: CandidateTask[] = normalCandidates.map((candidate) => ({
-    candidate: withInvariantCollation(options, candidate),
-    steps: options.scenario.slice(0, candidate.stepCount),
-    regression: false,
-  }));
+  const tasks: CandidateTask[] = normalCandidates.map((candidate) => {
+    const window = candidateReplayWindow(candidate, options.scenario);
+    return {
+      candidate: withInvariantCollation(options, candidate),
+      steps: window.steps,
+      regression: false,
+      traceComplete: window.complete,
+    };
+  });
   const regressions = options.regressionScenarios ?? [];
   const maxTasks = MAX_REGRESSION_SCENARIOS;
   for (const regression of regressions) {
-    if (tasks.length >= maxTasks) {
-      break;
-    }
+    if (tasks.length >= maxTasks) break;
     const regressionCandidate: CandidateFinding = {
       id: regression.id,
       title: `Regression: ${regression.title}`,
@@ -1594,36 +2025,92 @@ function buildCandidateTasks(
       oracle: regression.oracle,
       stepCount: regression.steps.length,
       invariantId: regression.invariantId ?? undefined,
+      replayStart: 0,
+      replayEnd: regression.steps.length,
     };
     tasks.push({
       candidate: withInvariantCollation(options, regressionCandidate),
       steps: regression.steps,
       regression: true,
+      traceComplete: regression.steps.length === regressionCandidate.stepCount,
     });
   }
   assert(tasks.length <= maxTasks, "candidate task list must stay bounded");
   return tasks;
 }
 
+function recordLegacyLedger(
+  ledgerValue: { value: CandidateLedger },
+  options: RefereeOptions,
+  finding: Finding,
+  candidateId: string,
+  reason: string,
+): void {
+  assert(candidateId.length > 0 && reason.length > 0, "legacy ledger needs id and reason");
+  let ledger = ledgerValue.value;
+  const existing = deriveCandidates(ledger).find((item) => item.id === candidateId);
+  if (existing === undefined) {
+    const proposed = proposeCandidate(ledger, {
+      id: candidateId,
+      area: "legacy-finish",
+      title: finding.title,
+      severity: finding.severity,
+      expected: finding.expected.length > 0 ? finding.expected : "(unspecified expected)",
+      actual: finding.actual.length > 0 ? finding.actual : "(unspecified actual)",
+      invariantId: finding.invariantId ?? null,
+      oracleKind: "legacy_finish",
+      oracleSignature: JSON.stringify({ title: finding.title, steps: finding.steps }),
+      replayAnchor: { checkpointHash: "legacy", startStep: 0, endStep: 0 },
+      evidencePaths: [],
+      dedupeKey: `legacy:${candidateId}`,
+      createdAtMs: Date.now(),
+    });
+    ledger = proposed.ledger;
+  }
+  if (existing?.status === "proposed" || existing === undefined) {
+    ledger = beginVerification(ledger, candidateId, 1, 0, Date.now());
+    ledger = finishVerification(ledger, candidateId, {
+      attempt: 1,
+      sliceMs: 0,
+      outcome: "unverified",
+      deterministic: false,
+      confidence: "hypothesis",
+      reason,
+    }, Date.now());
+  }
+  ledgerValue.value = ledger;
+  assert(options !== null, "legacy ledger options required");
+}
+
 function mergeLegacyFindings(
   options: RefereeOptions,
   candidateEvaluations: readonly CandidateEvaluation[],
-  quarantinedFindings: Finding[],
+  unverifiedFindings: Finding[],
+  ledgerValue: { value: CandidateLedger },
 ): CandidateOutcome[] {
-  assert(Array.isArray(quarantinedFindings), "legacy quarantine list must exist");
+  assert(Array.isArray(unverifiedFindings), "legacy unverified list must exist");
   assert(options !== null, "legacy merge needs options");
   const slots = Math.max(0, MAX_CANDIDATE_FINDINGS - candidateEvaluations.length);
   const legacy = options.legacyFindings.slice(0, slots);
-  const outcomes = legacy.map((finding, index) => legacyQuarantine(finding, index));
+  const outcomes: CandidateOutcome[] = [];
   for (let index = 0; index < legacy.length; index += 1) {
     const finding = legacy[index];
-    const outcome = outcomes[index];
-    if (finding === undefined || outcome === undefined) {
-      continue;
-    }
-    quarantinedFindings.push({
+    if (finding === undefined) continue;
+    const candidateId = `legacy-${String(index + 1).padStart(2, "0")}`;
+    const reason = "finish findings lack a typed oracle; use propose_finding";
+    outcomes.push({
+      candidateId,
+      title: finding.title,
+      severity: finding.severity,
+      outcome: "unverified",
+      attempts: 0,
+      reproduced: 0,
+      deterministic: false,
+      reason,
+    });
+    unverifiedFindings.push({
       ...finding,
-      id: outcome.candidateId,
+      id: candidateId,
       profileId: options.invariantProfile?.id ?? null,
       profileRevision: options.invariantProfile?.revision ?? null,
       profileHash: options.invariantProfile?.hash ?? null,
@@ -1632,10 +2119,11 @@ function mergeLegacyFindings(
         attempts: 0,
         reproduced: 0,
         deterministic: false,
-        outcome: "quarantined",
-        reason: outcome.reason,
+        outcome: "unverified",
+        reason,
       },
     });
+    recordLegacyLedger(ledgerValue, options, finding, candidateId, reason);
   }
   return outcomes;
 }
@@ -1643,17 +2131,18 @@ function mergeLegacyFindings(
 interface RefereeAssembly {
   readonly options: RefereeOptions;
   readonly runtimeBlocked: boolean;
-  readonly deadline: number;
-  readonly budget: { exhausted: boolean };
+  readonly deadline: DeadlineView;
+  readonly budget: { exhausted: boolean; deadlineReached?: boolean };
+  readonly ledger: CandidateLedger;
   readonly claimOutcomes: readonly ClaimOutcome[];
   readonly candidateEvaluations: readonly CandidateEvaluation[];
 }
 
 function findingList(
   evaluations: readonly CandidateEvaluation[],
-  outcome: "confirmed" | "quarantined",
+  outcome: "confirmed" | "unverified",
 ): Finding[] {
-  assert(outcome === "confirmed" || outcome === "quarantined", "finding list outcome valid");
+  assert(outcome === "confirmed" || outcome === "unverified", "finding list outcome valid");
   const findings: Finding[] = [];
   for (const evaluation of evaluations) {
     if (evaluation.outcome.outcome === outcome && evaluation.finding !== null) {
@@ -1725,12 +2214,23 @@ function computeRefereeCoverage(
 }
 
 function assembleReferee(assembly: RefereeAssembly): RefereeResult {
-  const { options, runtimeBlocked, budget, claimOutcomes, candidateEvaluations } = assembly;
+  const {
+    options, runtimeBlocked, budget, claimOutcomes, candidateEvaluations,
+  } = assembly;
+  const ledgerValue = { value: assembly.ledger };
   const confirmed = findingList(candidateEvaluations, "confirmed");
-  const quarantinedFindings = findingList(candidateEvaluations, "quarantined");
-  const legacyOutcomes = mergeLegacyFindings(options, candidateEvaluations, quarantinedFindings);
+  const unverifiedFindings = findingList(candidateEvaluations, "unverified");
+  const legacyOutcomes = mergeLegacyFindings(
+    options, candidateEvaluations, unverifiedFindings, ledgerValue,
+  );
   const coverage = computeRefereeCoverage(options, claimOutcomes, candidateEvaluations);
   const detectorIssues = detectorIssueCount(options.detectors);
+  const disprovedCandidates = candidateEvaluations.filter((evaluation) =>
+    evaluation.outcome.outcome === "disproved"
+  ).length;
+  const rejectedCandidates = candidateEvaluations.filter((evaluation) =>
+    evaluation.outcome.outcome === "rejected"
+  ).length;
   const verdict = deriveVerdict({
     mode: options.mode,
     requiredClaimsTotal: coverage.requiredClaimsTotal,
@@ -1740,7 +2240,7 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
     requiredRegressionsTotal: coverage.requiredRegressionsTotal,
     requiredRegressionsPassed: coverage.requiredRegressionsPassed,
     confirmedFindings: confirmed.length,
-    quarantinedFindings: quarantinedFindings.length,
+    unverifiedFindings: unverifiedFindings.length,
     detectorIssues,
     coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
@@ -1758,27 +2258,41 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
     coverage.requiredRegressionsTotal,
     coverage.requiredRegressionsPassed,
     confirmed.length,
-    quarantinedFindings.length,
+    unverifiedFindings.length,
     detectorIssues,
   );
   const report: RefereeReport = {
-    version: 1,
+    version: 2,
+    ledgerVersion: 1,
     mode: options.mode,
     verdict,
     summary,
     claims: claimOutcomes,
     candidates: candidateOutcomes,
     confirmedFindings: confirmed.length,
-    quarantinedFindings: quarantinedFindings.length,
+    unverifiedFindings: unverifiedFindings.length,
+    disprovedCandidates,
+    rejectedCandidates,
     detectorIssues,
     coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
+    deadlineReached: budget.deadlineReached === true,
     runtimeBlocked,
   };
-  const scenarioJson = buildScenarioArtifact(options, report, confirmed, quarantinedFindings);
+  const scenarioJson = buildScenarioArtifact(
+    options, report, confirmed, unverifiedFindings, ledgerValue.value,
+  );
   writeFileSync(join(options.artifactsDir, "scenario.json"), scenarioJson);
   assert(scenarioJson.length <= MAX_ARTIFACT_CHARS, "written scenario must stay bounded");
-  return { verdict, summary, findings: confirmed, quarantinedFindings, report, scenarioJson };
+  return {
+    verdict,
+    summary,
+    findings: confirmed,
+    unverifiedFindings,
+    report,
+    scenarioJson,
+    ledger: ledgerValue.value,
+  };
 }
 
 export async function runReferee(options: RefereeOptions): Promise<RefereeResult> {
@@ -1790,6 +2304,17 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
     (options.regressionScenarios ?? []).length <= MAX_REGRESSION_SCENARIOS,
     "referee regressions must stay bounded",
   );
+  if (options.target !== null && options.targetLease !== undefined &&
+    options.targetLease !== null) {
+    assertTargetLeaseAllowed(
+      verificationTargetCapabilities(loadTargetContext(options.target).context?.manifest ??
+        readManifest(targetPaths(options.target.root))),
+      options.explorerAttached === true,
+      false,
+    );
+    assert(options.targetLease.mode === "post-exploration-sequential" ||
+      options.targetLease.mode === "isolated-clone", "target lease mode must be valid");
+  }
   const timeoutMs = options.timeoutMs ?? REFEREE_TIMEOUT_MS;
   assert(
     Number.isInteger(timeoutMs) &&
@@ -1797,8 +2322,11 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
       timeoutMs <= REFEREE_TIMEOUT_MAX_MS,
     "referee timeout must be bounded",
   );
-  const deadline = performance.now() + timeoutMs;
-  const budget = { exhausted: options.budgetExhausted };
+  const deadline = options.deadline ??
+    createDeadlineView(PERF_CLOCK, performance.now() + timeoutMs);
+  const budget: { exhausted: boolean; deadlineReached?: boolean } = {
+    exhausted: options.budgetExhausted,
+  };
   const loaded = loadTargetContext(options.target);
   const runtimeBlocked = options.target !== null && loaded.error !== null;
   const claimOutcomes = await evaluateAllClaims(options, loaded.context, deadline, budget);
@@ -1808,6 +2336,11 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
     options.scenario.length,
   );
   const tasks = buildCandidateTasks(options, detectorList);
+  const ledgerSeed = options.ledger === undefined
+    ? createCandidateLedger()
+    : parseCandidateLedger(options.ledger);
+  assert(ledgerSeed !== null, "referee ledger must be valid");
+  const ledgerValue = { value: ledgerSeed };
   const candidateEvaluations = await evaluateAllCandidates(
     {
       options,
@@ -1815,6 +2348,7 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
       profile: options.profile,
       deadline,
       budget,
+      ledger: ledgerValue,
     },
     tasks,
   );
@@ -1823,6 +2357,7 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
     runtimeBlocked,
     deadline,
     budget,
+    ledger: ledgerValue.value,
     claimOutcomes,
     candidateEvaluations,
   });
@@ -1835,16 +2370,16 @@ function refereeSummary(
   regressionTotal: number,
   regressionPassed: number,
   confirmed: number,
-  quarantined: number,
+  unverified: number,
   detectorIssues: number,
 ): string {
   assert(requiredPassed <= requiredTotal, "passed claims cannot exceed required total");
   assert(regressionPassed <= regressionTotal, "passed regressions cannot exceed total");
-  assert(confirmed >= 0 && quarantined >= 0, "finding counts must be non-negative");
+  assert(confirmed >= 0 && unverified >= 0, "finding counts must be non-negative");
   const text =
     `Referee verdict ${verdict}: ${requiredPassed}/${requiredTotal} required claims passed, ` +
     `${regressionPassed}/${regressionTotal} regressions passed, ` +
-    `${confirmed} confirmed findings, ${quarantined} quarantined, ` +
+    `${confirmed} confirmed findings, ${unverified} unverified, ` +
     `${detectorIssues} detector issues.`;
   assert(text.length > 0 && text.length <= 500, "referee summary must stay bounded");
   return text;
@@ -1854,10 +2389,11 @@ function buildScenarioArtifact(
   options: RefereeOptions,
   report: RefereeReport,
   confirmed: readonly Finding[],
-  quarantined: readonly Finding[],
+  unverified: readonly Finding[],
+  ledger: CandidateLedger,
 ): string {
   const artifact = {
-    version: 1,
+    version: 2,
     sessionId: options.sessionId,
     mode: options.mode,
     target: options.target,
@@ -1867,11 +2403,12 @@ function buildScenarioArtifact(
     },
     steps: options.scenario,
     candidates: options.candidates,
+    ledger,
     regressions: options.regressionScenarios ?? [],
     claims: options.profile?.claims ?? [],
     referee: report,
     findings: confirmed,
-    quarantined,
+    unverified,
   };
   const json = `${JSON.stringify(artifact, null, 2)}\n`;
   assert(json.length <= MAX_ARTIFACT_CHARS, "scenario artifact must stay bounded");

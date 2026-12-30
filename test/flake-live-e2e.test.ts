@@ -204,7 +204,7 @@ describe("INV-FLAKE-1 live regression classification e2e", () => {
         quarantinedRun.report.candidates.map((candidate) => [candidate.candidateId, candidate]),
       );
       const flakyOutcome = byId.get(flaky.id);
-      expect(flakyOutcome?.outcome).toBe("quarantined");
+      expect(flakyOutcome?.outcome).toBe("unverified");
       expect(flakyOutcome?.attempts).toBe(2);
       expect(flakyOutcome?.reproduced).toBe(1);
       expect(flakyOutcome?.deterministic).toBe(false);

@@ -510,4 +510,39 @@ describe("discovery agent loop", () => {
     const rejection = events.find((event) => event.type === "finding_candidate_rejected");
     expect(String(rejection?.data["reason"] ?? "")).toContain("did not contain");
   });
+
+  test("runs replayable macros and completes portfolio missions", async () => {
+    const events: Array<{ readonly type: string; readonly data: Record<string, unknown> }> = [];
+    const browser = stubBrowser(SNAPSHOT);
+    const model = scriptedModel([
+      [toolCall("macro", {
+        name: "fill_form_and_submit",
+        fields: [{ ref: "e2", text: "Hello" }],
+        submitRef: "e3",
+      }, "call-1")],
+      [toolCall("complete_mission", {
+        outcome: "completed",
+        summary: "form submitted",
+      }, "call-2")],
+      [toolCall("propose_finding", {
+        title: "Bookmark list missing saved item",
+        severity: "major",
+        expected: "saved bookmark appears",
+        actual: "saved bookmark absent",
+        oracle: { kind: "text_present", text: "Bookmarks" },
+      }, "call-3")],
+      [toolCall("finish", { status: "failed", summary: "checked", findings: [] }, "call-4")],
+    ]);
+    const ctx = context(model, { browser, discoveryEnabled: false });
+    const result = await runAgent({
+      ...ctx,
+      onEvent: (type, data) => events.push({ type, data }),
+    });
+    expect(result.scenario.length).toBe(3);
+    expect(result.scenario.map((step) => step.action)).toEqual(["type", "click", "snapshot"]);
+    expect(result.portfolio?.missions.some((mission) => mission.status === "done")).toBe(true);
+    expect(events.some((event) => event.type === "mission")).toBe(true);
+    expect(result.candidates.length).toBe(1);
+    expect(result.ledger.events.some((event) => event.type === "proposed")).toBe(true);
+  });
 });

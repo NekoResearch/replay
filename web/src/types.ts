@@ -1,5 +1,11 @@
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
-export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
+export type SessionStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "completed_deadline"
+  | "failed"
+  | "stopped";
 export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
 export type DiscoveryArm = "black-box" | "white-box";
 
@@ -140,7 +146,7 @@ export interface Finding {
     readonly attempts: number;
     readonly reproduced: number;
     readonly deterministic?: boolean;
-    readonly outcome: "confirmed" | "quarantined";
+    readonly outcome: "confirmed" | "unverified" | "disproved" | "rejected";
     readonly reason: string;
   };
 }
@@ -160,14 +166,17 @@ export interface RefereeReport {
     readonly candidateId: string;
     readonly title: string;
     readonly severity: FindingSeverity;
-    readonly outcome: "confirmed" | "quarantined" | "passed";
+    readonly outcome: "confirmed" | "unverified" | "disproved" | "passed" | "rejected";
     readonly attempts: number;
     readonly reproduced: number;
     readonly deterministic?: boolean;
     readonly reason: string;
   }[];
   readonly confirmedFindings: number;
-  readonly quarantinedFindings: number;
+  readonly unverifiedFindings: number;
+  readonly disprovedCandidates?: number;
+  readonly rejectedCandidates?: number;
+  readonly deadlineReached?: boolean;
   readonly detectorIssues: number;
   readonly coverageMet: boolean;
   readonly budgetExhausted: boolean;
@@ -190,6 +199,9 @@ export interface SessionArtifacts {
   readonly crossLensLinks?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
+  readonly ledger?: string | null;
+  readonly timeline?: string | null;
+  readonly missions?: string | null;
 }
 
 export interface SessionUsage {
@@ -248,6 +260,10 @@ export interface SessionRecord {
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
+  readonly timeBudgetMs?: number;
+  readonly deadlineAtMs?: number | null;
+  readonly maxTokens?: number;
+  readonly maxCostUsd?: number;
   readonly targetRoot: string | null;
   readonly targetInstance: string | null;
   readonly targetId?: string | null;
@@ -267,7 +283,7 @@ export interface SessionRecord {
   readonly verdict: SessionVerdict;
   readonly summary: string | null;
   readonly findings: readonly Finding[];
-  readonly quarantinedFindings?: readonly Finding[];
+  readonly unverifiedFindings?: readonly Finding[];
   readonly referee?: RefereeReport | null;
   readonly error: string | null;
   readonly startedAt: number;

@@ -10,7 +10,7 @@ export function statusBadgeClass(status: SessionStatus): string {
   if (status === "running" || status === "queued") {
     return BLUE;
   }
-  if (status === "completed") {
+  if (status === "completed" || status === "completed_deadline") {
     return GREEN;
   }
   if (status === "failed") {

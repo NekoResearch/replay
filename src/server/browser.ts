@@ -31,6 +31,7 @@ import {
   type RoleLoginSpec,
   type BrowserEngine,
   type BrowserObservation,
+  type BrowserStability,
   type DriverDescriptor,
   type DriverLifecycleState,
 } from "../verifier/contracts.ts";
@@ -51,6 +52,7 @@ import {
   VIEWPORT_WIDTH_MIN,
 } from "../core/limits.ts";
 import type { BrowserDetectors, HttpOracleResponse } from "../verifier/oracle.ts";
+import type { DeadlineView } from "../core/time-budget.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
 
@@ -65,14 +67,85 @@ interface SharedBrowserEntry {
   launch: Promise<Browser> | null;
 }
 const sharedBrowsers = new Map<BrowserEngine, SharedBrowserEntry>();
+const dedicatedBrowsers = new Map<string, Promise<Browser>>();
+const DEDICATED_BROWSERS_MAX = 32;
+const BROWSER_KEY_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
 const PLAYWRIGHT_BROWSERS: Readonly<Record<BrowserEngine, PlaywrightBrowserType>> = {
   chromium,
   firefox: firefoxBrowser,
   webkit: webkitBrowser,
 };
 
+async function acquireDedicatedBrowser(
+  key: string,
+  engine: BrowserEngine,
+  engineFactory?: (engine: BrowserEngine) => Promise<Browser>,
+): Promise<Browser> {
+  assert(BROWSER_KEY_PATTERN.test(key), "dedicated browser key must be valid");
+  assert(dedicatedBrowsers.size <= DEDICATED_BROWSERS_MAX, "dedicated browser map bounded");
+  const existing = dedicatedBrowsers.get(key);
+  if (existing !== undefined) {
+    const browser = await existing;
+    if (browser.isConnected()) {
+      return browser;
+    }
+    dedicatedBrowsers.delete(key);
+  }
+  if (dedicatedBrowsers.size >= DEDICATED_BROWSERS_MAX) {
+    throw new Error("dedicated verification browser limit reached");
+  }
+  const launched = engineFactory !== undefined
+    ? engineFactory(engine)
+    : requireEngineInstalled(engine).then(() =>
+      PLAYWRIGHT_BROWSERS[engine].launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      })
+    );
+  const pending = launched.then((browser) => {
+    browser.on("disconnected", () => {
+      if (dedicatedBrowsers.get(key) === pending) {
+        dedicatedBrowsers.delete(key);
+      }
+    });
+    return browser;
+  }).catch((error) => {
+    if (dedicatedBrowsers.get(key) === pending) {
+      dedicatedBrowsers.delete(key);
+    }
+    throw error;
+  });
+  dedicatedBrowsers.set(key, pending);
+  assert(dedicatedBrowsers.size <= DEDICATED_BROWSERS_MAX, "dedicated browser map bounded");
+  return pending;
+}
+
+export async function releaseDedicatedBrowser(key: string): Promise<void> {
+  assert(BROWSER_KEY_PATTERN.test(key), "dedicated browser key must be valid");
+  const pending = dedicatedBrowsers.get(key);
+  if (pending === undefined) return;
+  dedicatedBrowsers.delete(key);
+  try {
+    const browser = await pending;
+    await browser.close();
+  } catch {
+    void pending;
+  }
+  assert(!dedicatedBrowsers.has(key), "dedicated browser must be released");
+}
+
 export async function closeSharedBrowsers(): Promise<void> {
   assert(sharedBrowsers instanceof Map, "shared browser cache must exist");
+  const dedicatedEntries = [...dedicatedBrowsers.entries()];
+  dedicatedBrowsers.clear();
+  for (const [key, pending] of dedicatedEntries) {
+    try {
+      const browser = await pending;
+      await browser.close();
+    } catch {
+      void key;
+    }
+  }
   const entries = [...sharedBrowsers.values()];
   assert(entries.length <= 3, "shared browser entries bounded before close");
   sharedBrowsers.clear();
@@ -181,6 +254,8 @@ export interface BrowserOptions {
   readonly actionWaitMs?: number;
   readonly eventualConsistencyMs?: number;
   readonly isIgnoredRoute?: (route: string) => boolean;
+  readonly isolated?: boolean;
+  readonly browserKey?: string;
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
@@ -651,10 +726,16 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
   private readonly needsNetworkSymbols: boolean;
   private readonly responseRecords: NetworkResponseRecord[] = [];
+  private readonly networkPathRecords: string[] = [];
   private readonly pendingResponses = new Set<Promise<void>>();
   private readonly actionWaitMs: number;
   private readonly eventualConsistencyMs: number;
   private readonly isIgnoredRoute: ((route: string) => boolean) | null;
+  private readonly isolated: boolean;
+  private readonly browserKey: string | null;
+  private ownedBrowser: Browser | null = null;
+  private activeDeadline: DeadlineView | null = null;
+  private lastStability: BrowserStability = "settled";
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -677,6 +758,11 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       Math.max(100, options.eventualConsistencyMs ?? 5_000),
     );
     this.isIgnoredRoute = options.isIgnoredRoute ?? null;
+    this.isolated = options.isolated === true;
+    this.browserKey = options.browserKey ?? null;
+    if (this.browserKey !== null) {
+      assert(BROWSER_KEY_PATTERN.test(this.browserKey), "browser key must be valid");
+    }
     assert(Object.keys(this.symbolExtractors).length <= 128, "symbol extractors bounded");
     assert(this.faults.length <= 16, "browser fault rules must stay bounded");
     for (const rule of this.faults) {
@@ -688,6 +774,81 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     assert(this.descriptor.metadata["engine"] === this.engine, "driver engine must match option");
   }
 
+  private async launchIsolatedBrowser(): Promise<Browser> {
+    assert(this.isolated, "isolated browser launch requires isolated driver");
+    assert(this.ownedBrowser === null, "isolated browser can only launch once");
+    if (this.browserKey !== null) {
+      return acquireDedicatedBrowser(this.browserKey, this.engine, this.engineFactory);
+    }
+    if (this.engineFactory !== undefined) {
+      const browser = await this.engineFactory(this.engine);
+      this.ownedBrowser = browser;
+      return browser;
+    }
+    await requireEngineInstalled(this.engine);
+    const browser = await PLAYWRIGHT_BROWSERS[this.engine].launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+    this.ownedBrowser = browser;
+    return browser;
+  }
+
+  private assertDeadlineOpen(label: string): void {
+    assert(label.length > 0, "deadline operation needs a label");
+    if (this.activeDeadline === null) {
+      return;
+    }
+    if (this.activeDeadline.sliceMs(1, 1) <= 0) {
+      throw new Error(`${label} deadline reached`);
+    }
+  }
+
+  private boundedTimeoutMs(nominalMs: number): number {
+    assert(Number.isFinite(nominalMs) && nominalMs > 0, "timeout must be positive");
+    if (this.activeDeadline === null) {
+      return Math.trunc(nominalMs);
+    }
+    const remaining = this.activeDeadline.sliceMs(nominalMs, 1);
+    if (remaining <= 0) {
+      throw new Error("operation deadline reached");
+    }
+    return Math.max(1, Math.min(Math.trunc(nominalMs), remaining));
+  }
+
+  async cancel(): Promise<void> {
+    assert(this.lifecycle.current.length > 0, "cancel needs lifecycle state");
+    const context = this.context;
+    const browser = this.ownedBrowser;
+    this.context = null;
+    this.page = null;
+    this.ownedBrowser = null;
+    if (context !== null) {
+      try {
+        await Promise.race([
+          context.close(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      } catch {
+        void context;
+      }
+    }
+    if (browser !== null) {
+      try {
+        await Promise.race([
+          browser.close(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      } catch {
+        void browser;
+      }
+    }
+    if (this.tempVideoDir !== null) {
+      rmSync(this.tempVideoDir, { recursive: true, force: true });
+      this.tempVideoDir = null;
+    }
+  }
+
   lifecycleState(): DriverLifecycleState {
     assert(this.lifecycle !== null && typeof this.lifecycle.current === "string",
       "browser lifecycle state must exist");
@@ -695,11 +856,15 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     return this.lifecycle.current;
   }
 
-  async launch(): Promise<BrowserSnapshot> {
+  async launch(deadline?: DeadlineView): Promise<BrowserSnapshot> {
     assert(this.lifecycle.current === "created", "browser driver can launch only once");
     assert(this.descriptor.kind === "browser", "browser driver descriptor must be browser kind");
+    this.activeDeadline = deadline ?? null;
+    this.assertDeadlineOpen("browser launch");
     mkdirSync(join(this.artifactsDir, "steps"), { recursive: true });
-    const browser = await acquireSharedBrowser(this.engine, this.engineFactory);
+    const browser = this.isolated
+      ? await this.launchIsolatedBrowser()
+      : await acquireSharedBrowser(this.engine, this.engineFactory);
     if (this.recording === "full") {
       this.tempVideoDir = mkdtempSync(join(tmpdir(), "replay-agent-video-"));
       this.context = await browser.newContext({
@@ -718,7 +883,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     await this.context.route("**/*", (route) => this.handleRoute(route));
     await this.page.goto(this.targetUrl, {
       waitUntil: "domcontentloaded",
-      timeout: NAV_TIMEOUT_MS,
+      timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
     });
     await this.page.waitForTimeout(this.actionWaitMs);
     const snapshot = await this.captureSnapshot();
@@ -731,6 +896,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     assert(this.lifecycle.current === "active", "browser must be active before role login");
     assert(credentials.username.length > 0, "role login needs a username");
     assert(credentials.password.length > 0, "role login needs a password");
+    this.assertDeadlineOpen("role login");
     const page = this.requirePage();
     const resolved = new URL(spec.path, this.targetUrl);
     if (resolved.origin !== this.origin) {
@@ -987,6 +1153,20 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
     }
+    if (response.status() < 400 || response.status() >= 500) {
+      try {
+        const parsed = new URL(response.url());
+        if (parsed.origin === this.origin) {
+          const path = parsed.pathname.slice(0, 300);
+          if (path.length > 0 && !this.networkPathRecords.includes(path)) {
+            if (this.networkPathRecords.length >= 32) this.networkPathRecords.shift();
+            this.networkPathRecords.push(path);
+          }
+        }
+      } catch {
+        void response;
+      }
+    }
     if (this.needsNetworkSymbols && this.pendingResponses.size < 8) {
       const capture = this.captureResponse(response).finally(() => {
         this.pendingResponses.delete(capture);
@@ -1129,6 +1309,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       text,
       screenshot,
       snapshot,
+      stability: this.lastStability,
       durationMs: Math.round(performance.now() - startedAt),
     };
   }
@@ -1231,15 +1412,56 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     return value.length > 0 ? value : null;
   }
 
+  private async pageHasLoadingIndicator(page: Page): Promise<boolean> {
+    assert(page !== null && !page.isClosed(), "loading check needs an open page");
+    try {
+      const loading = await page.evaluate(() => {
+        const text = (document.body?.innerText || "").trim();
+        if (/^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(text)) return true;
+        return document.querySelector(
+          '[role="progressbar"], [aria-busy="true"], [aria-label*="Loading" i]',
+        ) !== null;
+      });
+      return loading === true;
+    } catch {
+      return false;
+    }
+  }
+
   private async settleAfterAction(page: Page): Promise<void> {
     assert(page !== null && !page.isClosed(), "settle needs an open page");
     assert(this.eventualConsistencyMs >= 100, "eventual consistency bound must be valid");
+    const startedAt = performance.now();
+    const settleDeadline = startedAt + this.boundedTimeoutMs(this.eventualConsistencyMs);
     try {
-      await page.waitForLoadState("domcontentloaded", { timeout: this.eventualConsistencyMs });
+      await page.waitForLoadState("domcontentloaded", {
+        timeout: this.boundedTimeoutMs(this.eventualConsistencyMs),
+      });
     } catch {
       void 0;
     }
-    await page.waitForTimeout(this.actionWaitMs);
+    let quietChecks = 0;
+    let loadingObserved = false;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      this.assertDeadlineOpen("page settle");
+      const loading = await this.pageHasLoadingIndicator(page);
+      loadingObserved = loadingObserved || loading;
+      if (loading) {
+        quietChecks = 0;
+      } else {
+        quietChecks += 1;
+        if (quietChecks >= 2) {
+          this.lastStability = "settled";
+          await page.waitForTimeout(Math.min(this.actionWaitMs, 250));
+          return;
+        }
+      }
+      if (performance.now() >= settleDeadline) {
+        break;
+      }
+      await page.waitForTimeout(Math.min(150, Math.max(50, this.actionWaitMs)));
+    }
+    this.lastStability = loadingObserved ? "never_settled" : "loading";
   }
 
   private routeForUrl(url: string): string | null {
@@ -1271,7 +1493,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       if (forward) {
         await page.goForward({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
       } else {
-        await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+        await page.goBack({
+          waitUntil: "domcontentloaded",
+          timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
+        });
       }
     } catch {
       void 0;
@@ -1288,7 +1513,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
     const element = this.lastRefs.get(target.ref);
     const label = element ? ` (${element.role} "${element.label}")` : "";
-    await target.locator.click({ timeout: CLICK_TIMEOUT_MS });
+    await target.locator.click({ timeout: this.boundedTimeoutMs(CLICK_TIMEOUT_MS) });
     await this.settleAfterAction(page);
     await this.restoreIfIgnored(page, false);
     return `Clicked [${target.ref}]${label}`;
@@ -1304,7 +1529,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.assertRouteAllowed(resolved.toString());
     await page.goto(resolved.toString(), {
       waitUntil: "domcontentloaded",
-      timeout: NAV_TIMEOUT_MS,
+      timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
     });
     await page.waitForTimeout(this.actionWaitMs);
     return `Navigated to ${resolved.toString()}`;
@@ -1323,7 +1548,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       const target = await this.resolveTarget(page, args);
       const element = this.lastRefs.get(target.ref);
       const label = element ? ` (${element.role} "${element.label}")` : "";
-      await target.locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
+      await target.locator.fill(text, { timeout: this.boundedTimeoutMs(CLICK_TIMEOUT_MS) });
       await this.settleAfterAction(page);
       await this.restoreIfIgnored(page, false);
       return `Typed into [${target.ref}]${label}: ${truncate(text, 80)}`;
@@ -1340,13 +1565,19 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     if (name === "scroll") return this.scrollPage(page, args);
     if (name === "resize") return this.resizePage(page, args);
     if (name === "back") {
-      await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.goBack({
+        waitUntil: "domcontentloaded",
+        timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
+      });
       await page.waitForTimeout(this.actionWaitMs);
       await this.restoreIfIgnored(page, true);
       return "Navigated back";
     }
     if (name === "reload") {
-      await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.reload({
+        waitUntil: "domcontentloaded",
+        timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
+      });
       await page.waitForTimeout(this.actionWaitMs);
       await this.restoreIfIgnored(page, false);
       return "Reloaded page";
@@ -1449,14 +1680,17 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     name: string,
     args: Record<string, unknown>,
     stepSeq: number,
+    deadline?: DeadlineView,
   ): Promise<BrowserToolOutcome> {
     assert(BROWSER_ACTIONS.includes(name as (typeof BROWSER_ACTIONS)[number]), "browser action");
     assertBrowserAction(name);
     assert(stepSeq >= 0, "step sequence must be non-negative");
     assert(this.lifecycle.current !== "created", "browser driver must be launched before execute");
     this.lifecycle.assertActive();
+    this.activeDeadline = deadline ?? this.activeDeadline;
     const startedAt = performance.now();
     try {
+      this.assertDeadlineOpen(`browser ${name}`);
       const summary = await this.perform(name, args);
       return this.outcome(stepSeq, summary, true, null, startedAt);
     } catch (error) {
@@ -1506,6 +1740,14 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       }
     }
     this.page = null;
+    if (this.ownedBrowser !== null) {
+      try {
+        await this.ownedBrowser.close();
+      } catch {
+        void this.ownedBrowser;
+      }
+      this.ownedBrowser = null;
+    }
     if (this.tempVideoDir !== null) {
       rmSync(this.tempVideoDir, { recursive: true, force: true });
       this.tempVideoDir = null;
@@ -1514,6 +1756,13 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     assert(this.lifecycle.current === "closed", "closed lifecycle must reach closed state");
     this.closedArtifacts = { video: artifacts.video, trace: artifacts.trace };
     return artifacts;
+  }
+
+  networkPaths(): readonly string[] {
+    assert(this.networkPathRecords.length <= 32, "network path cache bounded");
+    const paths = this.networkPathRecords.slice(0, 16);
+    assert(paths.length <= 16, "network paths bounded");
+    return paths;
   }
 
   blockedCount(): number {

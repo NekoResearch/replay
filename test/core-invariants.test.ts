@@ -1580,7 +1580,8 @@ describe("online invariant feedback and probe rendering", () => {
       id: "cand-01",
       invariantId: "contract.cart-total-matches-items",
     }], {
-      version: 1,
+      version: 2,
+      ledgerVersion: 1,
       mode: "ad-hoc",
       verdict: "failed",
       summary: "confirmed",
@@ -1596,10 +1597,13 @@ describe("online invariant feedback and probe rendering", () => {
         reason: "matched both replays",
       }],
       confirmedFindings: 1,
-      quarantinedFindings: 0,
+      unverifiedFindings: 0,
+      disprovedCandidates: 0,
+      rejectedCandidates: 0,
       detectorIssues: 0,
       coverageMet: false,
       budgetExhausted: false,
+      deadlineReached: false,
       runtimeBlocked: false,
     });
     expect(finalized[0]?.validationStatus).toBe("falsified");
@@ -1959,7 +1963,7 @@ describe("observer extraction and custom oracle integration", () => {
     })).toThrow();
   });
 
-  test("referee quarantines a black-box candidate tied to a source-derived invariant", async () => {
+  test("referee rejects a black-box candidate tied to a source-derived invariant", async () => {
     const artifactsDir = join(tempRoot, "referee-policy");
     mkdirSync(artifactsDir, { recursive: true });
     const invariant = manualInvariant({
@@ -1994,11 +1998,9 @@ describe("observer extraction and custom oracle integration", () => {
       signal: new AbortController().signal,
     });
     expect(result.findings.length).toBe(0);
-    expect(result.quarantinedFindings.length).toBe(1);
+    expect(result.unverifiedFindings.length).toBe(0);
+    expect(result.report.candidates[0]?.outcome).toBe("rejected");
     expect(result.report.candidates[0]?.reason).toContain("not admissible");
-    expect(result.quarantinedFindings[0]?.profileId).toBe("shop");
-    expect(result.quarantinedFindings[0]?.profileRevision).toBe("r3");
-    expect(result.quarantinedFindings[0]?.profileHash).toBe("b".repeat(64));
   });
 
   test("lets stored regressions pass policy when a derived invariant is absent", async () => {
@@ -2092,7 +2094,7 @@ describe("observer extraction and custom oracle integration", () => {
       budgetExhausted: false,
       signal: new AbortController().signal,
     });
-    expect(result.quarantinedFindings[0]?.oracleSignature).toContain("case-insensitive");
+    expect(result.unverifiedFindings[0]?.oracleSignature).toContain("case-insensitive");
   });
 
   test("merges crawled state graph nodes and edges into the software model", () => {

@@ -509,7 +509,7 @@ function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): 
     `  claims ${claimsPassed}/${result.claims.length} passed`,
     `  regressions ${regressionsPassed}/${result.regressions.length} passed`,
     `  findings ${result.findings.length} confirmed, ` +
-      `${result.quarantinedFindings.length} quarantined`,
+      `${result.unverifiedFindings.length} unverified`,
     `  duration ${formatMs(result.durationMs)} artifacts ${result.artifactsDir}`,
   ];
   for (const claim of result.claims) {

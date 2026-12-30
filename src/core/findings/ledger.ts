@@ -297,7 +297,10 @@ export function deriveCandidates(ledger: CandidateLedger): LedgerCandidate[] {
     }
     assert(event.type === "verification", "ledger event type must be known");
     assert(candidate.status === "verifying", "verification result needs verifying status");
-    assert(canTransitionCandidate(candidate.status, event.outcome), "verification transition legal");
+    assert(
+      canTransitionCandidate(candidate.status, event.outcome),
+      "verification transition legal",
+    );
     assertNonNegativeInt(event.attempt, "verification attempt");
     assert(event.attempt >= 1 && event.attempt <= 16, "verification attempt bounded");
     assertNonNegativeInt(event.sliceMs, "verification slice");
@@ -331,7 +334,11 @@ export function deriveCandidates(ledger: CandidateLedger): LedgerCandidate[] {
 export function proposeCandidate(
   ledger: CandidateLedger,
   input: ProposedCandidateInput,
-): { readonly ledger: CandidateLedger; readonly candidate: LedgerCandidate; readonly duplicate: boolean } {
+): {
+  readonly ledger: CandidateLedger;
+  readonly candidate: LedgerCandidate;
+  readonly duplicate: boolean;
+} {
   const candidates = deriveCandidates(ledger);
   const duplicate = findByDedupeKey(candidates, input.dedupeKey);
   const tsMs = input.createdAtMs;

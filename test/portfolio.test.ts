@@ -52,7 +52,9 @@ describe("capability discovery and mission portfolio", () => {
     const active = scheduled.missions.find((mission) => mission.id === scheduled.activeMissionId);
     expect(active?.band).toBe("functional");
     expect(portfolio.missions.map((mission) => mission.band)).not.toContain("visual");
-    expect(portfolio.missions.some((mission) => mission.title.toLowerCase().includes("create"))).toBe(true);
+    expect(portfolio.missions.some((mission) =>
+      mission.title.toLowerCase().includes("create")
+    )).toBe(true);
   });
 
   test("discovers post-login capabilities without benchmark names", () => {

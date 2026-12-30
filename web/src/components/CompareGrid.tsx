@@ -18,7 +18,8 @@ import {
 import type { SessionDetail, SessionEvent, SessionRecord } from "@/types";
 
 function isTerminal(status: SessionRecord["status"]): boolean {
-  return status === "completed" || status === "failed" || status === "stopped";
+  return status === "completed" || status === "completed_deadline" ||
+    status === "failed" || status === "stopped";
 }
 
 function lastScreenshot(events: readonly SessionEvent[]): string | null {

@@ -12,7 +12,11 @@ import {
   rejectCandidate,
 } from "../src/core/findings/ledger.ts";
 
-function proposed(id: string, title: string, severity: "blocker" | "major" | "minor" | "note" = "major") {
+function proposed(
+  id: string,
+  title: string,
+  severity: "blocker" | "major" | "minor" | "note" = "major",
+) {
   return {
     id,
     area: "records",

@@ -4,6 +4,7 @@ export interface RunOptions {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -12,6 +13,7 @@ export interface RunResult {
   readonly stderr: string;
   readonly durationMs: number;
   readonly timedOut: boolean;
+  readonly aborted?: boolean;
 }
 
 const CAPTURE_CHAR_LIMIT = 1_000_000;
@@ -87,23 +89,35 @@ export async function runCapture(cmd: readonly string[], options: RunOptions): P
     stderr: "pipe",
   });
   let timedOut = false;
+  let aborted = false;
   const timer = setTimeout(() => {
     timedOut = true;
     killProcessTree(proc);
   }, options.timeoutMs);
+  const onAbort = (): void => {
+    aborted = true;
+    killProcessTree(proc);
+  };
+  if (options.signal?.aborted === true) {
+    onAbort();
+  } else {
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  }
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
   clearTimeout(timer);
+  options.signal?.removeEventListener("abort", onAbort);
   assert(code === 0 || code > 0, "exit code must be non-negative");
   return {
-    code: timedOut ? 124 : code,
+    code: timedOut || aborted ? 124 : code,
     stdout: clampOutput(stdout),
     stderr: clampOutput(stderr),
     durationMs: performance.now() - startedAt,
     timedOut,
+    ...(aborted ? { aborted: true } : {}),
   };
 }
 
@@ -127,12 +141,21 @@ export async function runInherit(
     timedOut = true;
     killProcessTree(proc);
   }, options.timeoutMs);
+  const onAbort = (): void => {
+    killProcessTree(proc);
+  };
+  if (options.signal?.aborted === true) {
+    onAbort();
+  } else {
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  }
   if (stream === "stderr") {
     assert(proc.stdout !== undefined, "piped stdout expected");
     await forwardToStderr(proc.stdout);
   }
   const code = await proc.exited;
   clearTimeout(timer);
+  options.signal?.removeEventListener("abort", onAbort);
   return {
     code: timedOut ? 124 : code,
     stdout: "",

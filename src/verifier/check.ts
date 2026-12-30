@@ -115,7 +115,7 @@ export interface CheckResult {
   readonly claims: readonly ClaimOutcome[];
   readonly regressions: readonly CandidateOutcome[];
   readonly findings: readonly Finding[];
-  readonly quarantinedFindings: readonly Finding[];
+  readonly unverifiedFindings: readonly Finding[];
   readonly referee: RefereeReport;
   readonly artifactsDir: string;
   readonly artifacts: CheckArtifacts;
@@ -734,7 +734,7 @@ function finalizeCheck(
     plan,
     referee: referee.report,
     findings: referee.findings,
-    quarantinedFindings: referee.quarantinedFindings,
+    unverifiedFindings: referee.unverifiedFindings,
     scenario: "scenario.json",
   }, null, 2)}\n`;
   writeArtifact(join(input.artifactsDir, "report.json"), reportText);
@@ -770,7 +770,7 @@ function finalizeCheck(
     claims: referee.report.claims,
     regressions,
     findings: referee.findings,
-    quarantinedFindings: referee.quarantinedFindings,
+    unverifiedFindings: referee.unverifiedFindings,
     referee: referee.report,
     artifactsDir: input.artifactsDir,
     artifacts: {

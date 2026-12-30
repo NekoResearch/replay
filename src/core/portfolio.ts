@@ -474,7 +474,8 @@ function missionTemplateForCapability(
       ...base,
       band: "functional",
       title: "Complete authentication and verify authenticated surface",
-      objective: "Sign in with provided credentials, confirm the entry route settles, and record new routes.",
+      objective: "Sign in with provided credentials, confirm the entry route settles, and " +
+        "record new routes.",
       setup: ["load entry URL", "fill credential fields", "submit login"],
       cleanup: ["sign out or reset session when available"],
       expectedSeconds: 45,
@@ -487,7 +488,8 @@ function missionTemplateForCapability(
       ...base,
       band: "functional",
       title: `Exercise ${capability.name.toLowerCase()} end to end`,
-      objective: "Drive the complete create/update/delete or submit workflow including validation, reload and persistence.",
+      objective: "Drive the complete create/update/delete or submit workflow including " +
+        "validation, reload and persistence.",
       setup: ["reach the primary entity view", "prepare valid and invalid input samples"],
       cleanup: ["restore edited or created records when practical"],
       expectedSeconds: 150,
@@ -500,7 +502,8 @@ function missionTemplateForCapability(
       ...base,
       band: "data",
       title: "Exercise search, filtering, sorting and pagination",
-      objective: "Apply filters and sorts, compare result counts and rows, test empty results and pagination persistence.",
+      objective: "Apply filters and sorts, compare result counts and rows, test empty results " +
+        "and pagination persistence.",
       setup: ["open list or query surface", "ensure records exist"],
       cleanup: ["clear filters and restore default view"],
       expectedSeconds: 120,
@@ -513,7 +516,8 @@ function missionTemplateForCapability(
       ...base,
       band: "data",
       title: "Create and persist a schema or field change",
-      objective: "Create or edit an object/field, save it, reload and verify the change persists and validates.",
+      objective: "Create or edit an object/field, save it, reload and verify it persists " +
+        "and validates.",
       setup: ["open schema or settings surface", "record existing schema state"],
       cleanup: ["remove created test schema objects"],
       expectedSeconds: 150,
@@ -526,7 +530,8 @@ function missionTemplateForCapability(
       ...base,
       band: "functional",
       title: "Exercise workflow builder defaults and execution",
-      objective: "Create a workflow, inspect defaults, validate steps, run it and verify persistence.",
+      objective: "Create a workflow, inspect defaults, validate steps, run it and verify " +
+        "persistence.",
       setup: ["open workflow surface", "prepare required trigger and step inputs"],
       cleanup: ["delete or disable test workflow"],
       expectedSeconds: 150,
@@ -539,7 +544,8 @@ function missionTemplateForCapability(
       ...base,
       band: "data",
       title: "Verify dashboard metrics and filters",
-      objective: "Open dashboards, refresh data, apply filters and verify charts and counts match underlying data.",
+      objective: "Open dashboards, refresh data, apply filters and verify charts and counts " +
+        "match underlying data.",
       setup: ["open dashboard surface", "record baseline counts"],
       cleanup: ["clear filters"],
       expectedSeconds: 100,
@@ -552,7 +558,8 @@ function missionTemplateForCapability(
       ...base,
       band: "functional",
       title: "Exercise settings update and reload persistence",
-      objective: "Change a setting, save, reload and verify persistence plus validation and reset behavior.",
+      objective: "Change a setting, save, reload and verify persistence plus validation " +
+        "and reset behavior.",
       setup: ["open settings surface"],
       cleanup: ["restore original setting value"],
       expectedSeconds: 90,
@@ -577,7 +584,8 @@ function missionTemplateForCapability(
       ...base,
       band: "error",
       title: "Verify form validation and submission edge cases",
-      objective: "Submit empty, invalid, boundary and valid inputs and verify stable error handling.",
+      objective: "Submit empty, invalid, boundary and valid inputs and verify stable " +
+        "error handling.",
       setup: ["open form surface"],
       cleanup: ["restore form state"],
       expectedSeconds: 90,
@@ -590,7 +598,8 @@ function missionTemplateForCapability(
       ...base,
       band: "visual",
       title: "Check responsive layout after functional flows are stable",
-      objective: "Check configured viewport presets on stable states without repeating identical snapshots.",
+      objective: "Check configured viewport presets on stable states without repeating " +
+        "identical snapshots.",
       setup: ["reach stable functional state"],
       cleanup: ["restore default viewport"],
       expectedSeconds: 60,
@@ -603,7 +612,8 @@ function missionTemplateForCapability(
       ...base,
       band: "data",
       title: "Compare UI behavior with observable API responses",
-      objective: "Inspect network or HTTP responses for failed saves, schema mismatches and persistence gaps.",
+      objective: "Inspect network or HTTP responses for failed saves, schema mismatches " +
+        "and persistence gaps.",
       setup: ["reproduce a workflow while observing API responses"],
       cleanup: ["clear unrelated test data"],
       expectedSeconds: 100,
@@ -754,7 +764,12 @@ export function selectNextMission(
       ? { ...mission, status: "active" as const, startedAtMs: nowMs }
       : mission
   );
-  const next: MissionPlannerState = { ...state, missions, activeMissionId: chosen.id, updatedAtMs: nowMs };
+  const next: MissionPlannerState = {
+    ...state,
+    missions,
+    activeMissionId: chosen.id,
+    updatedAtMs: nowMs,
+  };
   assert(next.activeMissionId === chosen.id, "selected mission must become active");
   return next;
 }
@@ -781,7 +796,8 @@ export function completeActiveMission(
     : outcome === "skipped"
       ? "skipped"
       : "blocked";
-  const yieldScore = Math.max(0, Math.round(details.yieldScore ?? (outcome === "completed" ? 1 : 0)));
+  const defaultYield = outcome === "completed" ? 1 : 0;
+  const yieldScore = Math.max(0, Math.round(details.yieldScore ?? defaultYield));
   const noYield = yieldScore <= 0 || outcome === "no_yield";
   const completedCapabilityIds = outcome === "completed"
     ? [...new Set([...state.completedCapabilityIds, active.capabilityId])].slice(
@@ -832,7 +848,12 @@ export function recordPlannerTurn(
   }
   const blocked = state.missions.map((mission) =>
     mission.id === active.id
-      ? { ...mission, status: "blocked" as const, finishedAtMs: nowMs, stallCount: mission.stallCount + 1 }
+      ? {
+        ...mission,
+        status: "blocked" as const,
+        finishedAtMs: nowMs,
+        stallCount: mission.stallCount + 1,
+      }
       : mission
   );
   return {
@@ -907,7 +928,7 @@ export function missionPromptLines(state: MissionPlannerState): string[] {
     `- Objective: ${active.objective}`,
     `- Suggested steps: ${active.steps.slice(0, 5).join("; ")}`,
     `- Cleanup: ${active.cleanup.slice(0, 2).join("; ")}`,
-    "- Call complete_mission when the mission is done, blocked, or after repeated no-progress turns.",
+    "- Call complete_mission when the mission is done, blocked, or stalled for several turns.",
   ];
   assert(lines.length >= 4 && lines.length <= 6, "mission prompt lines bounded");
   assert(lines.every((line) => line.length <= 500), "mission prompt lines bounded length");
@@ -926,7 +947,13 @@ export function portfolioCoverage(state: MissionPlannerState): {
   const blocked = state.missions.filter((mission) => mission.status === "blocked").length;
   const pending = state.missions.filter((mission) => mission.status === "pending").length;
   const total = state.missions.length;
-  const result = { total, done, blocked, pending, capabilitiesCovered: state.completedCapabilityIds.length };
+  const result = {
+    total,
+    done,
+    blocked,
+    pending,
+    capabilitiesCovered: state.completedCapabilityIds.length,
+  };
   assert(result.done + result.blocked + result.pending <= total, "mission statuses partition");
   return result;
 }

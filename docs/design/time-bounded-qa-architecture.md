@@ -1,8 +1,8 @@
 # Time-bounded QA agent architecture
 
-Status: proposed design. This document redesigns Replay's execution,
-verification and benchmark architecture from first principles after the local
-QA Bench analysis.
+Status: implemented. This document redesigns Replay's execution, verification
+and benchmark architecture from first principles after the local QA Bench
+analysis. The implementation map is in section 9.
 
 ## 1. Why this redesign is needed
 
@@ -663,3 +663,41 @@ too high, reserve grows up to 35%T and exploration shrinks predictably.
 - Unresolved decisions are tracked as implementation tickets with measurable
   acceptance criteria, not left implicit in prose.
 
+## 9. Implementation map
+
+- `src/core/time-budget.ts`: session schedule math, deadline views, fair
+  verification slices and the `SessionTimeLedger` no-double-spend ledger.
+- `src/core/findings/ledger.ts`: append-only candidate ledger, status
+  transitions, duplicate occurrence counts, deadline flushing and bounded
+  confirmed-first reporting projections.
+- `src/core/portfolio.ts`: generic capability discovery, capability taxonomy,
+  priority-band mission templates, prerequisite scheduling, stall handling and
+  portfolio coverage.
+- `src/server/agent.ts`: wall-clock exploration loop, candidate-specific replay
+  anchors and trace hashes, v2 checkpoints with deadline and ledger migration,
+  token/cost safety caps, replayable macros, mission tools, compact evidence
+  separation and stability notices.
+- `src/server/manager.ts`: execution-start clock, per-session and group budget
+  allocation, explorer shutdown before verification, target lease handoff,
+  ledger/timeline/mission artifacts, `completed_deadline` results and failure
+  classification.
+- `src/server/browser.ts`, `src/verifier/contracts.ts` and
+  `src/verifier/browser-lock.ts`: deadline-capped browser/shell calls,
+  out-of-band cancellation, dedicated verification browser contexts, stability
+  detection with never-settled reporting and bounded network path observation.
+- `src/verifier/referee.ts`, `src/verifier/target-lease.ts` and
+  `src/verifier/findings.ts`: triage-only evidence checks, fair per-candidate
+  slices, abortable reset and replay, explorer-attached guard, explicit
+  sequential target leases, unverified/disproved/rejected outcomes and
+  candidate replay windows beyond 160 steps.
+- `src/manifest.ts`, `src/target.ts` and `src/errors.ts`: platform policy and
+  per-service compose overrides, platform preflight, typed failure taxonomy,
+  bounded transient retries with runtime receipts and abortable reset
+  propagation.
+- `src/server/store.ts`, `src/server/types.ts`, `src/web-cli.ts`, `web/`:
+  JSONL ledger persistence, v2 artifact and report schemas,
+  `completed_deadline` status, time-budget request/CLI flags, timeline/ledger
+  links and unverified candidate presentation.
+- `qa-bench-local/src/local/run-replay.ts`: wall-clock session budgets,
+  platform environment, `completed_deadline` inclusion, ledger-backed
+  confirmed/unverified reporting, infra-failure exclusion and retry receipts.

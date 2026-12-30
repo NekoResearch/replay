@@ -22,7 +22,7 @@ const SERVER_IDLE_TIMEOUT_SECONDS = 255;
 const DEFAULT_PORT = 4174;
 const DEFAULT_HOST = "127.0.0.1";
 const SSE_HEARTBEAT_MS = 15_000;
-const TERMINAL_STATUSES = new Set(["completed", "failed", "stopped"]);
+const TERMINAL_STATUSES = new Set(["completed", "completed_deadline", "failed", "stopped"]);
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

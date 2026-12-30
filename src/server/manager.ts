@@ -1,7 +1,20 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
+import { classifyRuntimeFailure } from "../errors.ts";
 import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
+import { portfolioCoverage } from "../core/portfolio.ts";
+import {
+  DEFAULT_SESSION_TIME_BUDGET_MS,
+  MAX_SESSION_TIME_BUDGET_MS,
+  MIN_SESSION_TIME_BUDGET_MS,
+  SessionTimeLedger,
+  buildSessionSchedule,
+  createDeadlineView,
+  type SessionSchedule,
+} from "../core/time-budget.ts";
+import { SequentialVerificationTargetProvider,
+  type VerificationTargetLease } from "../verifier/target-lease.ts";
 import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
@@ -137,8 +150,11 @@ const MAX_INSTRUCTION_CHARS = 4_000;
 const MAX_URL_CHARS = 2_000;
 const MAX_TARGET_ROOT_CHARS = 500;
 const MAX_MODEL_CHARS = 200;
-const MAX_STEPS_DEFAULT = 40;
 const MAX_STEPS_LIMIT = BROWSER_ACTIONS_MAX;
+const MAX_TOKENS_LIMIT = 50_000_000;
+const MAX_COST_USD_LIMIT = 1_000;
+const MAX_TOKENS_DEFAULT = 20_000_000;
+const MAX_COST_USD_DEFAULT = 250;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
@@ -190,12 +206,17 @@ interface RunState {
   verdict: SessionVerdict;
   summary: string | null;
   findings: readonly Finding[];
-  quarantinedFindings: readonly Finding[];
+  unverifiedFindings: readonly Finding[];
   referee: RefereeReport | null;
   error: string | null;
+  failureKind: string | null;
   stepCount: number;
   artifacts: SessionRecord["artifacts"];
   usage: SessionUsage;
+  deadlineReached: boolean;
+  tokenBudgetExhausted: boolean;
+  schedule: SessionSchedule | null;
+  timeLedger: SessionTimeLedger | null;
 }
 
 function emptyUsage(): SessionUsage {
@@ -261,6 +282,9 @@ interface NormalizedStart {
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
+  readonly timeBudgetMs: number;
+  readonly maxTokens: number;
+  readonly maxCostUsd: number;
   readonly targetRoot: string | null;
   readonly targetInstance: string | null;
   readonly requestedDirections: number | null;
@@ -359,14 +383,64 @@ function normalizeInputUrl(
 
 function normalizeMaxSteps(raw: Partial<StartSessionRequest>): number {
   const rawSteps = raw.maxSteps;
-  if (rawSteps === undefined) {
-    return MAX_STEPS_DEFAULT;
+  if (rawSteps === undefined || rawSteps === null) {
+    return MAX_STEPS_LIMIT;
   }
   if (!Number.isInteger(rawSteps) || rawSteps < 1 || rawSteps > MAX_STEPS_LIMIT) {
     throw new SessionInputError(`maxSteps must be an integer in [1, ${MAX_STEPS_LIMIT}]`);
   }
   assert(rawSteps >= 1 && rawSteps <= MAX_STEPS_LIMIT, "maxSteps must stay bounded");
   return rawSteps;
+}
+
+function normalizeTimeBudgetMs(raw: Partial<StartSessionRequest>): number {
+  const value = raw.timeBudgetMs;
+  if (value === undefined || value === null) {
+    return DEFAULT_SESSION_TIME_BUDGET_MS;
+  }
+  if (
+    !Number.isInteger(value) ||
+    value < MIN_SESSION_TIME_BUDGET_MS ||
+    value > MAX_SESSION_TIME_BUDGET_MS
+  ) {
+    throw new SessionInputError(
+      `timeBudgetMs must be an integer in [${MIN_SESSION_TIME_BUDGET_MS}, ` +
+        `${MAX_SESSION_TIME_BUDGET_MS}]`,
+    );
+  }
+  assert(value >= MIN_SESSION_TIME_BUDGET_MS && value <= MAX_SESSION_TIME_BUDGET_MS,
+    "timeBudgetMs must stay bounded");
+  return value;
+}
+
+function normalizeMaxTokens(raw: Partial<StartSessionRequest>): number {
+  const value = raw.maxTokens;
+  if (value === undefined || value === null) return MAX_TOKENS_DEFAULT;
+  if (!Number.isInteger(value) || value < 1_000 || value > MAX_TOKENS_LIMIT) {
+    throw new SessionInputError(`maxTokens must be an integer in [1000, ${MAX_TOKENS_LIMIT}]`);
+  }
+  assert(value >= 1_000 && value <= MAX_TOKENS_LIMIT, "maxTokens bounded");
+  return value;
+}
+
+function normalizeMaxCostUsd(raw: Partial<StartSessionRequest>): number {
+  const value = raw.maxCostUsd;
+  if (value === undefined || value === null) return MAX_COST_USD_DEFAULT;
+  if (!Number.isFinite(value) || value <= 0 || value > MAX_COST_USD_LIMIT) {
+    throw new SessionInputError(`maxCostUsd must be a number in (0, ${MAX_COST_USD_LIMIT}]`);
+  }
+  assert(value > 0 && value <= MAX_COST_USD_LIMIT, "maxCostUsd bounded");
+  return value;
+}
+
+function verificationAttemptCostMs(): number {
+  const raw = process.env["REPLAY_VERIFY_ATTEMPT_COST_MS"];
+  assert(raw === undefined || raw.length >= 0, "verification attempt cost env string");
+  if (raw === undefined || raw.length === 0) return 30_000;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 600_000) return 30_000;
+  assert(value >= 0 && value <= 600_000, "verification attempt cost bounded");
+  return Math.trunc(value);
 }
 
 function normalizeBindingTarget(
@@ -480,6 +554,9 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
   }
   const targetUrl = normalizeInputUrl(raw, target, verification);
   const maxSteps = normalizeMaxSteps(raw);
+  const timeBudgetMs = normalizeTimeBudgetMs(raw);
+  const maxTokens = normalizeMaxTokens(raw);
+  const maxCostUsd = normalizeMaxCostUsd(raw);
   const { targetRoot, targetInstance } = normalizeBindingTarget(raw, target, verification);
   const { requestedDirections, recording } = normalizeExecution(raw);
   let invariantProfileOverride: Record<string, unknown> | null;
@@ -498,6 +575,9 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
     instruction,
     targetUrl,
     maxSteps,
+    timeBudgetMs,
+    maxTokens,
+    maxCostUsd,
     targetRoot,
     targetInstance,
     requestedDirections,
@@ -740,6 +820,9 @@ function emptyQueuedArtifacts(): SessionRecord["artifacts"] {
     crossLensLinks: null,
     playwrightExport: null,
     pytestExport: null,
+    ledger: null,
+    timeline: null,
+    missions: null,
   };
   assert(artifacts.model === null, "queued artifacts must be empty");
   return artifacts;
@@ -961,6 +1044,12 @@ function createQueuedRecords(
   assert(plan.directions.length <= MAX_DIRECTIONS, "plan directions bounded");
   assert(startedAt > 0, "session start timestamp must be positive");
   const sessions: SessionRecord[] = [];
+  const directionCount = plan.directions.length;
+  const perSessionBudgetMs = Math.max(
+    MIN_SESSION_TIME_BUDGET_MS,
+    Math.floor(input.timeBudgetMs / directionCount),
+  );
+  assert(perSessionBudgetMs >= MIN_SESSION_TIME_BUDGET_MS, "direction time budget bounded");
   for (const direction of plan.directions) {
     const id = newSessionId();
     const record: SessionRecord = {
@@ -969,6 +1058,10 @@ function createQueuedRecords(
       instruction: branchInstruction(input.instruction, direction, plan.directions.length),
       targetUrl: input.targetUrl,
       maxSteps: Math.min(input.maxSteps, direction.budget.browserActions),
+      timeBudgetMs: perSessionBudgetMs,
+      deadlineAtMs: null,
+      maxTokens: input.maxTokens,
+      maxCostUsd: input.maxCostUsd,
       targetRoot: input.targetRoot,
       targetInstance: input.targetInstance,
       targetId: input.targetId,
@@ -1077,7 +1170,8 @@ function writeCrossLensArtifact(
 
 function isTerminalStatus(status: SessionStatus): boolean {
   assert(status.length > 0, "session status must exist");
-  return status === "completed" || status === "failed" || status === "stopped";
+  return status === "completed" || status === "completed_deadline" ||
+    status === "failed" || status === "stopped";
 }
 
 function persistConfirmedRegressions(
@@ -1841,9 +1935,10 @@ export class SessionManager {
       verdict: state.verdict,
       summary: state.summary,
       findings: state.findings,
-      quarantinedFindings: state.quarantinedFindings,
+      unverifiedFindings: state.unverifiedFindings,
       referee: state.referee,
       error: state.error,
+      failureKind: state.failureKind,
       finishedAt,
       durationMs,
       stepCount: state.stepCount,
@@ -1979,9 +2074,10 @@ export class SessionManager {
       verdict: "unknown",
       summary: null,
       findings: [],
-      quarantinedFindings: [],
+      unverifiedFindings: [],
       referee: null,
       error: null,
+      failureKind: null,
       stepCount: 0,
       artifacts: {
         video: null,
@@ -1996,6 +2092,10 @@ export class SessionManager {
         pytestExport: null,
       },
       usage: emptyUsage(),
+      deadlineReached: false,
+      tokenBudgetExhausted: false,
+      schedule: null,
+      timeLedger: null,
     };
     const existing = this.store.readEvents(id);
     const lastSeq = existing[existing.length - 1]?.seq ?? -1;
@@ -2130,6 +2230,33 @@ export class SessionManager {
       });
       const discoveryEnabled = discoveryRedesignEnabled() &&
         (profile === null || profile.claims.length === 0);
+      const executionStartedAt = Date.now();
+      const timeBudgetMs = record.timeBudgetMs ?? DEFAULT_SESSION_TIME_BUDGET_MS;
+      const schedule = buildSessionSchedule({
+        startedAtMs: executionStartedAt,
+        totalMs: timeBudgetMs,
+        pendingCandidates: 0,
+        measuredAttemptCostMs: verificationAttemptCostMs(),
+      });
+      state.schedule = schedule;
+      state.timeLedger = new SessionTimeLedger(schedule);
+      record = {
+        ...record,
+        startedAt: executionStartedAt,
+        timeBudgetMs,
+        deadlineAtMs: schedule.internalDeadlineAtMs,
+      };
+      this.store.writeMeta({ ...record, status: "running" });
+      emit("time_budget", {
+        timeBudgetMs,
+        finalizeMs: schedule.finalizeMs,
+        verifyReserveMs: schedule.verifyReserveMs,
+        exploreMs: schedule.exploreMs,
+        deadlineAtMs: schedule.deadlineAtMs,
+        exploreDeadlineAtMs: schedule.exploreDeadlineAtMs,
+        internalDeadlineAtMs: schedule.internalDeadlineAtMs,
+        externalDeadlineAtMs: schedule.externalDeadlineAtMs,
+      });
       const result = await runAgent({
         sessionId: id,
         instruction: record.instruction,
@@ -2138,6 +2265,12 @@ export class SessionManager {
         targetDescription: record.targetDescription ?? null,
         source: record.source ?? null,
         maxSteps: record.maxSteps,
+        timeBudgetMs,
+        maxTokens: record.maxTokens,
+        maxCostUsd: record.maxCostUsd,
+        schedule,
+        requiredClaims: direction.claimIds,
+        regressionCount: selectedRegressions.length,
         model: record.model,
         signal: controller.signal,
         browser,
@@ -2155,10 +2288,16 @@ export class SessionManager {
         direction,
         state: {
           load: () => this.store.readAgentState(id),
-          save: (checkpoint: AgentCheckpoint) => this.store.writeAgentState(id, checkpoint),
+          save: (checkpoint: AgentCheckpoint) => {
+            this.store.writeAgentState(id, checkpoint);
+            this.store.writeLedger(id, checkpoint.ledger.events);
+          },
         },
         onEvent: agentEvent,
       });
+      state.deadlineReached = result.deadlineReached;
+      state.tokenBudgetExhausted = result.tokenBudgetExhausted;
+
       const finalInvariantContext: SessionInvariantContext = {
         ...invariantContext,
         model: modelWithStateGraph(invariantContext.model, result.stateGraph),
@@ -2192,9 +2331,39 @@ export class SessionManager {
         overflow: result.stateGraph.overflow,
       });
       const detectors = browser.detectors();
+      const closedBrowser = await this.closeBrowser(browser);
+      const browserClosed = closedBrowser.error === null;
+      state.artifacts = { ...state.artifacts, ...closedBrowser.artifacts };
+      if (!browserClosed && state.error === null) {
+        state.error = `browser close before verification failed: ${closedBrowser.error}`;
+      }
+      browser = null;
+      if (shell !== null) {
+        try {
+          await shell.close();
+        } catch {
+          state.error = state.error ?? "shell close before verification failed";
+        }
+        shell = null;
+      }
       const target = record.targetRoot !== null && record.targetInstance !== null
         ? { root: record.targetRoot, instance: record.targetInstance }
         : null;
+      const verifyDeadline = state.schedule === null
+        ? createDeadlineView({ nowMs: () => Date.now() }, Date.now() + 300_000)
+        : createDeadlineView({ nowMs: () => Date.now() }, state.schedule.internalDeadlineAtMs);
+      let verifyLease: VerificationTargetLease | null = null;
+      if (target !== null && browserClosed) {
+        const provider = new SequentialVerificationTargetProvider(
+          readManifest(targetPaths(target.root)),
+          target.instance,
+          async () => undefined,
+        );
+        verifyLease = await provider.acquireLease("referee-candidates", {
+          explorerAttached: false,
+          signal: controller.signal,
+        });
+      }
       const verified = (record.verification?.kind !== undefined &&
         record.verification.kind !== "explore") ||
         (profile !== null && profile.claims.length > 0);
@@ -2228,6 +2397,7 @@ export class SessionManager {
         }
       }
       let referee: Awaited<ReturnType<typeof runReferee>>;
+      const refereeStartedAt = Date.now();
       const baseProbeForRun = baseProbe;
       try {
         referee = await runReferee({
@@ -2262,7 +2432,11 @@ export class SessionManager {
           shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
           faultPlan: record.verification?.driverConfig.faults.plan ?? null,
           proxyUrl: proxy?.entryUrl ?? null,
-          timeoutMs: Math.min(1_800_000, Math.max(300_000, record.maxSteps * 5_000)),
+          deadline: verifyDeadline,
+          ledger: result.ledger,
+          explorerAttached: !browserClosed,
+          targetLease: verifyLease,
+          attemptCapMs: 90_000,
           shrink: invariantBinding.config.explorationPolicy.shrink,
           reproductionRetries: verified
             ? invariantBinding.config.explorationPolicy.retry
@@ -2270,6 +2444,9 @@ export class SessionManager {
           signal: controller.signal,
         });
       } finally {
+        if (verifyLease !== null) {
+          await verifyLease.release();
+        }
         if (modeProbe !== null) {
           await modeProbe.close();
         }
@@ -2287,8 +2464,21 @@ export class SessionManager {
         nowMs: Date.now(),
       });
       state.findings = reviewed.findings;
-      state.quarantinedFindings = referee.quarantinedFindings;
+      state.unverifiedFindings = referee.unverifiedFindings;
       state.referee = referee.report;
+      if (state.timeLedger !== null && state.schedule !== null) {
+        const elapsedBeforeReferee = Math.max(0, refereeStartedAt - executionStartedAt);
+        const explorationUsed = Math.min(elapsedBeforeReferee, state.schedule.exploreMs);
+        const verificationUsed = Math.max(0, elapsedBeforeReferee - explorationUsed);
+        state.timeLedger.spendExploration(explorationUsed);
+        if (verificationUsed > 0) {
+          const boundedVerify = Math.min(
+            verificationUsed,
+            state.timeLedger.verificationRemainingMs(),
+          );
+          state.timeLedger.spendVerification(boundedVerify);
+        }
+      }
       if (reviewed.waived > 0) {
         emit("findings_waived", { count: reviewed.waived });
       }
@@ -2367,13 +2557,58 @@ export class SessionManager {
           state.error = state.error ?? `regression export failed: ${messageOf(caught)}`;
         }
       }
-      const reportText = `${JSON.stringify({
+      const ledgerText = `${JSON.stringify({
         version: 1,
+        sessionId: id,
+        ledger: referee.ledger,
+        report: referee.report,
+      }, null, 2)}\n`;
+      assert(ledgerText.length <= MAX_REPORT_ARTIFACT_CHARS, "ledger artifact must stay bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "ledger.json"), ledgerText);
+      const missionsText = `${JSON.stringify({
+        version: 1,
+        sessionId: id,
+        portfolio: result.portfolio,
+        coverage: result.portfolio === null ? null : portfolioCoverage(result.portfolio),
+      }, null, 2)}\n`;
+      assert(missionsText.length <= MAX_REPORT_ARTIFACT_CHARS, "missions artifact bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "missions.json"), missionsText);
+      const timelineText = `${JSON.stringify({
+        version: 1,
+        sessionId: id,
+        timeBudgetMs: state.schedule?.totalMs ?? record.timeBudgetMs ?? null,
+        deadlineAtMs: state.schedule?.deadlineAtMs ?? record.deadlineAtMs ?? null,
+        exploreDeadlineAtMs: state.schedule?.exploreDeadlineAtMs ?? null,
+        internalDeadlineAtMs: state.schedule?.internalDeadlineAtMs ?? null,
+        externalDeadlineAtMs: state.schedule?.externalDeadlineAtMs ?? null,
+        verificationReserveMs: state.schedule?.verifyReserveMs ?? null,
+        startedAtMs: record.startedAt,
+        deadlineReached: state.deadlineReached,
+        tokenBudgetExhausted: state.tokenBudgetExhausted,
+        usage: state.usage,
+        steps: state.stepCount,
+        verificationLedger: referee.ledger.events.length,
+        timeLedger: state.timeLedger?.snapshot() ?? null,
+        explorerAttachedDuringVerification: !browserClosed,
+      }, null, 2)}\n`;
+      assert(timelineText.length <= MAX_REPORT_ARTIFACT_CHARS, "timeline artifact bounded");
+      writeFileSync(join(this.store.artifactsDir(id), "timeline.json"), timelineText);
+      state.artifacts = {
+        ...state.artifacts,
+        ledger: "ledger.json",
+        missions: "missions.json",
+        timeline: "timeline.json",
+      };
+      const reportText = `${JSON.stringify({
+        version: 2,
         sessionId: id,
         plan: sessionPlan,
         referee: referee.report,
         findings: state.findings,
-        quarantinedFindings: referee.quarantinedFindings,
+        unverifiedFindings: referee.unverifiedFindings,
+        ledger: referee.ledger,
+        deadlineReached: state.deadlineReached,
+        tokenBudgetExhausted: state.tokenBudgetExhausted,
         scenario: "scenario.json",
       }, null, 2)}\n`;
       assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
@@ -2412,6 +2647,12 @@ export class SessionManager {
         profile: profileStamp(invariantBinding),
         invariantCoverage,
         invariantGaps,
+        timeBudget: {
+          schedule: state.schedule,
+          deadlineReached: state.deadlineReached,
+          tokenBudgetExhausted: state.tokenBudgetExhausted,
+        },
+        portfolio: result.portfolio === null ? null : portfolioCoverage(result.portfolio),
       };
       emit("invariant_coverage", {
         covered: invariantCoverage.coveredCount,
@@ -2427,12 +2668,17 @@ export class SessionManager {
         report: "report.json",
         coverage: "coverage.json",
       };
+      if (state.status === "completed") {
+        state.status = state.deadlineReached || state.tokenBudgetExhausted
+          ? "completed_deadline"
+          : "completed";
+      }
       emit("referee", { report: referee.report, summary: referee.summary });
       emit("result", {
         status: state.verdict,
         summary: state.summary,
         findings: state.findings,
-        quarantinedFindings: state.quarantinedFindings,
+        unverifiedFindings: state.unverifiedFindings,
         referee: state.referee,
       });
     } catch (caught) {
@@ -2443,7 +2689,8 @@ export class SessionManager {
         state.status = "failed";
         state.verdict = "blocked";
         state.error = messageOf(caught);
-        emit("error", { message: state.error });
+        state.failureKind = classifyRuntimeFailure(caught);
+        emit("error", { message: state.error, failureKind: state.failureKind });
       }
     } finally {
       await this.finalizeRun(id, record, emit, state, browser, shell, lease, proxy);

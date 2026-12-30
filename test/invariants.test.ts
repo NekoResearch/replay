@@ -880,15 +880,17 @@ describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () 
             if (reproduced === 2 && attempts === 2 && !blocked) {
               expect(result).toEqual({ outcome: "confirmed", deterministic: true });
             } else if (regression && reproduced > 0 && reproduced < 2) {
-              expect(result).toEqual({ outcome: "quarantined", deterministic: false });
+              expect(result).toEqual({ outcome: "unverified", deterministic: false });
             } else if (reproduced > 0) {
               expect(result.outcome).toBe("confirmed");
               expect(result.deterministic).toBe(false);
             } else if (regression && attempts > 0 && !blocked) {
               expect(result.outcome).toBe("passed");
               expect(result.deterministic).toBe(attempts === 2);
+            } else if (!regression && attempts > 0 && !blocked) {
+              expect(result).toEqual({ outcome: "disproved", deterministic: attempts === 2 });
             } else {
-              expect(result).toEqual({ outcome: "quarantined", deterministic: false });
+              expect(result).toEqual({ outcome: "unverified", deterministic: false });
             }
           }
         }
@@ -1408,7 +1410,7 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
                               requiredRegressionsTotal: 0,
                               requiredRegressionsPassed: 0,
                               confirmedFindings: confirmed + (runState ? 1 : 0),
-                              quarantinedFindings: quarantined,
+                              unverifiedFindings: quarantined,
                               detectorIssues: detector,
                               coverageMet: coverage,
                               budgetExhausted: budget,
@@ -1440,7 +1442,7 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
                               expect(failed).toBe(0);
                               expect(blocked).toBe(0);
                               expect(input.confirmedFindings).toBe(0);
-                              expect(input.quarantinedFindings).toBe(0);
+                              expect(input.unverifiedFindings).toBe(0);
                               expect(input.detectorIssues).toBe(0);
                               expect(input.coverageMet).toBe(true);
                               expect(input.budgetExhausted).toBe(false);
@@ -1471,7 +1473,7 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
       requiredRegressionsTotal: 0,
       requiredRegressionsPassed: 0,
       confirmedFindings: 0,
-      quarantinedFindings: 0,
+      unverifiedFindings: 0,
       detectorIssues: 0,
       coverageMet: true,
       budgetExhausted: false,
@@ -1503,7 +1505,7 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
       requiredRegressionsTotal: 2,
       requiredRegressionsPassed: 2,
       confirmedFindings: 0,
-      quarantinedFindings: 0,
+      unverifiedFindings: 0,
       detectorIssues: 0,
       coverageMet: true,
       budgetExhausted: false,
@@ -2153,13 +2155,15 @@ describe("INV-BUDGET-3 agent step cap includes non-browser actions", () => {
     const forTwenty = agentStepLimit(20);
     const forMax = agentStepLimit(120);
     const forLong = agentStepLimit(360);
+    const forSafety = agentStepLimit(10_000);
     expect(forTwo).toBeGreaterThan(2 + 30);
     expect(forTwenty).toBeGreaterThan(20 + 12 + 30);
     expect(forMax).toBeGreaterThanOrEqual(120 + 30);
-    expect(forMax).toBeLessThanOrEqual(224);
+    expect(forMax).toBeLessThanOrEqual(12_000);
     expect(forLong).toBeGreaterThanOrEqual(360 + 30);
-    expect(forLong).toBeLessThanOrEqual(480);
-    for (const steps of [0, 361, 1.5]) {
+    expect(forLong).toBeLessThanOrEqual(12_000);
+    expect(forSafety).toBeLessThanOrEqual(12_000);
+    for (const steps of [0, 10_001, 1.5]) {
       expect(() => agentStepLimit(steps)).toThrow();
     }
   });

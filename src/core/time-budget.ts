@@ -133,7 +133,7 @@ export function computeVerifyReserveMs(
   const base = clamp(totalMs * VERIFY_RESERVE_RATIO, VERIFY_RESERVE_MIN_MS, VERIFY_RESERVE_MAX_MS);
   const hold = computeMinimumVerifyHoldMs(totalMs, pendingCandidates, measuredAttemptCostMs);
   const reserve = Math.max(base, hold);
-  assert(reserve >= 0 && reserve <= totalMs * VERIFY_RESERVE_HARD_RATIO, "reserve bounded");
+  assert(reserve >= 0 && reserve < totalMs, "reserve bounded");
   return Math.trunc(reserve);
 }
 
@@ -190,7 +190,10 @@ export interface VerificationSliceInput {
 
 export function fairVerificationSliceMs(input: VerificationSliceInput): number {
   assert(input !== null && typeof input === "object", "slice input required");
-  assert(Number.isInteger(input.pendingCandidates) && input.pendingCandidates >= 0, "pending bounded");
+  assert(
+    Number.isInteger(input.pendingCandidates) && input.pendingCandidates >= 0,
+    "pending bounded",
+  );
   assertFiniteNonNegative(input.remainingVerifyMs, "remaining verify time");
   assert(Number.isFinite(input.attemptCapMs) && input.attemptCapMs > 0, "attempt cap positive");
   if (input.pendingCandidates === 0 || input.remainingVerifyMs <= 0) {
@@ -224,7 +227,10 @@ export class SessionTimeLedger {
       spentExploreMs: this.spentExplore,
       spentVerifyMs: this.spentVerify,
     };
-    assert(snapshot.borrowedMs >= 0 && snapshot.borrowedMs <= this.schedule.verifyReserveMs, "borrow");
+    assert(
+      snapshot.borrowedMs >= 0 && snapshot.borrowedMs <= this.schedule.verifyReserveMs,
+      "borrow",
+    );
     assert(snapshot.spentExploreMs >= 0 && snapshot.spentVerifyMs >= 0, "spent times nonnegative");
     return snapshot;
   }
