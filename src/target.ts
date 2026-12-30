@@ -2072,7 +2072,13 @@ export async function resetTargetSnapshot(
 ): Promise<InstanceState> {
   assertInstanceName(name);
   preflightTargetPlatform(manifest, paths);
-  return withLock(paths, instanceLockKey(name), instanceLockOptions(manifest), async () => {
+  const lockOptions = {
+    ...instanceLockOptions(manifest),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+  try {
+    return await withTransientRetry("snapshot-reset", paths, name, () =>
+      withLock(paths, instanceLockKey(name), lockOptions, async () => {
     if (options.signal?.aborted === true || options.deadline?.expired() === true) {
       throw new TargetError("snapshot reset aborted before start", "target_reset_failure");
     }
@@ -2124,7 +2130,16 @@ export async function resetTargetSnapshot(
       });
       throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
     }
-  });
+  })
+    );
+  } catch (error) {
+    if (error instanceof TargetError) {
+      throw error.kind === "platform_incompatible"
+        ? error
+        : new TargetError(error.message, "target_reset_failure");
+    }
+    throw error;
+  }
 }
 
 export async function cleanupTargetSnapshot(

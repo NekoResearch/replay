@@ -2550,9 +2550,7 @@ export class SessionManager {
           targetLease: verifyLease,
           attemptCapMs: 90_000,
           shrink: invariantBinding.config.explorationPolicy.shrink,
-          reproductionRetries: verified
-            ? invariantBinding.config.explorationPolicy.retry
-            : 0,
+          reproductionRetries: invariantBinding.config.explorationPolicy.retry,
           signal: controller.signal,
         });
       } finally {

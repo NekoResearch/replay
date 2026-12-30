@@ -2813,6 +2813,11 @@ async function runModelTurn(
 ): Promise<string> {
   assert(messages.length > 0, "agent turn messages must not be empty");
   let turnText = "";
+  const turnLimitMs = Math.max(1, Math.min(120_000, state.exploreDeadline.remainingMs()));
+  const turnTimer = setTimeout(() => {
+    ctx.onEvent("model_turn_timeout", { limitMs: turnLimitMs });
+    controller.abort();
+  }, turnLimitMs);
   const result = await generateText({
     model,
     system: systemPrompt(
@@ -2857,6 +2862,8 @@ async function runModelTurn(
       appendStep(state.messages, step);
       saveCheckpoint(state);
     },
+  }).finally(() => {
+    clearTimeout(turnTimer);
   });
   assert(result !== null, "model generation must return a result");
   return result.text || turnText;

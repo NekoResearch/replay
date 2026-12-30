@@ -887,9 +887,26 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       this.signal.addEventListener("abort", this.abortListener, { once: true });
     }
     mkdirSync(join(this.artifactsDir, "steps"), { recursive: true });
-    const browser = this.isolated
-      ? await this.launchIsolatedBrowser()
-      : await acquireSharedBrowser(this.engine, this.engineFactory);
+    const launchPromise = this.isolated
+      ? this.launchIsolatedBrowser()
+      : acquireSharedBrowser(this.engine, this.engineFactory);
+    const launchTimeoutMs = deadline === undefined ? 20_000 : Math.min(20_000, deadline.remainingMs());
+    if (launchTimeoutMs <= 0) throw new Error("browser launch deadline reached");
+    let launchTimer: ReturnType<typeof setTimeout> | null = null;
+    let browser: Browser;
+    try {
+      browser = await Promise.race([
+        launchPromise,
+        new Promise<never>((_, reject) => {
+          launchTimer = setTimeout(
+            () => reject(new Error("browser launch deadline reached")),
+            launchTimeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (launchTimer !== null) clearTimeout(launchTimer);
+    }
     if (this.isCancelled()) {
       if (this.ownedBrowser === browser) {
         this.ownedBrowser = null;
@@ -1306,7 +1323,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     const boundedSymbols = boundSnapshotSymbols(bounded);
     assert(Object.keys(boundedSymbols).length <= 128, "snapshot symbol count bounded");
     assert(JSON.stringify(boundedSymbols).length <= 200_000, "snapshot symbols bounded");
-    return { ...snapshot, symbols: boundedSymbols };
+    const gatedLayout = this.lastStability === "settled" ? snapshot.layout : [];
+    return { ...snapshot, symbols: boundedSymbols, ...(gatedLayout === undefined ? {} : { layout: gatedLayout }) };
   }
 
   private async trySnapshot(): Promise<BrowserSnapshot | null> {
@@ -1508,13 +1526,17 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     await this.awaitPendingResponses();
     let quietChecks = 0;
     let loadingObserved = false;
+    let changedObserved = false;
     let lastSignature = "";
     for (let attempt = 0; attempt < 40; attempt += 1) {
       this.assertDeadlineOpen("page settle");
       const loading = await this.pageHasLoadingIndicator(page);
       const signature = await this.pageContentSignature(page);
       loadingObserved = loadingObserved || loading;
-      if (loading || signature.length === 0 || signature === lastSignature) {
+      if (loading || signature.length === 0) {
+        quietChecks = 0;
+      } else if (lastSignature.length === 0 || signature !== lastSignature) {
+        changedObserved = changedObserved || lastSignature.length > 0;
         quietChecks = 0;
       } else {
         quietChecks += 1;
@@ -1525,12 +1547,10 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         }
       }
       lastSignature = signature;
-      if (performance.now() >= settleDeadline) {
-        break;
-      }
+      if (performance.now() >= settleDeadline) break;
       await page.waitForTimeout(Math.min(150, Math.max(50, this.actionWaitMs)));
     }
-    this.lastStability = loadingObserved || lastSignature.length === 0
+    this.lastStability = loadingObserved || changedObserved || lastSignature.length === 0
       ? "never_settled"
       : "loading";
   }
@@ -1763,6 +1783,15 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.lifecycle.assertActive();
     this.activeDeadline = deadline ?? this.activeDeadline;
     const startedAt = performance.now();
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    if (this.activeDeadline !== null) {
+      const remaining = this.activeDeadline.remainingMs();
+      if (remaining > 0) {
+        deadlineTimer = setTimeout(() => {
+          void this.cancel();
+        }, remaining);
+      }
+    }
     try {
       this.assertDeadlineOpen(`browser ${name}`);
       const summary = await this.perform(name, args);
@@ -1772,6 +1801,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       assert(reason.length <= 500, "error message must stay bounded");
       assert(reason.length > 0, "error message must not be empty");
       return this.outcome(stepSeq, `Tool ${name} failed`, false, reason, startedAt);
+    } finally {
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
     }
   }
 

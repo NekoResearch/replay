@@ -252,8 +252,8 @@ export function compressScenarioSteps(steps: readonly ScenarioStep[]): ScenarioS
   const kept: ScenarioStep[] = [];
   for (const step of steps) {
     if (step.driver === "browser" && step.action === "snapshot") continue;
+    if (kept.length >= CANDIDATE_REPLAY_STEPS_MAX) break;
     kept.push(step);
-    if (kept.length > CANDIDATE_REPLAY_STEPS_MAX) break;
   }
   assert(kept.length <= CANDIDATE_REPLAY_STEPS_MAX, "compressed scenario bounded");
   return kept;

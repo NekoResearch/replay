@@ -739,7 +739,7 @@ export function buildMissionPortfolio(
 
 function missionRank(mission: PlannedMission): number {
   assert(mission.id.length > 0, "mission needs id");
-  return BAND_ORDER[mission.band] * 1_000_000_000 + mission.priority;
+  return BAND_ORDER[mission.band] * 1_000_000_000 - mission.priority;
 }
 
 export function selectNextMission(
@@ -754,17 +754,19 @@ export function selectNextMission(
       return state;
     }
   }
-  if (state.consecutiveNoYieldMissions >= PORTFOLIO_STALL_MISSIONS_MAX) {
-    return { ...state, activeMissionId: null, updatedAtMs: nowMs };
-  }
   const pending = state.missions.filter((mission) => mission.status === "pending");
   if (pending.length === 0) {
     return { ...state, activeMissionId: null, updatedAtMs: nowMs };
   }
   const completed = new Set(state.completedCapabilityIds);
+  const finished = new Set(state.missions
+    .filter((mission) => mission.status === "done" || mission.status === "blocked" ||
+      mission.status === "skipped")
+    .map((mission) => mission.capabilityId));
   const eligible = pending.filter((mission) =>
-    mission.prerequisites.every((prerequisite) => completed.has(prerequisite)) ||
-    mission.prerequisites.length === 0
+    mission.prerequisites.every((prerequisite) =>
+      completed.has(prerequisite) || finished.has(prerequisite)
+    )
   );
   if (eligible.length === 0) {
     return { ...state, activeMissionId: null, updatedAtMs: nowMs };
