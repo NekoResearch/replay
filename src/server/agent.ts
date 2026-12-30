@@ -471,6 +471,10 @@ function systemPrompt(
     ...profileGuardrailLines(profile),
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
     "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
+    "- Prioritize functional workflow and data/state defects: exercise create, edit, delete, " +
+      "validation, filters, sorting, navigation, persistence and role boundaries end to end.",
+    "- Re-check transient loading or empty-shell states before reporting; avoid repeating the " +
+      "same viewport or scroll checks once verified.",
     "Every assistant turn must call at least one tool. Never reply with plain text only.",
     "Rules:",
     "- Only interact with the target. External requests are blocked.",

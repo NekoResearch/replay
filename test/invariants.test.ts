@@ -2152,11 +2152,14 @@ describe("INV-BUDGET-3 agent step cap includes non-browser actions", () => {
     const forTwo = agentStepLimit(2);
     const forTwenty = agentStepLimit(20);
     const forMax = agentStepLimit(120);
+    const forLong = agentStepLimit(360);
     expect(forTwo).toBeGreaterThan(2 + 30);
     expect(forTwenty).toBeGreaterThan(20 + 12 + 30);
     expect(forMax).toBeGreaterThanOrEqual(120 + 30);
     expect(forMax).toBeLessThanOrEqual(224);
-    for (const steps of [0, 121, 1.5]) {
+    expect(forLong).toBeGreaterThanOrEqual(360 + 30);
+    expect(forLong).toBeLessThanOrEqual(480);
+    for (const steps of [0, 361, 1.5]) {
       expect(() => agentStepLimit(steps)).toThrow();
     }
   });

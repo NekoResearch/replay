@@ -2264,7 +2264,9 @@ export class SessionManager {
           proxyUrl: proxy?.entryUrl ?? null,
           timeoutMs: Math.min(1_800_000, Math.max(300_000, record.maxSteps * 5_000)),
           shrink: invariantBinding.config.explorationPolicy.shrink,
-          reproductionRetries: invariantBinding.config.explorationPolicy.retry,
+          reproductionRetries: verified
+            ? invariantBinding.config.explorationPolicy.retry
+            : 0,
           signal: controller.signal,
         });
       } finally {
