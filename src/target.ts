@@ -209,11 +209,15 @@ async function withTransientRetry<T>(
   paths: TargetPaths,
   instanceName: string,
   operation: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   assert(label.length > 0 && instanceName.length > 0, "retry needs label and instance");
   let lastError: unknown = null;
   const startedAt = performance.now();
   for (let attempt = 0; attempt <= MAX_INFRA_RETRIES; attempt += 1) {
+    if (signal?.aborted === true) {
+      throw new TargetError(`${label} aborted`, "target_reset_failure");
+    }
     try {
       return await operation();
     } catch (error) {
@@ -234,7 +238,11 @@ async function withTransientRetry<T>(
         delayMs: INFRA_RETRY_BASE_MS * (attempt + 1) + jitter,
         reason: (error instanceof Error ? error.message : String(error)).slice(0, 300),
       });
-      await sleep(INFRA_RETRY_BASE_MS * (attempt + 1) + jitter);
+      try {
+        await sleep(INFRA_RETRY_BASE_MS * (attempt + 1) + jitter, undefined, { signal });
+      } catch {
+        throw new TargetError(`${label} aborted`, "target_reset_failure");
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new TargetError(`${label} retries exhausted`);
@@ -1695,15 +1703,15 @@ export async function resetTarget(
     else deadlineTimer = setTimeout(() => controller.abort(), remaining);
   }
   const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
-  preflightTargetPlatform(manifest, paths);
   try {
+    preflightTargetPlatform(manifest, paths);
     return await withTransientRetry("reset", paths, name, () =>
       withLock(paths, instanceLockKey(name), lockOptions, async () => {
-        if (options.signal?.aborted === true || options.deadline?.expired() === true) {
+        if (controller.signal.aborted) {
           throw new TargetError("target reset aborted before start", "target_reset_failure");
         }
-        return resetTargetLocked(paths, manifest, name, options.signal);
-      })
+        return resetTargetLocked(paths, manifest, name, controller.signal);
+      }), controller.signal,
     );
   } catch (error) {
     if (error instanceof TargetError) {
@@ -2084,15 +2092,22 @@ export async function resetTargetSnapshot(
   options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
 ): Promise<InstanceState> {
   assertInstanceName(name);
-  preflightTargetPlatform(manifest, paths);
-  const lockOptions = {
-    ...instanceLockOptions(manifest),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  };
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort();
+  if (options.signal?.aborted === true) controller.abort();
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  if (options.deadline !== undefined) {
+    const remaining = options.deadline.remainingMs();
+    if (remaining <= 0) controller.abort();
+    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
+  }
+  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
   try {
+    preflightTargetPlatform(manifest, paths);
     return await withTransientRetry("snapshot-reset", paths, name, () =>
       withLock(paths, instanceLockKey(name), lockOptions, async () => {
-    if (options.signal?.aborted === true || options.deadline?.expired() === true) {
+    if (controller.signal.aborted) {
       throw new TargetError("snapshot reset aborted before start", "target_reset_failure");
     }
     const state = readInstanceState(paths, name);
@@ -2110,7 +2125,7 @@ export async function resetTargetSnapshot(
     const startedAt = performance.now();
     writeInstanceState(paths, { ...state, resetInterrupted: true });
     try {
-      await destroyInstance(paths, manifest, state, options.signal);
+      await destroyInstance(paths, manifest, state, controller.signal);
       const next = await startContainer(
         paths,
         manifest,
@@ -2121,7 +2136,7 @@ export async function resetTargetSnapshot(
         state.rev,
         state.entryPort,
         mode,
-        options.signal,
+        controller.signal,
       );
       assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
       const resetMs = performance.now() - startedAt;
@@ -2152,6 +2167,9 @@ export async function resetTargetSnapshot(
         : new TargetError(error.message, "target_reset_failure");
     }
     throw error;
+  } finally {
+    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 

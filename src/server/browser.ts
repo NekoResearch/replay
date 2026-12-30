@@ -901,10 +901,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     let launchTimedOut = false;
     const guardedLaunch = launchPromise.then((late) => {
       if (launchTimedOut) {
-        if (this.ownedBrowser === late) this.ownedBrowser = null;
-        void late.close().catch(() => undefined);
-        if (this.browserKey !== null) {
-          void releaseDedicatedBrowser(this.browserKey).catch(() => undefined);
+        if (this.ownedBrowser === late) {
+          this.ownedBrowser = null;
+          void late.close().catch(() => undefined);
         }
         throw new Error("browser launch cancelled after timeout");
       }
