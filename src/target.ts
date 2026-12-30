@@ -1684,7 +1684,17 @@ export async function resetTarget(
   options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
 ): Promise<{ state: InstanceState; resetMs: number }> {
   assertInstanceName(name);
-  const lockOptions = instanceLockOptions(manifest);
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort();
+  if (options.signal?.aborted === true) controller.abort();
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  if (options.deadline !== undefined) {
+    const remaining = options.deadline.remainingMs();
+    if (remaining <= 0) controller.abort();
+    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
+  }
+  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
   preflightTargetPlatform(manifest, paths);
   try {
     return await withTransientRetry("reset", paths, name, () =>
@@ -1702,6 +1712,9 @@ export async function resetTarget(
         : new TargetError(error.message, "target_reset_failure");
     }
     throw error;
+  } finally {
+    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 

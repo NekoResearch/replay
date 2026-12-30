@@ -152,8 +152,9 @@ describe("candidate ledger", () => {
       confidence: "confirmed",
       reason: "matched",
     }, 300);
-    expect(deriveCandidates(ledger).find((item) => item.id === "cand-01")?.status)
-      .toBe("confirmed");
+    const compacted = deriveCandidates(ledger).find((item) => item.id === "cand-01");
+    expect(compacted?.status).toBe("confirmed");
+    expect(compacted?.occurrenceCount).toBeGreaterThan(1);
   });
 
   test("ledger round-trips through json and rejects invalid data", () => {

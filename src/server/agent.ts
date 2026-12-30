@@ -2850,12 +2850,18 @@ async function runModelTurn(
   let turnText = "";
   const turnLimitMs = Math.max(1, Math.min(modelTurnTimeoutMs(), state.exploreDeadline.remainingMs()));
   let turnTimer: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<never>((_, reject) => {
+  let rejectTurn: ((error: Error) => void) | null = null;
+  const armTurnTimer = (): void => {
+    if (turnTimer !== null) clearTimeout(turnTimer);
     turnTimer = setTimeout(() => {
       ctx.onEvent("model_turn_timeout", { limitMs: turnLimitMs });
       controller.abort();
-      reject(new ModelTurnTimeoutError(`model turn timed out after ${turnLimitMs} ms`));
+      rejectTurn?.(new ModelTurnTimeoutError(`model turn timed out after ${turnLimitMs} ms`));
     }, turnLimitMs);
+  };
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTurn = reject;
+    armTurnTimer();
   });
   const result = await Promise.race([generateText({
     model,
@@ -2898,6 +2904,7 @@ async function runModelTurn(
       if (tokenBudgetExceeded(state)) {
         state.tokenBudgetExhausted.value = true;
       }
+      armTurnTimer();
       appendStep(state.messages, step);
       saveCheckpoint(state);
     },

@@ -898,15 +898,27 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       : Math.min(this.launchTimeoutMs, deadline.remainingMs());
     if (launchTimeoutMs <= 0) throw new Error("browser launch deadline reached");
     let launchTimer: ReturnType<typeof setTimeout> | null = null;
+    let launchTimedOut = false;
+    const guardedLaunch = launchPromise.then((late) => {
+      if (launchTimedOut) {
+        if (this.ownedBrowser === late) this.ownedBrowser = null;
+        void late.close().catch(() => undefined);
+        if (this.browserKey !== null) {
+          void releaseDedicatedBrowser(this.browserKey).catch(() => undefined);
+        }
+        throw new Error("browser launch cancelled after timeout");
+      }
+      return late;
+    });
     let browser: Browser;
     try {
       browser = await Promise.race([
-        launchPromise,
+        guardedLaunch,
         new Promise<never>((_, reject) => {
-          launchTimer = setTimeout(
-            () => reject(new Error("browser launch deadline reached")),
-            launchTimeoutMs,
-          );
+          launchTimer = setTimeout(() => {
+            launchTimedOut = true;
+            reject(new Error("browser launch deadline reached"));
+          }, launchTimeoutMs);
         }),
       ]);
     } finally {

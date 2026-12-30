@@ -173,6 +173,36 @@ describe("time-bounded agent lifecycle", () => {
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
+  test("late-resolving browser launch is closed after the launch timeout", async () => {
+    let closes = 0;
+    const lateBrowser = {
+      close: async () => {
+        closes += 1;
+      },
+      isConnected: () => true,
+    };
+    let release: () => void = () => undefined;
+    const browser = new BrowserDriver({
+      targetUrl: "http://127.0.0.1:9/",
+      sessionId: "s-launch-late-12345678",
+      artifactsDir: "/tmp/replay-launch-late",
+      recording: "fast",
+      isolated: true,
+      engineFactory: async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return lateBrowser as never;
+      },
+      launchTimeoutMs: 50,
+      onLog: () => {},
+    });
+    await expect(browser.launch()).rejects.toThrow("browser launch deadline reached");
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(closes).toBe(1);
+  });
+
   test("legacy v1 checkpoint migrates to ledger and v2 deadline metadata", () => {
     const raw = {
       version: 1,

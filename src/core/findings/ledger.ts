@@ -71,6 +71,7 @@ export interface ProposedCandidateInput {
   readonly evidencePaths: readonly string[];
   readonly dedupeKey: string;
   readonly createdAtMs: number;
+  readonly occurrenceCount?: number;
 }
 
 export type CandidateLedgerEvent =
@@ -162,6 +163,10 @@ function normalizeProposed(input: ProposedCandidateInput): ProposedCandidateInpu
     evidencePaths: evidence,
     dedupeKey: boundedText(input.dedupeKey, 500, "candidate dedupe key"),
     createdAtMs: input.createdAtMs,
+    ...(input.occurrenceCount === undefined
+      ? {}
+      : { occurrenceCount: Math.max(1, Math.min(CANDIDATE_OCCURRENCES_MAX,
+        Math.trunc(input.occurrenceCount))) }),
   };
   assert(["blocker", "major", "minor", "note"].includes(candidate.severity),
     "candidate severity invalid");
@@ -199,6 +204,7 @@ function compactLedger(ledger: CandidateLedger): CandidateLedger {
         evidencePaths: candidate.evidencePaths,
         dedupeKey: candidate.dedupeKey,
         createdAtMs: candidate.createdAtMs,
+        occurrenceCount: candidate.occurrenceCount,
       },
     });
     if (candidate.status === "verifying") {
@@ -315,7 +321,7 @@ export function deriveCandidates(ledger: CandidateLedger): LedgerCandidate[] {
           replayAnchor: normalized.replayAnchor,
           evidencePaths: normalized.evidencePaths,
           dedupeKey: normalized.dedupeKey,
-          occurrenceCount: 1,
+          occurrenceCount: normalized.occurrenceCount ?? 1,
           status: "proposed",
           confidence: "hypothesis",
           verification: [],

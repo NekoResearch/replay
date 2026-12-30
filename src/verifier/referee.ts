@@ -1997,12 +1997,13 @@ async function evaluateAllCandidates(
   for (let index = 0; index < ordered.length; index += 1) {
     const task = ordered[index];
     if (task === undefined) continue;
-    if (evidence.options.signal.aborted || evidence.deadline.expired()) {
+    if (evidence.options.signal.aborted) {
+      throw new Error("session stopped");
+    }
+    if (evidence.deadline.expired()) {
       evidence.budget.exhausted = true;
       evidence.budget.deadlineReached = true;
-      const reason = evidence.options.signal.aborted
-        ? "session stopped"
-        : "verification time budget exhausted";
+      const reason = "verification time budget exhausted";
       results.push(...deadlineUnverifiedRemaining(evidence, ordered, index, reason));
       persistLedgerArtifact(evidence.options.artifactsDir, evidence.ledger.value);
       break;

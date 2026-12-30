@@ -228,6 +228,9 @@ interface RunState {
   completionReason: SessionRecord["completionReason"];
   candidateReport: SessionRecord["candidateReport"];
   explorationOverrunMs: number;
+  effectiveExploreDeadlineAtMs: number | null;
+  effectiveVerifyReserveMs: number | null;
+  reserveReanchorCount: number;
 }
 
 function emptyUsage(): SessionUsage {
@@ -1840,7 +1843,14 @@ export class SessionManager {
       active.browser = browser;
     }
     emit("driver", { kind: "browser", descriptor: browser.descriptor });
-    const snapshot = await browser.launch();
+    let snapshot: BrowserSnapshot;
+    try {
+      snapshot = await browser.launch();
+    } catch (error) {
+      if (active !== undefined) active.browser = null;
+      await browser.cancel?.().catch(() => undefined);
+      throw error;
+    }
     assert(snapshot.url.length > 0, "initial snapshot must include URL");
     emit("initial_state", {
       url: snapshot.url,
@@ -2167,11 +2177,25 @@ export class SessionManager {
       completionReason: null,
       candidateReport: null,
       explorationOverrunMs: 0,
+      effectiveExploreDeadlineAtMs: null,
+      effectiveVerifyReserveMs: null,
+      reserveReanchorCount: 0,
     };
     const existing = this.store.readEvents(id);
     const lastSeq = existing[existing.length - 1]?.seq ?? -1;
     const emit = this.createEmitter(id, state, lastSeq + 1);
     const agentEvent = (type: string, data: Record<string, unknown>): void => {
+      if (type === "time_reserve_updated") {
+        const deadline = data["exploreDeadlineAtMs"];
+        const reserve = data["verifyReserveMs"];
+        if (typeof deadline === "number" && Number.isFinite(deadline)) {
+          state.effectiveExploreDeadlineAtMs = deadline;
+        }
+        if (typeof reserve === "number" && Number.isFinite(reserve)) {
+          state.effectiveVerifyReserveMs = reserve;
+        }
+        state.reserveReanchorCount += 1;
+      }
       this.forwardAgentEvent(id, record, state, emit, type, data);
     };
     try {
@@ -2348,6 +2372,8 @@ export class SessionManager {
         });
       }
       state.schedule = schedule;
+      state.effectiveExploreDeadlineAtMs = schedule.exploreDeadlineAtMs;
+      state.effectiveVerifyReserveMs = schedule.verifyReserveMs;
       state.timeLedger = new SessionTimeLedger(schedule);
       record = {
         ...record,
@@ -2589,6 +2615,7 @@ export class SessionManager {
           await baseProbe.close();
         }
       }
+      if (controller.signal.aborted) throw new SessionStoppedError();
       state.verdict = referee.verdict;
       state.summary = result.summary;
       const reviewed = applyReviewPolicy({
@@ -2734,23 +2761,26 @@ export class SessionManager {
         confirmed: projectedReport.submitted.filter((item) => item.status === "confirmed").length,
         unverified: projectedReport.submitted.filter((item) => item.status === "unverified").length,
       };
-      const findingById = new Map(
-        [...referee.findings, ...referee.unverifiedFindings].map((finding) => [
-          finding.id,
-          finding,
-        ]),
+      const reviewedById = new Map(reviewed.findings.map((finding) => [finding.id, finding]));
+      const unverifiedById = new Map(
+        referee.unverifiedFindings.map((finding) => [finding.id, finding]),
+      );
+      const reportable = projectedReport.submitted.filter((candidate) =>
+        candidate.status !== "confirmed" || reviewedById.has(candidate.id)
       );
       state.candidateReport = {
-        omitted: projectedReport.omitted,
-        submitted: projectedReport.submitted.map((candidate) => {
-          const finding = findingById.get(candidate.id);
+        omitted: projectedReport.omitted + projectedReport.submitted.length - reportable.length,
+        submitted: reportable.map((candidate) => {
+          const finding = candidate.status === "confirmed"
+            ? reviewedById.get(candidate.id)
+            : unverifiedById.get(candidate.id);
           return {
             id: candidate.id,
             status: candidate.status === "confirmed" ? "confirmed" as const : "unverified" as const,
             title: candidate.title,
-            severity: candidate.severity,
-            expected: candidate.expected,
-            actual: candidate.actual,
+            severity: finding?.severity ?? candidate.severity,
+            expected: finding?.expected ?? candidate.expected,
+            actual: finding?.actual ?? candidate.actual,
             steps: finding?.steps ?? "",
             occurrenceCount: candidate.occurrenceCount,
             limitations: candidate.limitations.slice(0, 8),
@@ -2762,10 +2792,14 @@ export class SessionManager {
         sessionId: id,
         timeBudgetMs: state.schedule?.totalMs ?? record.timeBudgetMs ?? null,
         deadlineAtMs: state.schedule?.deadlineAtMs ?? record.deadlineAtMs ?? null,
-        exploreDeadlineAtMs: state.schedule?.exploreDeadlineAtMs ?? null,
+        exploreDeadlineAtMs: state.effectiveExploreDeadlineAtMs ??
+          state.schedule?.exploreDeadlineAtMs ?? null,
+        initialExploreDeadlineAtMs: state.schedule?.exploreDeadlineAtMs ?? null,
         internalDeadlineAtMs: state.schedule?.internalDeadlineAtMs ?? null,
         externalDeadlineAtMs: state.schedule?.externalDeadlineAtMs ?? null,
-        verificationReserveMs: state.schedule?.verifyReserveMs ?? null,
+        verificationReserveMs: state.effectiveVerifyReserveMs ??
+          state.schedule?.verifyReserveMs ?? null,
+        reserveReanchorCount: state.reserveReanchorCount,
         startedAtMs: record.startedAt,
         deadlineReached: state.deadlineReached,
         tokenBudgetExhausted: state.tokenBudgetExhausted,
