@@ -1279,7 +1279,11 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       (snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS,
       "snapshot layout warnings bounded",
     );
-    this.layoutIssueDetails = [...(snapshot.layout ?? [])];
+    if (this.lastStability === "settled") {
+      this.layoutIssueDetails = [...(snapshot.layout ?? [])];
+    } else {
+      this.layoutIssueDetails = [];
+    }
     this.lastRefs = new Map();
     for (const element of snapshot.elements) {
       this.lastRefs.set(element.ref, element);
@@ -1477,6 +1481,18 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
   }
 
+  private async pageContentSignature(page: Page): Promise<string> {
+    assert(page !== null && !page.isClosed(), "content signature needs open page");
+    try {
+      return await page.evaluate(() => {
+        const text = document.body?.innerText ?? "";
+        return `${location.pathname}|${text.length}|${text.slice(0, 200)}`;
+      });
+    } catch {
+      return "";
+    }
+  }
+
   private async settleAfterAction(page: Page): Promise<void> {
     assert(page !== null && !page.isClosed(), "settle needs an open page");
     assert(this.eventualConsistencyMs >= 100, "eventual consistency bound must be valid");
@@ -1489,13 +1505,16 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     } catch {
       void 0;
     }
+    await this.awaitPendingResponses();
     let quietChecks = 0;
     let loadingObserved = false;
+    let lastSignature = "";
     for (let attempt = 0; attempt < 40; attempt += 1) {
       this.assertDeadlineOpen("page settle");
       const loading = await this.pageHasLoadingIndicator(page);
+      const signature = await this.pageContentSignature(page);
       loadingObserved = loadingObserved || loading;
-      if (loading) {
+      if (loading || signature.length === 0 || signature === lastSignature) {
         quietChecks = 0;
       } else {
         quietChecks += 1;
@@ -1505,12 +1524,15 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
           return;
         }
       }
+      lastSignature = signature;
       if (performance.now() >= settleDeadline) {
         break;
       }
       await page.waitForTimeout(Math.min(150, Math.max(50, this.actionWaitMs)));
     }
-    this.lastStability = loadingObserved ? "never_settled" : "loading";
+    this.lastStability = loadingObserved || lastSignature.length === 0
+      ? "never_settled"
+      : "loading";
   }
 
   private routeForUrl(url: string): string | null {
@@ -1580,7 +1602,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       waitUntil: "domcontentloaded",
       timeout: this.boundedTimeoutMs(NAV_TIMEOUT_MS),
     });
-    await page.waitForTimeout(this.actionWaitMs);
+    await this.settleAfterAction(page);
     return `Navigated to ${resolved.toString()}`;
   }
 

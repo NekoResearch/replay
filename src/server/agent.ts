@@ -1026,8 +1026,26 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
     messages = messages.slice(2);
     candidate = { ...state, messages };
   }
-  while (JSON.stringify(candidate).length > MAX_CHECKPOINT_CHARS &&
-    candidate.scenario.length > 1) {
+  while (JSON.stringify(candidate).length > MAX_CHECKPOINT_CHARS) {
+    const hasReplaySteps = candidate.candidates.some((item) =>
+      item.replaySteps !== undefined && item.replaySteps.length > 1
+    );
+    if (hasReplaySteps) {
+      candidate = {
+        ...candidate,
+        candidates: candidate.candidates.map((item) => {
+          if (item.replaySteps === undefined || item.replaySteps.length <= 1) return item;
+          const keep = Math.max(1, Math.floor(item.replaySteps.length / 2));
+          return {
+            ...item,
+            replaySteps: item.replaySteps.slice(0, keep),
+            scenarioOverflow: true,
+          };
+        }),
+      };
+      continue;
+    }
+    if (candidate.scenario.length <= 1) break;
     const keep = Math.max(1, Math.floor(candidate.scenario.length / 2));
     candidate = {
       ...candidate,
@@ -2205,6 +2223,8 @@ function recordAgentRejectedCandidate(
   }).ledger;
   ledger = rejectCandidate(ledger, id, reason, Date.now());
   state.ledger.value = ledger;
+  recordMissionTurn(state, true);
+  saveCheckpoint(state);
 }
 
 function deriveLedgerCandidate(

@@ -201,8 +201,23 @@ function compactLedger(ledger: CandidateLedger): CandidateLedger {
         createdAtMs: candidate.createdAtMs,
       },
     });
-    if (candidate.status === "confirmed" || candidate.status === "unverified" ||
+    if (candidate.status === "verifying") {
+      push({
+        tsMs: candidate.updatedAtMs,
+        type: "verifying",
+        candidateId: candidate.id,
+        attempt: Math.max(1, Math.min(16, candidate.verification.length || 1)),
+        sliceMs: 0,
+      });
+    } else if (candidate.status === "confirmed" || candidate.status === "unverified" ||
       candidate.status === "disproved") {
+      push({
+        tsMs: candidate.updatedAtMs,
+        type: "verifying",
+        candidateId: candidate.id,
+        attempt: Math.max(1, Math.min(16, candidate.verification.length || 1)),
+        sliceMs: 0,
+      });
       push({
         tsMs: candidate.updatedAtMs,
         type: "verification",

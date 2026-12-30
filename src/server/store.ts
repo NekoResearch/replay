@@ -113,18 +113,19 @@ export class SessionStore {
     }
     const file = this.ledgerFile(id);
     mkdirSync(this.sessionDir(id), { recursive: true });
-    let existingCount = 0;
-    if (existsSync(file)) {
+    if (!existsSync(file)) {
+      writeFileSync(file, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+    } else {
       const existing = readFileSync(file, "utf8");
       assert(existing.length <= 8_000_000, "existing ledger jsonl must stay bounded");
-      existingCount = existing.split("\n").filter((line) => line.trim().length > 0).length;
-    }
-    if (existingCount > lines.length) {
-      const tmp = `${file}.tmp`;
-      writeFileSync(tmp, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
-      renameSync(tmp, file);
-    } else if (existingCount < lines.length) {
-      appendFileSync(file, `${lines.slice(existingCount).join("\n")}\n`);
+      const existingCount = existing.split("\n").filter((line) => line.trim().length > 0).length;
+      if (existingCount > lines.length) {
+        const tmp = `${file}.tmp`;
+        writeFileSync(tmp, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+        renameSync(tmp, file);
+      } else if (existingCount < lines.length) {
+        appendFileSync(file, `${lines.slice(existingCount).join("\n")}\n`);
+      }
     }
     assert(existsSync(file), "ledger jsonl must exist after write");
   }

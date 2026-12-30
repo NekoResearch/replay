@@ -80,6 +80,9 @@ function assertTargetKey(key: string): void {
 export function registerExplorerAttachment(targetKey: string, sessionId: string): void {
   assertTargetKey(targetKey);
   assert(sessionId.length > 0, "explorer attachment needs session id");
+  if (ACTIVE_LEASES.has(targetKey)) {
+    throw new TargetLeaseError("target has an active verification lease");
+  }
   const set = EXPLORER_ATTACHMENTS.get(targetKey) ?? new Set<string>();
   assert(set.size < 64, "explorer attachment registry bounded");
   set.add(sessionId);
@@ -149,10 +152,13 @@ export class SequentialVerificationTargetProvider implements VerificationTargetP
       release: async () => {
         if (released) return;
         released = true;
-        if (ACTIVE_LEASES.get(this.targetKey) === token) {
-          ACTIVE_LEASES.delete(this.targetKey);
+        try {
+          await this.releaseHook();
+        } finally {
+          if (ACTIVE_LEASES.get(this.targetKey) === token) {
+            ACTIVE_LEASES.delete(this.targetKey);
+          }
         }
-        await this.releaseHook();
         assert(!ACTIVE_LEASES.has(this.targetKey) || ACTIVE_LEASES.get(this.targetKey) !== token,
           "lease must stay released");
       },

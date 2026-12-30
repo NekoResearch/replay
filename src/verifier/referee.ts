@@ -176,6 +176,14 @@ const MAX_STEP_TEXT_CHARS = 2_000;
 const SHELL_REPLAY_TIMEOUT_MS = 20_000;
 const ERROR_CHARS = 300;
 
+function simpleHash(value: string): number {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+  }
+  return hash;
+}
+
 function truncate(value: string, limit: number): string {
   assert(typeof value === "string", "truncate input must be text");
   assert(limit > 0, "truncate limit must be positive");
@@ -667,7 +675,7 @@ async function openReplay(
     artifactsDir: replayDir,
     recording: "fast",
     isolated: true,
-    browserKey: options.sessionId,
+    browserKey: `referee-${simpleHash(options.sessionId) % 4}`,
     ...(signal === undefined ? {} : { signal }),
     faults: faultRulesFor(profile, options.faultPlan ?? null),
     symbolExtractors: options.symbolExtractors ?? {},
@@ -1895,9 +1903,11 @@ async function evaluateAllClaims(
       });
       continue;
     }
-    const pendingClaims = claims.length - outcomes.length;
+    const futureClaims = claims.length - outcomes.length;
+    const futureCandidates = (options.candidates?.length ?? 0) +
+      (options.regressionScenarios?.length ?? 0);
     const slice = fairVerificationSliceMs({
-      pendingCandidates: Math.max(1, pendingClaims),
+      pendingCandidates: Math.max(1, futureClaims + futureCandidates),
       remainingVerifyMs: deadline.remainingMs(),
       attemptCapMs: 120_000,
     });
@@ -1914,7 +1924,7 @@ async function evaluateAllClaims(
       options,
       context,
       claim,
-      narrowDeadline(deadline, Math.max(slice, 30_000)),
+      narrowDeadline(deadline, slice),
     ));
   }
   assert(outcomes.length <= 200, "claim outcomes must stay bounded");
@@ -2002,7 +2012,7 @@ async function evaluateAllCandidates(
     );
     if (triage.action === "verify") {
       const pendingHighPriority = ordered.slice(index).filter((item) =>
-        item.traceComplete && !item.regression
+        item.traceComplete
       ).length;
       const pending = Math.max(1, pendingHighPriority);
       const slice = fairVerificationSliceMs({
@@ -2478,7 +2488,11 @@ function buildScenarioArtifact(
       scenarioOverflow: options.scenarioOverflow,
     },
     steps: options.scenario,
-    candidates: options.candidates,
+    candidates: options.candidates.map((candidate) => {
+      const { replaySteps: omittedReplaySteps, ...metadata } = candidate;
+      void omittedReplaySteps;
+      return metadata;
+    }),
     ledger,
     regressions: options.regressionScenarios ?? [],
     claims: options.profile?.claims ?? [],

@@ -766,8 +766,10 @@ export function selectNextMission(
     mission.prerequisites.every((prerequisite) => completed.has(prerequisite)) ||
     mission.prerequisites.length === 0
   );
-  const pool = eligible.length > 0 ? eligible : pending;
-  const sorted = [...pool].sort((left, right) => {
+  if (eligible.length === 0) {
+    return { ...state, activeMissionId: null, updatedAtMs: nowMs };
+  }
+  const sorted = [...eligible].sort((left, right) => {
     const rank = missionRank(left) - missionRank(right);
     if (rank !== 0) return rank;
     return left.expectedSeconds - right.expectedSeconds;
@@ -922,9 +924,18 @@ export function updateDiscovery(
   ])].slice(0, PORTFOLIO_COVERAGE_IDS_MAX);
   const routes = [...new Set([...state.discovery.routes, ...discovery.routes])]
     .slice(0, PORTFOLIO_ROUTES_MAX);
+  const hasLogin = mergedCapabilities.some((item) => item.id === "auth.login");
+  const capabilitiesWithPrerequisites = hasLogin
+    ? mergedCapabilities.map((item) => {
+      if (item.id === "auth.login" || item.category === "navigation" ||
+        item.category === "responsive") return item;
+      const prerequisites = [...new Set([...item.prerequisites, "auth.login"])].slice(0, 8);
+      return { ...item, prerequisites };
+    })
+    : mergedCapabilities;
   const mergedDiscovery: CapabilityDiscovery = {
     version: 1,
-    capabilities: mergedCapabilities,
+    capabilities: capabilitiesWithPrerequisites,
     routes,
     coverageIds,
   };

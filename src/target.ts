@@ -1384,7 +1384,10 @@ async function startContainerForUp(
       throw new TargetError(`built image ${image} has no readable fingerprint`);
     }
   }
-  await preflightImagePlatform(paths, manifest, image);
+  const detectedPlatform = await preflightImagePlatform(paths, manifest, image);
+  const runtimeManifest = detectedPlatform === null || explicitPlatform(manifest) !== null
+    ? manifest
+    : { ...manifest, platform: { ...manifest.platform, default: detectedPlatform } };
   if (existing !== null) {
     const sameTarget = existing.targetId === manifest.id;
     const sameImage = sameTarget && existing.imageFingerprint !== null &&
@@ -1399,7 +1402,7 @@ async function startContainerForUp(
   }
   const state = await startContainer(
     paths,
-    manifest,
+    runtimeManifest,
     options.name,
     image,
     imageId,
