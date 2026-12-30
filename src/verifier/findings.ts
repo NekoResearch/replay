@@ -39,6 +39,7 @@ export interface CandidateFinding {
   readonly replayStart?: number;
   readonly replayEnd?: number;
   readonly traceHash?: string;
+  readonly stateHash?: string;
   readonly scenarioOverflow?: boolean;
   readonly replaySteps?: readonly ScenarioStep[];
 }
@@ -108,6 +109,11 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
     traceHashRaw.length > 128)) {
     throw new CandidateFindingError("candidate traceHash must be bounded");
   }
+  const stateHashRaw = record["stateHash"];
+  if (stateHashRaw !== undefined && (typeof stateHashRaw !== "string" ||
+    stateHashRaw.length === 0 || stateHashRaw.length > 128)) {
+    throw new CandidateFindingError("candidate stateHash must be bounded");
+  }
   const scenarioOverflowRaw = record["scenarioOverflow"];
   if (scenarioOverflowRaw !== undefined && typeof scenarioOverflowRaw !== "boolean") {
     throw new CandidateFindingError("candidate scenarioOverflow must be boolean");
@@ -145,6 +151,7 @@ export function parseCandidateFinding(raw: unknown): CandidateFinding {
     replayStart,
     replayEnd,
     ...(typeof traceHashRaw === "string" ? { traceHash: traceHashRaw } : {}),
+    ...(typeof stateHashRaw === "string" ? { stateHash: stateHashRaw } : {}),
     ...(typeof scenarioOverflowRaw === "boolean" ? { scenarioOverflow: scenarioOverflowRaw } : {}),
     ...(replaySteps === undefined ? {} : { replaySteps }),
   };
@@ -183,6 +190,7 @@ export function makeCandidateInput(
     readonly replayStart?: number;
     readonly replayEnd?: number;
     readonly traceHash?: string;
+    readonly stateHash?: string;
     readonly scenarioOverflow?: boolean;
     readonly replaySteps?: readonly ScenarioStep[];
   },
@@ -205,6 +213,7 @@ export function makeCandidateInput(
     replayStart,
     replayEnd,
     ...(input.traceHash === undefined ? {} : { traceHash: input.traceHash.slice(0, 128) }),
+    ...(input.stateHash === undefined ? {} : { stateHash: input.stateHash.slice(0, 128) }),
     ...(input.scenarioOverflow === undefined
       ? {}
       : { scenarioOverflow: input.scenarioOverflow }),

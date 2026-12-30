@@ -24,6 +24,7 @@ import {
   DEFAULT_SESSION_TIME_BUDGET_MS,
   buildSessionSchedule,
   createDeadlineView,
+  reanchorExploreDeadline,
   MAX_SESSION_TIME_BUDGET_MS,
   MIN_SESSION_TIME_BUDGET_MS,
   type DeadlineView,
@@ -127,6 +128,13 @@ import type {
   SourceContext,
 } from "./types.ts";
 
+export class ModelTurnTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelTurnTimeoutError";
+  }
+}
+
 export class SessionStoppedError extends Error {
   constructor() {
     super("session stopped");
@@ -192,6 +200,7 @@ export interface AgentContext {
   readonly source: SourceContext | null;
   readonly maxSteps: number;
   readonly timeBudgetMs?: number;
+  readonly verificationAttemptCostMs?: number;
   readonly maxTokens?: number;
   readonly maxCostUsd?: number;
   readonly schedule?: SessionSchedule;
@@ -229,6 +238,15 @@ const MAX_CHECKPOINT_MESSAGES = 200;
 const MAX_MODEL_CONTEXT_CHARS = 72_000;
 const MAX_MODEL_TEXT_EXCERPT_CHARS = 1_800;
 const MODEL_MAX_RETRIES = 2;
+const MODEL_TURN_TIMEOUT_DEFAULT_MS = 120_000;
+const MODEL_TURN_TIMEOUT_MIN_MS = 50;
+function modelTurnTimeoutMs(): number {
+  const raw = process.env["REPLAY_MODEL_TURN_TIMEOUT_MS"];
+  if (raw === undefined || raw.length === 0) return MODEL_TURN_TIMEOUT_DEFAULT_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= MODEL_TURN_TIMEOUT_MIN_MS &&
+    value <= MODEL_TURN_TIMEOUT_DEFAULT_MS ? Math.trunc(value) : MODEL_TURN_TIMEOUT_DEFAULT_MS;
+}
 const MAX_NON_BROWSER_STEPS = 16;
 const MAX_MODEL_TOKENS_SAFETY = 50_000_000;
 const MAX_MODEL_COST_USD_SAFETY = 1_000;
@@ -1246,7 +1264,8 @@ interface RunState {
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
   readonly schedule: SessionSchedule;
-  readonly exploreDeadline: DeadlineView;
+  exploreDeadline: DeadlineView;
+  rescheduleDeadline: (() => void) | null;
   readonly deadlineReached: { value: boolean };
   readonly tokenBudgetExhausted: { value: boolean };
   readonly tokenUsage: { inputTokens: number; outputTokens: number; totalTokens: number;
@@ -2355,6 +2374,7 @@ function createProposeFindingTool(state: RunState) {
           replayStart: 0,
           replayEnd: stepCount,
           traceHash,
+          stateHash: state.graph.currentStateId ?? "root",
           scenarioOverflow: replayOverflow,
           replaySteps,
         },
@@ -2399,6 +2419,21 @@ function createProposeFindingTool(state: RunState) {
       }
       state.ledger.value = proposed.ledger;
       state.candidates.push(candidate);
+      const reanchored = reanchorExploreDeadline(
+        state.schedule,
+        state.candidates.length,
+        state.ctx.verificationAttemptCostMs ?? 30_000,
+      );
+      state.exploreDeadline = createDeadlineView(
+        { nowMs: () => Date.now() },
+        reanchored.exploreDeadlineAtMs,
+      );
+      state.rescheduleDeadline?.();
+      state.ctx.onEvent("time_reserve_updated", {
+        pendingCandidates: state.candidates.length,
+        verifyReserveMs: reanchored.verifyReserveMs,
+        exploreDeadlineAtMs: reanchored.exploreDeadlineAtMs,
+      });
       state.ctx.onEvent("finding_candidate", { candidate });
       recordMissionTurn(state, true);
       saveCheckpoint(state);
@@ -2813,12 +2848,16 @@ async function runModelTurn(
 ): Promise<string> {
   assert(messages.length > 0, "agent turn messages must not be empty");
   let turnText = "";
-  const turnLimitMs = Math.max(1, Math.min(120_000, state.exploreDeadline.remainingMs()));
-  const turnTimer = setTimeout(() => {
-    ctx.onEvent("model_turn_timeout", { limitMs: turnLimitMs });
-    controller.abort();
-  }, turnLimitMs);
-  const result = await generateText({
+  const turnLimitMs = Math.max(1, Math.min(modelTurnTimeoutMs(), state.exploreDeadline.remainingMs()));
+  let turnTimer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    turnTimer = setTimeout(() => {
+      ctx.onEvent("model_turn_timeout", { limitMs: turnLimitMs });
+      controller.abort();
+      reject(new ModelTurnTimeoutError(`model turn timed out after ${turnLimitMs} ms`));
+    }, turnLimitMs);
+  });
+  const result = await Promise.race([generateText({
     model,
     system: systemPrompt(
       ctx.maxSteps,
@@ -2862,8 +2901,8 @@ async function runModelTurn(
       appendStep(state.messages, step);
       saveCheckpoint(state);
     },
-  }).finally(() => {
-    clearTimeout(turnTimer);
+  }), timeoutPromise]).finally(() => {
+    if (turnTimer !== null) clearTimeout(turnTimer);
   });
   assert(result !== null, "model generation must return a result");
   return result.text || turnText;
@@ -3056,8 +3095,13 @@ function buildRunState(
   assert(graph.currentStateId !== null, "run state graph needs a current state");
   const nowMs = Date.now();
   const schedule = resolveSessionSchedule(ctx, checkpoint, nowMs);
+  const initialReserve = reanchorExploreDeadline(
+    schedule,
+    checkpoint?.candidates.length ?? 0,
+    ctx.verificationAttemptCostMs ?? 30_000,
+  );
   const exploreDeadline = createDeadlineView({ nowMs: () => Date.now() },
-    schedule.exploreDeadlineAtMs);
+    initialReserve.exploreDeadlineAtMs);
   const initialPortfolio = checkpoint?.portfolio ??
     portfolioFor(ctx, ctx.initialSnapshot, [], nowMs, null);
   const runState: RunState = {
@@ -3077,6 +3121,7 @@ function buildRunState(
     ctx,
     schedule,
     exploreDeadline,
+    rescheduleDeadline: null,
     deadlineReached: { value: false },
     tokenBudgetExhausted: { value: false },
     tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
@@ -3167,13 +3212,17 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   } else {
     ctx.signal.addEventListener("abort", onAbort, { once: true });
   }
-  const remainingMs = runState.exploreDeadline.remainingMs();
-  const timer = setTimeout(() => {
-    if (!runState.tokenBudgetExhausted.value) {
-      runState.deadlineReached.value = true;
-    }
-    controller.abort();
-  }, Math.max(1, remainingMs));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const armTimer = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    const remaining = runState.exploreDeadline.remainingMs();
+    timer = setTimeout(() => {
+      if (!runState.tokenBudgetExhausted.value) runState.deadlineReached.value = true;
+      controller.abort();
+    }, Math.max(1, remaining));
+  };
+  runState.rescheduleDeadline = armTimer;
+  armTimer();
   try {
     const text = await generateWithAgent(ctx, runState, tools, model, controller, messages);
     if (runState.finish !== null) {
@@ -3198,6 +3247,9 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
     if (runState.tokenBudgetExhausted.value) {
       return tokenBudgetFinish(runState);
     }
+    if (error instanceof ModelTurnTimeoutError) {
+      return deadlineFinish(runState, "model turn timeout");
+    }
     if (runState.deadlineReached.value || runState.exploreDeadline.expired() ||
       controller.signal.aborted) {
       return deadlineFinish(runState, "exploration time budget reached");
@@ -3207,7 +3259,8 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
     }
     throw new Error(errorText(error));
   } finally {
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
+    runState.rescheduleDeadline = null;
     ctx.signal.removeEventListener("abort", onAbort);
     assert(controller.signal.aborted || !ctx.signal.aborted, "abort state must be consistent");
   }

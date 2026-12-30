@@ -78,6 +78,22 @@ describe("time-bounded verification contracts", () => {
     expect(mismatch.reason).toContain("hash mismatch");
   });
 
+  test("compresses more than 1,000 non-snapshot steps without overflow", () => {
+    const scenario = Array.from({ length: 1_500 }, (_, index) => ({
+      driver: "browser" as const,
+      action: "navigate",
+      args: { url: `/p-${index}` },
+      evidence: [],
+    }));
+    const compressed = compressScenarioSteps(scenario);
+    expect(compressed.length).toBe(1_500);
+    const window = candidateReplayWindow(candidate(1_500, {
+      replaySteps: compressed,
+    }), scenario);
+    expect(window.complete).toBe(true);
+    expect(window.steps.length).toBe(1_500);
+  });
+
   test("expired verification deadline preserves unverified candidates", async () => {
     const root = mkdtempSync(join(tmpdir(), "replay-deadline-verify-"));
     const artifactsDir = join(root, "artifacts");

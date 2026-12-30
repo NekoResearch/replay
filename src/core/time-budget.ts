@@ -291,3 +291,27 @@ export class SessionTimeLedger {
     return Math.max(0, Math.floor(this.schedule.internalDeadlineAtMs - nowMs));
   }
 }
+
+export interface ReanchoredExploreDeadline {
+  readonly exploreDeadlineAtMs: number;
+  readonly verifyReserveMs: number;
+}
+
+export function reanchorExploreDeadline(
+  schedule: SessionSchedule,
+  pendingCandidates: number,
+  measuredAttemptCostMs: number,
+): ReanchoredExploreDeadline {
+  assert(schedule !== null && typeof schedule === "object", "reanchor needs schedule");
+  const verifyReserveMs = computeVerifyReserveMs(
+    schedule.totalMs, pendingCandidates, measuredAttemptCostMs,
+  );
+  const candidateDeadline = schedule.internalDeadlineAtMs - verifyReserveMs;
+  const exploreDeadlineAtMs = Math.max(
+    schedule.startedAtMs,
+    Math.min(schedule.exploreDeadlineAtMs, candidateDeadline),
+  );
+  assert(exploreDeadlineAtMs <= schedule.exploreDeadlineAtMs, "explore deadline only tightens");
+  assert(exploreDeadlineAtMs >= schedule.startedAtMs, "explore deadline not before start");
+  return { exploreDeadlineAtMs, verifyReserveMs };
+}

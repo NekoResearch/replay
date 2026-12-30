@@ -99,3 +99,14 @@ describe("session time budget kernel", () => {
     })).toBe(0);
   });
 });
+
+test("reanchors exploration deadline earlier when measured reserve grows", async () => {
+  const { reanchorExploreDeadline } = await import("../src/core/time-budget.ts");
+  const schedule = buildSessionSchedule({ startedAtMs: 1_000, totalMs: 30 * 60_000 });
+  const base = reanchorExploreDeadline(schedule, 0, 30_000);
+  expect(base.exploreDeadlineAtMs).toBe(schedule.exploreDeadlineAtMs);
+  const grown = reanchorExploreDeadline(schedule, 100, 30_000);
+  expect(grown.verifyReserveMs).toBe(630_000);
+  expect(grown.exploreDeadlineAtMs).toBeLessThan(base.exploreDeadlineAtMs);
+  expect(grown.exploreDeadlineAtMs).toBeGreaterThanOrEqual(schedule.startedAtMs);
+});

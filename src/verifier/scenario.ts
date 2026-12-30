@@ -245,7 +245,7 @@ export function scenarioStepSeq(recorder: ScenarioRecorder): number {
   return recorder.steps.length;
 }
 
-export const CANDIDATE_REPLAY_STEPS_MAX = 1_000;
+export const CANDIDATE_REPLAY_STEPS_MAX = 2_000;
 
 export function compressScenarioSteps(steps: readonly ScenarioStep[]): ScenarioStep[] {
   assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "scenario compress bounded");

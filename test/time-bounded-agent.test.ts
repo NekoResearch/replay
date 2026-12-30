@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { MockLanguageModelV4 } from "ai/test";
+import { BrowserDriver } from "../src/server/browser.ts";
 import { buildSessionSchedule, MIN_SESSION_TIME_BUDGET_MS } from "../src/core/time-budget.ts";
 import { createCandidateLedger, proposeCandidate } from "../src/core/findings/ledger.ts";
 import { parseAgentCheckpoint, runAgent } from "../src/server/agent.ts";
@@ -115,6 +117,60 @@ describe("time-bounded agent lifecycle", () => {
     expect(result.summary).toContain("Time budget reached");
     expect(result.ledger.version).toBe(1);
     expect(result.portfolio).not.toBeNull();
+  });
+
+  test("hanging model turn times out near its slice and preserves a partial result", async () => {
+    process.env["REPLAY_MODEL_TURN_TIMEOUT_MS"] = "100";
+    try {
+      const hanging = new MockLanguageModelV4({
+        doGenerate: async () => await new Promise(() => undefined),
+      });
+      const now = Date.now();
+      const schedule = buildSessionSchedule({
+        startedAtMs: now,
+        totalMs: MIN_SESSION_TIME_BUDGET_MS,
+      });
+      const started = Date.now();
+      const result = await runAgent({
+        sessionId: "s-model-hang-12345678",
+        instruction: "Explore the app and report bugs.",
+        targetUrl: SNAPSHOT.url,
+        targetName: "App",
+        targetDescription: null,
+        source: null,
+        maxSteps: 120,
+        timeBudgetMs: MIN_SESSION_TIME_BUDGET_MS,
+        schedule,
+        model: "test/model",
+        languageModel: hanging,
+        signal: new AbortController().signal,
+        browser: stubBrowser(),
+        shell: null,
+        initialSnapshot: SNAPSHOT,
+        state: { load: () => null, save: () => {} },
+        onEvent: () => {},
+      });
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(result.deadlineReached).toBe(true);
+      expect(result.summary).toContain("model turn timeout");
+    } finally {
+      delete process.env["REPLAY_MODEL_TURN_TIMEOUT_MS"];
+    }
+  });
+
+  test("hanging browser launch times out within the configured launch slice", async () => {
+    const browser = new BrowserDriver({
+      targetUrl: "http://127.0.0.1:9/",
+      sessionId: "s-launch-hang-12345678",
+      artifactsDir: "/tmp/replay-launch-hang",
+      recording: "fast",
+      engineFactory: async () => await new Promise(() => undefined),
+      launchTimeoutMs: 100,
+      onLog: () => {},
+    });
+    const started = Date.now();
+    await expect(browser.launch()).rejects.toThrow("browser launch deadline reached");
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   test("legacy v1 checkpoint migrates to ledger and v2 deadline metadata", () => {

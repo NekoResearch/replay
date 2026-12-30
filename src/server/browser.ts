@@ -256,6 +256,7 @@ export interface BrowserOptions {
   readonly isIgnoredRoute?: (route: string) => boolean;
   readonly isolated?: boolean;
   readonly browserKey?: string;
+  readonly launchTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
@@ -734,6 +735,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly isIgnoredRoute: ((route: string) => boolean) | null;
   private readonly isolated: boolean;
   private readonly browserKey: string | null;
+  private readonly launchTimeoutMs: number;
   private readonly signal: AbortSignal | null;
   private cancelled = false;
   private abortListener: (() => void) | null = null;
@@ -765,6 +767,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.isIgnoredRoute = options.isIgnoredRoute ?? null;
     this.isolated = options.isolated === true;
     this.browserKey = options.browserKey ?? null;
+    this.launchTimeoutMs = Math.min(20_000, Math.max(50, options.launchTimeoutMs ?? 20_000));
     this.signal = options.signal ?? null;
     if (this.browserKey !== null) {
       assert(BROWSER_KEY_PATTERN.test(this.browserKey), "browser key must be valid");
@@ -890,7 +893,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     const launchPromise = this.isolated
       ? this.launchIsolatedBrowser()
       : acquireSharedBrowser(this.engine, this.engineFactory);
-    const launchTimeoutMs = deadline === undefined ? 20_000 : Math.min(20_000, deadline.remainingMs());
+    const launchTimeoutMs = deadline === undefined
+      ? this.launchTimeoutMs
+      : Math.min(this.launchTimeoutMs, deadline.remainingMs());
     if (launchTimeoutMs <= 0) throw new Error("browser launch deadline reached");
     let launchTimer: ReturnType<typeof setTimeout> | null = null;
     let browser: Browser;

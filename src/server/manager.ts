@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
 import { classifyRuntimeFailure } from "../errors.ts";
@@ -450,6 +450,26 @@ function normalizeMaxCostUsd(raw: Partial<StartSessionRequest>): number {
   return value;
 }
 
+function verificationCostFile(record: SessionRecord): string | null {
+  if (record.targetRoot === null) return null;
+  return join(targetPaths(record.targetRoot).stateDir, "verification-cost.json");
+}
+
+function recordedVerificationAttemptMs(record: SessionRecord): number | null {
+  const file = verificationCostFile(record);
+  if (file === null || !existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    const value = raw["averageAttemptMs"];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1_000) {
+      return Math.min(120_000, Math.round(value));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function verificationAttemptCostMs(record?: SessionRecord): number {
   const raw = process.env["REPLAY_VERIFY_ATTEMPT_COST_MS"];
   assert(raw === undefined || raw.length >= 0, "verification attempt cost env string");
@@ -457,15 +477,19 @@ function verificationAttemptCostMs(record?: SessionRecord): number {
     const value = Number(raw);
     if (Number.isFinite(value) && value >= 0 && value <= 600_000) return Math.trunc(value);
   }
-  if (record !== undefined && record.targetRoot !== null && record.targetInstance !== null) {
-    try {
-      const state = readInstanceState(targetPaths(record.targetRoot), record.targetInstance);
-      if (state?.lastResetMs !== undefined) {
-        const measured = Math.min(120_000, Math.max(10_000, state.lastResetMs + 10_000));
-        return Math.trunc(measured);
+  if (record !== undefined) {
+    const recorded = recordedVerificationAttemptMs(record);
+    if (recorded !== null) return recorded;
+    if (record.targetRoot !== null && record.targetInstance !== null) {
+      try {
+        const state = readInstanceState(targetPaths(record.targetRoot), record.targetInstance);
+        if (state?.lastResetMs !== undefined) {
+          const measured = Math.min(120_000, Math.max(10_000, state.lastResetMs + 10_000));
+          return Math.trunc(measured);
+        }
+      } catch {
+        return 30_000;
       }
-    } catch {
-      return 30_000;
     }
   }
   return 30_000;
@@ -2353,6 +2377,7 @@ export class SessionManager {
         timeBudgetMs,
         maxTokens: record.maxTokens,
         maxCostUsd: record.maxCostUsd,
+        verificationAttemptCostMs: verificationAttemptCostMs(record),
         schedule,
         requiredClaims: direction.claimIds,
         regressionCount: selectedRegressions.length,
@@ -2578,6 +2603,22 @@ export class SessionManager {
       state.referee = referee.report;
       if (referee.report.deadlineReached) state.deadlineReached = true;
       this.store.writeLedger(id, referee.ledger.events);
+      const costFile = verificationCostFile(record);
+      if (costFile !== null && result.candidates.length > 0) {
+        const averageAttemptMs = Math.min(
+          120_000,
+          Math.max(1_000, Math.round((Date.now() - refereeStartedAt) / result.candidates.length)),
+        );
+        try {
+          writeFileSync(costFile, `${JSON.stringify({
+            version: 1,
+            averageAttemptMs,
+            measuredAtMs: Date.now(),
+          }, null, 2)}\n`);
+        } catch {
+          void costFile;
+        }
+      }
       if (state.timeLedger !== null && state.schedule !== null) {
         const explorationUsed = Math.max(0, explorationEndedAt - executionStartedAt);
         const explorationSpent = Math.min(explorationUsed, measuredSchedule.exploreMs);
