@@ -2158,7 +2158,7 @@ export async function resetTargetSnapshot(
       });
       throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
     }
-  })
+      }), controller.signal,
     );
   } catch (error) {
     if (error instanceof TargetError) {
