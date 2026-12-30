@@ -2,6 +2,8 @@ import { isTargetCommand, main as runTargetCommand } from "./cli.ts";
 import { TargetError, CliError, UsageError } from "./errors.ts";
 import { runSkillCommand, runWebCommand } from "./local-cli.ts";
 import { assert, ManifestError } from "./manifest.ts";
+import { InvariantProfileError } from "./core/invariants/profile.ts";
+import { InvariantProfileFileError } from "./server/invariant-profile.ts";
 import { isWebCommand, main as runSessionCommand } from "./web-cli.ts";
 
 const MAX_ARGV_TOKENS = 256;
@@ -19,6 +21,8 @@ Target commands:
   down      Destroy an instance (or --all)
   exec      Run a command inside the instance: replay exec -- <cmd...>
   verify    Build, boot, probe, reset, probe, destroy and report timings
+  check     Run deterministic claims and regressions from fresh state, without an agent
+  invariant-profile  Read or write the target invariant profile
 
 Session commands:
   health    Show server and model status
@@ -46,10 +50,20 @@ Target flags:
   --json            Machine-readable output
   --help            Show this help
 
+Check flags:
+  --claim <ids>      Comma-separated claim ids (default all)
+  --regression <ids> Comma-separated regression ids (default all)
+  --base <ref>       Base Git ref for differential_json checks
+  --artifacts <dir>  Artifact directory
+  --timeout-ms <n>   Check time limit in ms (default 900000)
+  --browser-engine <engine>  chromium, firefox or webkit
+  --shell-driver <driver>    target-exec or remote-http
+  --fault-plan <name>        Fault plan from the verification profile
+
 Session flags:
   --url URL                URL of the target application
   --instruction TEXT       Instruction for the agent
-  --directions auto|1..8   Planned exploration directions (default auto)
+  --directions auto|1..12  Planned exploration directions (default auto)
   --max-steps 1..60        Agent action budget
   --fast                   Skip video and trace recording
   --target-root DIR        Target root for telemetry or fresh verification
@@ -59,6 +73,8 @@ Session flags:
   --browser-engine chromium|firefox|webkit
   --shell|--no-shell --shell-driver target-exec|remote-http
   --fault-plan NAME
+  --arms black-box|white-box|both  Discovery arms
+                                   (default: explore/bootstrap black-box, commit white-box, pr both)
   --wait                   Wait for sessions to finish
   --timeout seconds        Wait timeout, 1 to 900
   --id <session-id>        Session id for stop
@@ -88,7 +104,8 @@ function reportError(error: unknown): number {
     process.stderr.write(`error: ${error.message}\n\n${USAGE}`);
     return 2;
   }
-  if (error instanceof ManifestError || error instanceof TargetError) {
+  if (error instanceof ManifestError || error instanceof TargetError ||
+    error instanceof InvariantProfileError || error instanceof InvariantProfileFileError) {
     process.stderr.write(`error: ${error.message}\n`);
     return 1;
   }

@@ -1,5 +1,11 @@
 import type { ShellBackend } from "../verifier/contracts.ts";
 import type { RefereeReport } from "../verifier/verdict.ts";
+import type { DiscoveryArm } from "../core/arms.ts";
+import type { DirectionBudget } from "../core/directions.ts";
+import type { VerificationKind } from "../core/verification.ts";
+import type { InvariantProfileBinding } from "../core/invariants/profile.ts";
+
+export type { VerificationKind };
 
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
 
@@ -24,6 +30,11 @@ export interface Finding {
   readonly steps: string;
   readonly expected: string;
   readonly actual: string;
+  readonly invariantId?: string | null;
+  readonly oracleSignature?: string | null;
+  readonly profileId?: string | null;
+  readonly profileRevision?: string | null;
+  readonly profileHash?: string | null;
   readonly evidence?: readonly FindingEvidence[];
   readonly reproduction?: FindingReproduction;
 }
@@ -31,7 +42,6 @@ export interface Finding {
 export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
 
-export type VerificationKind = "bootstrap" | "commit" | "pr" | "explore";
 export type BrowserEngineName = "chromium" | "firefox" | "webkit";
 
 export interface VerificationRequest {
@@ -41,6 +51,7 @@ export interface VerificationRequest {
   readonly freshTargets?: boolean;
   readonly resetPolicy?: "fresh";
   readonly mode?: string | null;
+  readonly discoveryArms?: readonly DiscoveryArm[] | null;
   readonly driverConfig?: {
     readonly browser?: {
       readonly driver?: "playwright";
@@ -64,6 +75,7 @@ export interface NormalizedVerification {
   readonly freshTargets: boolean;
   readonly resetPolicy: "fresh";
   readonly mode: string | null;
+  readonly discoveryArms: readonly DiscoveryArm[];
   readonly driverConfig: {
     readonly browser: {
       readonly driver: "playwright";
@@ -98,6 +110,11 @@ export interface SessionArtifacts {
   readonly report?: string | null;
   readonly states?: string | null;
   readonly coverage?: string | null;
+  readonly discovery?: string | null;
+  readonly directions?: string | null;
+  readonly model?: string | null;
+  readonly invariants?: string | null;
+  readonly crossLensLinks?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
 }
@@ -125,6 +142,7 @@ export interface SourceContext {
 
 export interface SessionRecord {
   readonly id: string;
+  readonly label?: string | null;
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
@@ -137,9 +155,12 @@ export interface SessionRecord {
   readonly groupId?: string | null;
   readonly direction?: string | null;
   readonly directionId?: string | null;
+  readonly arm?: DiscoveryArm | null;
+  readonly directionBudget?: DirectionBudget | null;
   readonly recording?: "full" | "fast";
   readonly verification?: NormalizedVerification | null;
   readonly targetBinding?: TargetBinding | null;
+  readonly invariantProfile?: InvariantProfileBinding | null;
   readonly model: string;
   readonly status: SessionStatus;
   readonly verdict: SessionVerdict;
@@ -164,6 +185,7 @@ export interface SessionEvent {
 }
 
 export interface StartSessionRequest {
+  readonly label?: string | null;
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
@@ -174,6 +196,7 @@ export interface StartSessionRequest {
   readonly directions?: number | "auto";
   readonly recording?: "full" | "fast";
   readonly verification?: VerificationRequest;
+  readonly invariantProfile?: unknown | null;
 }
 
 export interface StartSessionsResponse {
@@ -186,19 +209,7 @@ export interface SessionDetail {
   readonly events: readonly SessionEvent[];
 }
 
-export interface BrowserSnapshotElement {
-  readonly ref: string;
-  readonly role: string;
-  readonly label: string;
-  readonly detail: string;
-}
-
-export interface BrowserSnapshot {
-  readonly url: string;
-  readonly title: string;
-  readonly elements: readonly BrowserSnapshotElement[];
-  readonly text: string;
-}
+export type { BrowserSnapshot, BrowserSnapshotElement } from "../core/browser-snapshot.ts";
 
 export interface FinishPayload {
   readonly status: SessionVerdict;

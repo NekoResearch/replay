@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
+import {
+  ExpressionError,
+  evaluatePredicate,
+  parseExpression,
+} from "../core/invariants/expression.ts";
 
 export class OracleError extends Error {
   constructor(message: string) {
@@ -14,6 +19,7 @@ export const DETECTOR_KINDS = [
   "page_error",
   "console_error",
   "http_5xx",
+  "http_4xx",
   "request_failure",
 ] as const;
 export type DetectorKind = (typeof DETECTOR_KINDS)[number];
@@ -44,6 +50,12 @@ export const oracleSchema = z.discriminatedUnion("kind", [
     .object({ kind: z.literal("url_absent"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
     .strict(),
   z.object({ kind: z.literal("detector"), detector: z.enum(DETECTOR_KINDS) }).strict(),
+  z
+    .object({
+      kind: z.literal("layout_issue"),
+      text: z.string().min(1).max(MAX_TEXT_CHARS),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal("shell_exit_zero"),
@@ -115,6 +127,16 @@ export const oracleSchema = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
+      kind: z.literal("invariant_expression"),
+      invariantId: z.string().min(1).max(80)
+        .regex(/^[a-z0-9][a-z0-9._:-]{0,79}$/),
+      expression: z.string().min(1).max(1_000),
+      tolerance: z.number().finite().min(0).max(1_000_000).optional(),
+      collation: z.string().min(1).max(40).optional(),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("differential_json"),
       path: z.string().min(1).max(500).regex(PATH_PATTERN),
       field: z
@@ -139,6 +161,16 @@ export function parseOracle(raw: unknown): OracleSpec {
     throw new OracleError(detail.slice(0, 300));
   }
   const oracle = parsed.data;
+  if (oracle.kind === "invariant_expression") {
+    try {
+      parseExpression(oracle.expression);
+    } catch (error) {
+      if (error instanceof ExpressionError) {
+        throw new OracleError(`invariant expression invalid: ${error.message}`);
+      }
+      throw error;
+    }
+  }
   assert(oracle.kind.length > 0, "parsed oracle must have a kind");
   assert(JSON.stringify(oracle).length <= 3_000, "parsed oracle must stay bounded");
   return oracle;
@@ -148,18 +180,32 @@ export interface BrowserDetectors {
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
   readonly httpErrors: readonly string[];
+  readonly http4xxErrors?: readonly string[];
   readonly requestFailures: readonly string[];
+  readonly layoutIssues?: readonly string[];
 }
 
 export function emptyDetectors(): BrowserDetectors {
-  return { consoleErrors: [], pageErrors: [], httpErrors: [], requestFailures: [] };
+  assert(DETECTOR_KINDS.length > 0, "detector kinds must exist");
+  assert(DETECTOR_KINDS.every((kind) => kind.length > 0), "detector kinds must be named");
+  return {
+    consoleErrors: [],
+    pageErrors: [],
+    httpErrors: [],
+    http4xxErrors: [],
+    requestFailures: [],
+    layoutIssues: [],
+  };
 }
 
 export function detectorIssueCount(detectors: BrowserDetectors): number {
+  assert(detectors !== null && detectors !== undefined, "detector count needs detectors");
+  assert(detectors.consoleErrors.length >= 0, "console errors must be a list");
   return (
     detectors.consoleErrors.length +
     detectors.pageErrors.length +
     detectors.httpErrors.length +
+    (detectors.http4xxErrors?.length ?? 0) +
     detectors.requestFailures.length
   );
 }
@@ -178,6 +224,9 @@ export function detectorIssuesFor(
   if (kind === "http_5xx") {
     return detectors.httpErrors;
   }
+  if (kind === "http_4xx") {
+    return detectors.http4xxErrors ?? [];
+  }
   if (kind === "request_failure") {
     return detectors.requestFailures;
   }
@@ -185,6 +234,7 @@ export function detectorIssuesFor(
     ...detectors.pageErrors,
     ...detectors.consoleErrors,
     ...detectors.httpErrors,
+    ...(detectors.http4xxErrors ?? []),
     ...detectors.requestFailures,
   ];
 }
@@ -248,6 +298,8 @@ async function shellEvaluation(
   oracle: Extract<OracleSpec, { readonly kind: `shell_${string}` }>,
   ctx: OracleContext,
 ): Promise<OracleEvaluation> {
+  assert(oracle !== null && oracle.kind.length > 0, "shell evaluation needs oracle");
+  assert(ctx !== null, "shell evaluation needs context");
   assert(oracle.command.length > 0, "shell oracle needs a command");
   if (ctx.runShell === undefined) {
     return { passed: false, blocked: true, reason: "shell oracle execution is unavailable" };
@@ -288,6 +340,8 @@ async function shellEvaluation(
 }
 
 function jsonFieldValue(body: string, field: string): unknown {
+  assert(body.length <= 100_000, "JSON body must be bounded");
+  assert(field.length > 0 && field.length <= 200, "JSON field must be bounded");
   assert(field.length > 0, "JSON oracle field must not be empty");
   let parsed: unknown;
   try {
@@ -321,6 +375,21 @@ function jsonFieldValue(body: string, field: string): unknown {
     current = (current as Record<string, unknown>)[segment];
   }
   return current;
+}
+
+function layoutIssueEvaluation(text: string, ctx: OracleContext): OracleEvaluation {
+  assert(text.length <= 100_000, "layout evaluation text must be bounded");
+  assert(ctx !== null, "layout evaluation needs context");
+  assert(text.length > 0, "layout oracle needs warning text");
+  const warnings = ctx.snapshot?.layout ?? ctx.detectors.layoutIssues ?? [];
+  const matched = warnings.some((warning) => warning.includes(text));
+  return {
+    passed: matched,
+    blocked: false,
+    reason: matched
+      ? "layout warning matched observed page geometry"
+      : "layout warning was not observed in current page geometry",
+  };
 }
 
 async function httpOracleEvaluation(
@@ -440,10 +509,52 @@ async function differentialEvaluation(
   };
 }
 
+function invariantExpressionEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: "invariant_expression" }>,
+  ctx: OracleContext,
+): OracleEvaluation {
+  assert(oracle.expression.length > 0 && oracle.expression.length <= 1_000,
+    "invariant expression bounded");
+  assert(ctx !== null, "invariant expression evaluation needs context");
+  assert(oracle.invariantId.length > 0, "invariant expression needs invariant id");
+  if (ctx.snapshot === null) {
+    return { passed: false, blocked: true, reason: "browser snapshot is unavailable" };
+  }
+  let expression;
+  try {
+    expression = parseExpression(oracle.expression);
+  } catch (error) {
+    return {
+      passed: false,
+      blocked: true,
+      reason: error instanceof Error ? error.message : "invalid invariant expression",
+    };
+  }
+  const evaluated = evaluatePredicate(expression, {
+    symbols: ctx.snapshot.symbols ?? {},
+    tolerance: oracle.tolerance ?? 1e-9,
+    collation: oracle.collation ?? null,
+  });
+  if (evaluated.status === "unverifiable") {
+    return { passed: false, blocked: true, reason: evaluated.reason };
+  }
+  const passed = evaluated.status === "true";
+  assert(typeof passed === "boolean", "expression evaluation must be boolean");
+  return {
+    passed,
+    blocked: false,
+    reason: passed
+      ? `invariant ${oracle.invariantId} expression matched`
+      : `invariant ${oracle.invariantId} expression did not match`,
+  };
+}
+
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
 ): Promise<OracleEvaluation> {
+  assert(oracle !== null && oracle.kind.length > 0, "oracle evaluation needs oracle");
+  assert(ctx !== null && ctx.detectors !== null, "oracle evaluation needs context");
   assert(oracle.kind.length > 0, "oracle must have a kind");
   if (oracle.kind === "text_present") {
     return snapshotEvaluation(
@@ -488,6 +599,9 @@ export async function evaluateOracle(
         : `detector ${oracle.detector} was clean`,
     };
   }
+  if (oracle.kind === "layout_issue") {
+    return layoutIssueEvaluation(oracle.text, ctx);
+  }
   if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
     return httpOracleEvaluation(oracle, ctx);
   }
@@ -496,6 +610,9 @@ export async function evaluateOracle(
   }
   if (oracle.kind === "differential_json") {
     return differentialEvaluation(oracle, ctx);
+  }
+  if (oracle.kind === "invariant_expression") {
+    return invariantExpressionEvaluation(oracle, ctx);
   }
   if (oracle.kind === "persists_after_reload" || oracle.kind === "metamorphic_unchanged") {
     return { passed: false, blocked: true, reason: "oracle requires referee replay context" };

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
 import { TargetStore, type TargetRecord } from "./targets.ts";
 import { repoRoot, newSessionId, type SessionStore } from "./store.ts";
 import { BrowserDriver, type BrowserLogEntry } from "./browser.ts";
@@ -10,6 +11,18 @@ import { prepareTargetSnapshot } from "../target.ts";
 import { TargetShellDriver } from "../verifier/shell-driver.ts";
 import { RemoteShellDriver } from "../verifier/remote-shell.ts";
 import type { ShellCapability } from "../verifier/contracts.ts";
+import {
+  armPolicy,
+  ArmPolicyError,
+  defaultDiscoveryArms,
+  resolveDiscoveryArms,
+  type DiscoveryArm,
+} from "../core/arms.ts";
+import {
+  MAX_RISK_DIRECTIONS,
+  type DirectionBudget,
+  type PlannedDirection as CorePlannedDirection,
+} from "../core/directions.ts";
 import {
   faultRulesFor,
   readVerificationProfile,
@@ -34,6 +47,7 @@ import {
 import {
   MAX_PLANNED_DIRECTIONS,
   buildVerificationPlan,
+  planForArm,
   writeVerificationPlan,
   type PlannedDirection,
   type VerificationPlan,
@@ -59,6 +73,37 @@ import {
   TakeoverInputError,
   TakeoverStateError,
 } from "../verifier/takeover.ts";
+import { profileExtractors } from "../core/invariants/derivation.ts";
+import {
+  buildCoverageMatrix,
+  invariantCoverageGaps,
+  type InvariantCoverageMatrix,
+  type ProbeTask,
+} from "../core/invariants/probe.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
+import {
+  isIgnoredRoute,
+  type InvariantProfile,
+  type InvariantProfileBinding,
+} from "../core/invariants/profile.ts";
+import {
+  applyReviewPolicy,
+  applyRuntimeInvariants,
+  buildPlanningInvariants,
+  buildSessionInvariants,
+  finalizeInvariants,
+  profileStamp,
+  writeInvariantArtifacts,
+  type SessionInvariantContext,
+} from "./invariant-session.ts";
+import {
+  InvariantProfileFileError,
+  profileBindingFromRecord,
+  resolveInvariantProfile,
+  validateSessionProfileOverride,
+} from "./invariant-profile.ts";
+import { buildCrossLensLinks } from "./cross-lens-links.ts";
+import { modelWithStateGraph } from "../verifier/state-graph-model.ts";
 import type { BrowserObservation } from "../verifier/contracts.ts";
 import {
   runAgent,
@@ -69,6 +114,7 @@ import {
 import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
 import { collectSourceContext, SourceContextError } from "./source.ts";
 import { activeModelSelection, parseModelParts } from "./settings.ts";
+import { planRiskDirections, type RiskPlanner, type RiskPlanResult } from "./risk-planner.ts";
 import type {
   BrowserSnapshot,
   Finding,
@@ -92,12 +138,17 @@ const MAX_URL_CHARS = 2_000;
 const MAX_TARGET_ROOT_CHARS = 500;
 const MAX_MODEL_CHARS = 200;
 const MAX_STEPS_DEFAULT = 40;
-const MAX_STEPS_LIMIT = 60;
+const MAX_STEPS_LIMIT = BROWSER_ACTIONS_MAX;
 const TELEMETRY_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS_RECOVERED = 20;
 const MAX_REPORT_ARTIFACT_CHARS = 1_000_000;
 const MAX_TAKEOVER_ACTIONS = 100;
 const TAKEOVER_STEP_BASE = 9_000;
+const MAX_PENDING_SESSIONS = 64;
+function discoveryRedesignEnabled(): boolean {
+  return process.env["REPLAY_DISCOVERY_REDESIGN"] !== "0";
+}
+
 function maxActiveSessions(): number {
   const raw = process.env["REPLAY_WEB_MAX_ACTIVE"];
   if (raw === undefined || raw.length === 0) {
@@ -200,9 +251,13 @@ export interface SessionManagerOptions {
   readonly targets?: TargetStore;
   readonly catalog?: ModelCatalog;
   readonly freshOrchestrator?: FreshTargetProvisioner;
+  readonly riskPlanner?: RiskPlanner;
 }
 
+const MAX_LABEL_CHARS = 200;
+
 interface NormalizedStart {
+  readonly label: string | null;
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
@@ -216,6 +271,7 @@ interface NormalizedStart {
   readonly repoRoot: string | null;
   readonly requestedModel: string | null;
   readonly verification: ParsedVerificationRequest;
+  readonly invariantProfileOverride: Record<string, unknown> | null;
 }
 
 function messageOf(error: unknown): string {
@@ -385,7 +441,29 @@ function normalizeExecution(raw: Partial<StartSessionRequest>): {
   return { requestedDirections, recording };
 }
 
+function normalizeLabel(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new SessionInputError("label must be a string");
+  }
+  const label = raw.trim();
+  if (label.length === 0) {
+    return null;
+  }
+  if (label.length > MAX_LABEL_CHARS) {
+    throw new SessionInputError(`label must be at most ${MAX_LABEL_CHARS} characters`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(label)) {
+    throw new SessionInputError("label must not contain control characters");
+  }
+  assert(label.length <= MAX_LABEL_CHARS, "normalized label must stay bounded");
+  return label;
+}
+
 function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore): NormalizedStart {
+  const label = normalizeLabel(raw.label);
   const instruction = typeof raw.instruction === "string" ? raw.instruction.trim() : "";
   if (instruction.length === 0 || instruction.length > MAX_INSTRUCTION_CHARS) {
     throw new SessionInputError(`instruction must be 1 to ${MAX_INSTRUCTION_CHARS} characters`);
@@ -404,9 +482,19 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
   const maxSteps = normalizeMaxSteps(raw);
   const { targetRoot, targetInstance } = normalizeBindingTarget(raw, target, verification);
   const { requestedDirections, recording } = normalizeExecution(raw);
+  let invariantProfileOverride: Record<string, unknown> | null;
+  try {
+    invariantProfileOverride = validateSessionProfileOverride(raw.invariantProfile);
+  } catch (error) {
+    if (error instanceof InvariantProfileFileError) {
+      throw new SessionInputError(`invariant profile: ${error.message}`);
+    }
+    throw error;
+  }
   assert(instruction.length > 0, "instruction must survive normalization");
   assert(targetUrl.length === 0 || targetUrl.length <= MAX_URL_CHARS, "target URL bounded");
   return {
+    label,
     instruction,
     targetUrl,
     maxSteps,
@@ -420,12 +508,14 @@ function normalizeInput(raw: Partial<StartSessionRequest>, targets: TargetStore)
     repoRoot: targetRoot ?? target?.repoRoot ?? null,
     requestedModel: normalizeModel(raw),
     verification,
+    invariantProfileOverride,
   };
 }
 
 function normalizeVerificationRecord(
   parsed: ParsedVerificationRequest,
   freshContext: FreshVerificationContext | null,
+  discoveryArms: readonly DiscoveryArm[],
 ): NormalizedVerification | null {
   if (!parsed.provided && !parsed.freshTargets) {
     return null;
@@ -445,6 +535,7 @@ function normalizeVerificationRecord(
     freshTargets: parsed.freshTargets,
     resetPolicy: parsed.resetPolicy,
     mode,
+    discoveryArms: [...discoveryArms],
     driverConfig: {
       browser: { driver: "playwright", engine: parsed.browserEngine },
       shell: { driver: parsed.shellDriver, enabled: parsed.shellEnabled },
@@ -456,9 +547,28 @@ function normalizeVerificationRecord(
   return record;
 }
 
+function resolveArmsForInput(
+  input: NormalizedStart,
+  source: SourceContext | null,
+): DiscoveryArm[] {
+  try {
+    return resolveDiscoveryArms(
+      input.verification.discoveryArms,
+      input.verification.kind,
+      source !== null,
+    );
+  } catch (error) {
+    if (error instanceof ArmPolicyError) {
+      throw new SessionInputError(error.message);
+    }
+    throw error;
+  }
+}
+
 interface PreparedPlan {
   readonly plan: VerificationPlan;
   readonly direction: PlannedDirection;
+  readonly planning: RiskPlanResult | null;
 }
 
 function readProfileForStart(root: string | null): VerificationProfile | null {
@@ -470,6 +580,17 @@ function readProfileForStart(root: string | null): VerificationProfile | null {
     return readVerificationProfile(root);
   } catch (error) {
     throw new SessionInputError(`verification profile: ${messageOf(error)}`);
+  }
+}
+
+function resolveBindingForStart(input: NormalizedStart): InvariantProfileBinding {
+  try {
+    return resolveInvariantProfile(input.targetRoot, input.invariantProfileOverride);
+  } catch (error) {
+    if (error instanceof InvariantProfileFileError || error instanceof Error) {
+      throw new SessionInputError(`invariant profile: ${messageOf(error)}`);
+    }
+    throw error;
   }
 }
 
@@ -497,10 +618,42 @@ interface StartPlanArgs {
   readonly profile: VerificationProfile | null;
   readonly regressions: readonly RegressionScenario[];
   readonly activeCount: number;
+  readonly arms: readonly DiscoveryArm[];
+  readonly riskDirections: readonly PlannedDirection[];
+  readonly probes?: readonly ProbeTask[];
+  readonly invariants?: readonly Invariant[];
+}
+
+function planningArm(arms: readonly DiscoveryArm[]): DiscoveryArm {
+  assert(arms.length >= 1, "planning requires at least one arm");
+  return arms.includes("white-box") ? "white-box" : "black-box";
+}
+
+function planningContextForStart(
+  input: NormalizedStart,
+  source: SourceContext | null,
+  storedVerification: NormalizedVerification | null,
+  arms: readonly DiscoveryArm[],
+  binding: InvariantProfileBinding,
+): ReturnType<typeof buildPlanningInvariants> {
+  const context = buildPlanningInvariants({
+    binding,
+    arm: planningArm(arms),
+    targetId: input.targetId ?? "planning",
+    targetName: input.targetName,
+    targetDescription: input.targetDescription,
+    targetUrl: input.targetUrl.length > 0 ? input.targetUrl : "http://127.0.0.1/",
+    instruction: input.instruction,
+    source,
+    revision: storedVerification?.revision ?? null,
+    base: storedVerification?.base ?? null,
+  });
+  assert(context.probes.length <= 128, "start planning probes bounded");
+  return context;
 }
 
 function buildStartPlan(args: StartPlanArgs): VerificationPlan {
-  const { input, storedVerification, freshContext, source, profile, regressions } = args;
+  const { input, storedVerification, freshContext, source, profile, regressions, arms } = args;
   const plan = buildVerificationPlan({
     profile,
     kind: input.verification.kind,
@@ -513,9 +666,83 @@ function buildStartPlan(args: StartPlanArgs): VerificationPlan {
     regressionScenarios: regressions,
     maxParallel: plannerMaxParallel(input.verification.freshTargets, args.activeCount),
     requestedDirections: input.requestedDirections,
+    arms,
+    riskDirections: args.riskDirections,
+    probes: args.probes,
+    invariants: args.invariants,
+    maxSteps: input.maxSteps,
   });
   assert(plan.directions.length >= 1, "start plan must contain a direction");
   return plan;
+}
+
+function buildStartPlanFor(args: {
+  readonly input: NormalizedStart;
+  readonly storedVerification: NormalizedVerification | null;
+  readonly freshContext: FreshVerificationContext | null;
+  readonly source: SourceContext | null;
+  readonly profile: VerificationProfile | null;
+  readonly regressions: readonly RegressionScenario[];
+  readonly activeCount: number;
+  readonly arms: readonly DiscoveryArm[];
+  readonly riskDirections: readonly PlannedDirection[];
+  readonly invariantBinding: InvariantProfileBinding;
+}): VerificationPlan {
+  const planningContext = planningContextForStart(
+    args.input,
+    args.source,
+    args.storedVerification,
+    args.arms,
+    args.invariantBinding,
+  );
+  const plan = buildStartPlan({
+    input: args.input,
+    storedVerification: args.storedVerification,
+    freshContext: args.freshContext,
+    source: args.source,
+    profile: args.profile,
+    regressions: args.regressions,
+    activeCount: args.activeCount,
+    arms: args.arms,
+    riskDirections: args.riskDirections,
+    probes: planningContext.probes,
+    invariants: planningContext.invariants,
+  });
+  assert(plan.directions.length >= 1, "start plan must contain a direction");
+  return plan;
+}
+
+function assertChromiumForEngine(engine: string): void {
+  assert(engine.length > 0, "browser engine must be present");
+  if (engine !== "chromium") return;
+  const chromium = chromiumStatus();
+  if (chromium.installed) return;
+  throw new SessionInputError(
+    `Chromium is not installed at ${chromium.executablePath}. ` +
+      `Run "${chromium.installCommand}" to install it.`,
+  );
+}
+
+function emptyQueuedArtifacts(): SessionRecord["artifacts"] {
+  const artifacts: SessionRecord["artifacts"] = {
+    video: null,
+    trace: null,
+    telemetry: null,
+    scenario: null,
+    plan: null,
+    report: null,
+    states: null,
+    coverage: null,
+    discovery: null,
+    directions: null,
+    model: null,
+    invariants: null,
+    crossLensLinks: null,
+    playwrightExport: null,
+    pytestExport: null,
+  };
+  assert(artifacts.model === null, "queued artifacts must be empty");
+  return artifacts;
 }
 
 function buildPlanForRun(
@@ -524,9 +751,24 @@ function buildPlanForRun(
   freshCtx: FreshVerificationContext | undefined,
 ): VerificationPlan {
   const regressions = record.targetRoot === null ? [] : loadRegressions(record.targetRoot);
+  const kind = record.verification?.kind ?? "explore";
+  const arms = record.verification?.discoveryArms ?? defaultDiscoveryArms(kind);
+  const binding = profileBindingFromRecord(record, record.targetRoot);
+  const planning = buildPlanningInvariants({
+    binding,
+    arm: planningArm(arms),
+    targetId: record.targetId ?? record.id,
+    targetName: record.targetName ?? null,
+    targetDescription: record.targetDescription ?? null,
+    targetUrl: record.targetUrl,
+    instruction: record.instruction,
+    source: record.source ?? null,
+    revision: record.verification?.revision ?? null,
+    base: record.verification?.base ?? null,
+  });
   const plan = buildVerificationPlan({
     profile,
-    kind: record.verification?.kind ?? "explore",
+    kind,
     revision: record.verification?.revision ?? null,
     base: record.verification?.base ?? null,
     targetMode: record.targetBinding?.mode ?? record.verification?.mode ?? null,
@@ -536,6 +778,10 @@ function buildPlanForRun(
     regressionScenarios: regressions,
     maxParallel: Math.min(MAX_PLANNED_DIRECTIONS, maxFreshTargets()),
     requestedDirections: null,
+    arms,
+    probes: planning.probes,
+    invariants: planning.invariants,
+    maxSteps: record.maxSteps,
   });
   assert(plan.directions.length >= 1, "rebuilt plan must have a direction");
   return plan;
@@ -709,6 +955,7 @@ function createQueuedRecords(
   model: string,
   groupId: string | null,
   startedAt: number,
+  invariantProfile: InvariantProfileBinding,
 ): SessionRecord[] {
   assert(plan.directions.length >= 1, "plan needs at least one direction");
   assert(plan.directions.length <= MAX_DIRECTIONS, "plan directions bounded");
@@ -718,21 +965,25 @@ function createQueuedRecords(
     const id = newSessionId();
     const record: SessionRecord = {
       id,
+      label: input.label,
       instruction: branchInstruction(input.instruction, direction, plan.directions.length),
       targetUrl: input.targetUrl,
-      maxSteps: input.maxSteps,
+      maxSteps: Math.min(input.maxSteps, direction.budget.browserActions),
       targetRoot: input.targetRoot,
       targetInstance: input.targetInstance,
       targetId: input.targetId,
       targetName: input.targetName,
       targetDescription: input.targetDescription,
-      source,
+      source: armPolicy(direction.arm).allowSource ? source : null,
       groupId,
       direction: direction.label,
       directionId: direction.id,
+      arm: direction.arm,
+      directionBudget: direction.budget,
       recording: input.recording,
       verification: storedVerification,
       targetBinding: null,
+      invariantProfile,
       model,
       status: "queued",
       verdict: "unknown",
@@ -743,18 +994,7 @@ function createQueuedRecords(
       finishedAt: null,
       durationMs: null,
       stepCount: 0,
-      artifacts: {
-        video: null,
-        trace: null,
-        telemetry: null,
-        scenario: null,
-        plan: null,
-        report: null,
-        states: null,
-        coverage: null,
-        playwrightExport: null,
-        pytestExport: null,
-      },
+      artifacts: emptyQueuedArtifacts(),
       usage: emptyUsage(),
     };
     sessions.push(record);
@@ -762,6 +1002,82 @@ function createQueuedRecords(
   assert(sessions.length === plan.directions.length, "queued sessions must match plan");
   assert(sessions.length <= MAX_DIRECTIONS, "queued sessions must stay bounded");
   return sessions;
+}
+
+function writeDiscoveryArtifacts(artifactsDir: string, result: AgentResult): string | null {
+  assert(artifactsDir.length > 0, "discovery artifacts need a directory");
+  if (result.discoveryPrepass === null && result.discoveryPlan === null) {
+    return null;
+  }
+  const payload = `${JSON.stringify({
+    version: 1,
+    prepass: result.discoveryPrepass,
+    plan: result.discoveryPlan,
+  }, null, 2)}\n`;
+  assert(payload.length > 0, "discovery artifact must not be empty");
+  assert(payload.length <= MAX_REPORT_ARTIFACT_CHARS, "discovery artifact must stay bounded");
+  writeFileSync(join(artifactsDir, "discovery.json"), payload);
+  if (result.discoveryPlan !== null) {
+    const planText = `${JSON.stringify(result.discoveryPlan, null, 2)}\n`;
+    assert(planText.length <= MAX_REPORT_ARTIFACT_CHARS, "discovery plan artifact bounded");
+    writeFileSync(join(artifactsDir, "discovery-plan.json"), planText);
+  }
+  return "discovery.json";
+}
+
+function writeDirectionsArtifact(
+  artifactsDir: string,
+  plan: VerificationPlan,
+  direction: PlannedDirection,
+  planning: RiskPlanResult | null,
+): string {
+  assert(artifactsDir.length > 0, "directions artifact needs an artifacts dir");
+  assert(direction.arm.length > 0, "directions artifact needs an arm");
+  const payload = {
+    version: 1,
+    arms: plan.arms,
+    selectedDirection: direction,
+    directions: plan.directions.filter((item) => item.arm === direction.arm),
+    riskPlan: planning,
+    dropped: planning?.dropped ?? [],
+    plannerError: planning?.error ?? null,
+  };
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  assert(
+    text.length > 0 && text.length <= MAX_REPORT_ARTIFACT_CHARS,
+    "directions artifact bounded",
+  );
+  writeFileSync(join(artifactsDir, "directions.json"), text);
+  assert(existsSync(join(artifactsDir, "directions.json")), "directions artifact written");
+  return "directions.json";
+}
+
+function writeCrossLensArtifact(
+  artifactsDir: string,
+  sessionId: string,
+  groupId: string,
+  arm: DiscoveryArm,
+  links: readonly import("../core/invariants/links.ts").CrossLensLink[],
+): void {
+  assert(artifactsDir.length > 0 && sessionId.length > 0, "cross-lens artifact needs identity");
+  assert(groupId.length > 0 && arm.length > 0, "cross-lens artifact needs group and arm");
+  const text = `${JSON.stringify({
+    version: 1,
+    sessionId,
+    groupId,
+    arm,
+    links,
+  }, null, 2)}\n`;
+  assert(text.length > 0 && text.length <= MAX_REPORT_ARTIFACT_CHARS,
+    "cross-lens artifact bounded");
+  writeFileSync(join(artifactsDir, "cross-lens-links.json"), text);
+  assert(existsSync(join(artifactsDir, "cross-lens-links.json")),
+    "cross-lens artifact written");
+}
+
+function isTerminalStatus(status: SessionStatus): boolean {
+  assert(status.length > 0, "session status must exist");
+  return status === "completed" || status === "failed" || status === "stopped";
 }
 
 function persistConfirmedRegressions(
@@ -772,6 +1088,7 @@ function persistConfirmedRegressions(
   findings: readonly Finding[],
   verdict: SessionVerdict,
   revision: string | null,
+  finalInvariants: readonly import("../core/invariants/invariant.ts").Invariant[],
 ): void {
   assert(root.length > 0, "regression persistence needs a target root");
   const incoming: RegressionScenario[] = [];
@@ -795,6 +1112,14 @@ function persistConfirmedRegressions(
           sourceSessionId: sessionId,
           lastRevision: revision,
           verdictAtCapture: verdict,
+          invariantId: finding.invariantId ?? null,
+          invariantProvenance: finding.invariantId === undefined
+            ? null
+            : finalInvariants.find((item) => item.id === finding.invariantId)?.provenance ?? null,
+          oracleSignature: finding.oracleSignature ?? null,
+          profileId: finding.profileId ?? null,
+          profileRevision: finding.profileRevision ?? null,
+          profileHash: finding.profileHash ?? null,
         }),
       );
     } catch {
@@ -811,7 +1136,10 @@ export class SessionManager {
   private readonly targets: TargetStore;
   private readonly catalog: ModelCatalog;
   private readonly orchestrator: FreshTargetProvisioner;
+  private readonly riskPlanner: RiskPlanner;
   private readonly active = new Map<string, ActiveSession>();
+  private readonly queued = new Map<string, SessionRecord>();
+  private readonly queuedOrder: string[] = [];
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readonly freshContexts = new Map<string, FreshVerificationContext>();
   private readonly preparedPlans = new Map<string, PreparedPlan>();
@@ -825,6 +1153,7 @@ export class SessionManager {
       ? new RemoteFreshTargetOrchestrator({ endpoint: runnerUrl })
       : null;
     this.orchestrator = options.freshOrchestrator ?? remote ?? new FreshTargetOrchestrator();
+    this.riskPlanner = options.riskPlanner ?? planRiskDirections;
   }
 
   subscribe(id: string, afterSeq: number, listener: EventListener): () => void {
@@ -891,12 +1220,83 @@ export class SessionManager {
     };
   }
 
+  private async planRiskFor(
+    input: NormalizedStart,
+    source: SourceContext | null,
+    profile: VerificationProfile | null,
+    regressions: readonly RegressionScenario[],
+    storedVerification: NormalizedVerification | null,
+    freshContext: FreshVerificationContext | null,
+    arms: readonly DiscoveryArm[],
+    model: string,
+  ): Promise<RiskPlanResult | null> {
+    if (!arms.includes("white-box") || source === null || source.changedFiles.length === 0) {
+      return null;
+    }
+    if (profile !== null && profile.claims.length > 0) {
+      return null;
+    }
+    if (regressions.length > 0) {
+      return null;
+    }
+    const requested = input.requestedDirections;
+    const blackCount = arms.includes("black-box") ? 1 : 0;
+    const defaultCap = arms.length > 1 ? 3 : 4;
+    const maxDirections = Math.min(
+      MAX_RISK_DIRECTIONS,
+      Math.max(1, requested === null ? defaultCap : requested - blackCount),
+    );
+    assert(maxDirections >= 1 && maxDirections <= MAX_RISK_DIRECTIONS, "risk direction cap");
+    const startedAt = performance.now();
+    try {
+      const result = await this.riskPlanner({
+        model,
+        sessionId: newSessionId(),
+        kind: input.verification.kind,
+        revision: storedVerification?.revision ?? freshContext?.expectedRevision ?? null,
+        base: storedVerification?.base ?? input.verification.base,
+        targetName: input.targetName,
+        targetDescription: input.targetDescription,
+        targetUrl: input.targetUrl,
+        source,
+        profile,
+        manifestGaps: freshContext?.manifest.gaps ?? [],
+        maxDirections,
+        maxSteps: input.maxSteps,
+      });
+      assert(result.version === 1, "risk plan result version must be one");
+      assert(result.directions.length <= maxDirections, "risk result respects cap");
+      return result;
+    } catch (error) {
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+      return {
+        version: 1,
+        arm: "white-box",
+        model,
+        kind: input.verification.kind,
+        revision: storedVerification?.revision ?? freshContext?.expectedRevision ?? null,
+        base: storedVerification?.base ?? input.verification.base,
+        changedFiles: [...source.changedFiles],
+        allowedFilesCount: 0,
+        maxDirections,
+        durationMs,
+        promptChars: 0,
+        rawText: null,
+        directions: [],
+        dropped: [],
+        error: `risk planner failed: ${messageOf(error)}`,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: null, estimated: false },
+      };
+    }
+  }
+
   async plan(raw: Partial<StartSessionRequest>): Promise<{
     readonly plan: VerificationPlan;
     readonly source: SourceContext | null;
     readonly verification: NormalizedVerification | null;
     readonly targetRoot: string | null;
     readonly targetInstance: string | null;
+    readonly planning: RiskPlanResult | null;
   }> {
     assert(raw !== null && typeof raw === "object", "plan request must be an object");
     const planRaw = raw.instruction === undefined || raw.instruction === null
@@ -904,26 +1304,53 @@ export class SessionManager {
       : raw;
     const input = normalizeInput(planRaw, this.targets);
     const freshContext = await resolveStartFreshContext(input);
-    const storedVerification = normalizeVerificationRecord(input.verification, freshContext);
     const source = await loadSourceContext(input.repoRoot);
     const profile = readProfileForStart(input.targetRoot);
+    const invariantBinding = resolveBindingForStart(input);
     const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
-    const plan = buildStartPlan({
+    const arms = resolveArmsForInput(input, source);
+    const storedVerification = normalizeVerificationRecord(
+      input.verification,
+      freshContext,
+      arms,
+    );
+    let planning: RiskPlanResult | null = null;
+    try {
+      const resolved = await resolveRunModel(this.catalog, input.requestedModel);
+      planning = await this.planRiskFor(
+        input,
+        source,
+        profile,
+        regressions,
+        storedVerification,
+        freshContext,
+        arms,
+        resolved.model,
+      );
+    } catch {
+      planning = null;
+    }
+    const plan = buildStartPlanFor({
       input,
       storedVerification,
       freshContext,
       source,
       profile,
       regressions,
-      activeCount: this.active.size,
+      activeCount: this.active.size + this.queued.size,
+      arms,
+      riskDirections: planning?.directions ?? [],
+      invariantBinding,
     });
     assert(plan.directions.length >= 1, "plan preview needs at least one direction");
+    assert(invariantBinding.hash.length === 64, "plan preview profile hash must be bounded");
     return {
       plan,
       source,
       verification: storedVerification,
       targetRoot: input.targetRoot,
       targetInstance: input.targetInstance,
+      planning,
     };
   }
 
@@ -931,6 +1358,13 @@ export class SessionManager {
     const sessions = this.store.list();
     assert(sessions.length <= 100, "listed sessions must stay bounded");
     return sessions;
+  }
+
+  crossLensLinks(groupId: string): readonly import("../core/invariants/links.ts").CrossLensLink[] {
+    assert(/^g-[a-z0-9-]+$/.test(groupId), "cross-lens group id must be valid");
+    const links = buildCrossLensLinks(this.store.list(), groupId);
+    assert(links.every((link) => link.groupId === groupId), "cross-lens links match group");
+    return links;
   }
 
   detail(id: string): SessionDetail | null {
@@ -948,37 +1382,45 @@ export class SessionManager {
     assert(raw !== null && typeof raw === "object", "session request must be an object");
     assert(this.active.size <= maxActiveSessions(), "active session count must stay bounded");
     const input = normalizeInput(raw, this.targets);
+    assertChromiumForEngine(input.verification.browserEngine);
     const resolved = await resolveRunModel(this.catalog, input.requestedModel);
-    const limit = maxActiveSessions();
-    const chromium = chromiumStatus();
-    if (input.verification.browserEngine === "chromium" && !chromium.installed) {
-      throw new SessionInputError(
-        `Chromium is not installed at ${chromium.executablePath}. ` +
-          `Run "${chromium.installCommand}" to install it.`,
-      );
-    }
     const freshContext = await resolveStartFreshContext(input);
+    const source = await loadSourceContext(input.repoRoot);
+    const profile = readProfileForStart(input.targetRoot);
+    const invariantBinding = resolveBindingForStart(input);
+    const regressions = input.targetRoot === null ? [] : loadRegressions(input.targetRoot);
+    const arms = resolveArmsForInput(input, source);
     const storedVerification = normalizeVerificationRecord(
       input.verification,
       freshContext,
+      arms,
     );
-    const source = await loadSourceContext(input.repoRoot);
-    const profile = readProfileForStart(input.targetRoot);
-    const regressions = input.targetRoot === null
-      ? []
-      : loadRegressions(input.targetRoot);
-    const plan = buildStartPlan({
+    const planning = await this.planRiskFor(
+      input,
+      source,
+      profile,
+      regressions,
+      storedVerification,
+      freshContext,
+      arms,
+      resolved.model,
+    );
+    const plan = buildStartPlanFor({
       input,
       storedVerification,
       freshContext,
       source,
       profile,
       regressions,
-      activeCount: this.active.size,
+      activeCount: this.active.size + this.queued.size,
+      arms,
+      riskDirections: planning?.directions ?? [],
+      invariantBinding,
     });
-    if (this.active.size + plan.directions.length > limit) {
+    const pending = this.active.size + this.queued.size + plan.directions.length;
+    if (pending > MAX_PENDING_SESSIONS) {
       throw new SessionInputError(
-        `too many active sessions (limit ${limit}); wait for one to finish`,
+        `too many pending sessions (limit ${MAX_PENDING_SESSIONS}); wait for sessions to finish`,
       );
     }
     const groupId = plan.directions.length > 1
@@ -993,35 +1435,101 @@ export class SessionManager {
       resolved.model,
       groupId,
       startedAt,
+      invariantBinding,
     );
+    this.enqueueRecords(sessions, plan, planning, freshContext);
+    this.drainQueue();
+    assert(sessions.length === plan.directions.length, "created sessions match plan");
+    assert(sessions.length <= MAX_DIRECTIONS, "created sessions must stay bounded");
+    return { sessions, groupId };
+  }
+
+  private enqueueRecords(
+    sessions: readonly SessionRecord[],
+    plan: VerificationPlan,
+    planning: RiskPlanResult | null,
+    freshContext: FreshVerificationContext | null,
+  ): void {
+    assert(sessions.length <= MAX_DIRECTIONS, "queued records must stay bounded");
     for (const record of sessions) {
       const direction = selectDirection(plan, record);
       this.store.create(record);
       if (freshContext !== null) {
         this.freshContexts.set(record.id, freshContext);
       }
-      this.preparedPlans.set(record.id, { plan, direction });
+      this.preparedPlans.set(record.id, { plan, direction, planning });
+      this.queued.set(record.id, record);
+      this.queuedOrder.push(record.id);
+    }
+    assert(this.queuedOrder.length <= MAX_PENDING_SESSIONS, "queued order must be bounded");
+  }
+
+  private drainQueue(): void {
+    const limit = maxActiveSessions();
+    while (this.active.size < limit && this.queuedOrder.length > 0) {
+      const id = this.queuedOrder.shift();
+      assert(id !== undefined, "queued session id must exist");
+      const record = this.queued.get(id);
+      this.queued.delete(id);
+      if (record === undefined || this.active.has(id)) {
+        continue;
+      }
+      assert(record.id === id, "queued record id must match queue id");
+      assert(!this.active.has(id), "session cannot be active and queued");
       const controller = new AbortController();
-      this.active.set(record.id, {
+      this.active.set(id, {
         controller,
         gate: new PauseGate(),
         browser: null,
         takeoverSeq: 0,
       });
-      void this.run(record.id, record, controller);
+      void this.run(id, record, controller);
     }
-    assert(sessions.length === plan.directions.length, "started session count matches plan");
-    assert(sessions.length <= MAX_DIRECTIONS, "started sessions must stay bounded");
-    return { sessions, groupId };
+    assert(this.active.size <= limit, "active sessions must stay bounded after drain");
+    assert(this.queued.size <= MAX_PENDING_SESSIONS, "queued sessions must stay bounded");
   }
 
   stop(id: string): boolean {
     assert(id.length > 0, "stop needs a session id");
     const active = this.active.get(id);
-    if (active === undefined) {
+    if (active !== undefined) {
+      active.controller.abort();
+      return true;
+    }
+    const queued = this.queued.get(id);
+    if (queued === undefined) {
       return false;
     }
-    active.controller.abort();
+    this.queued.delete(id);
+    const index = this.queuedOrder.indexOf(id);
+    if (index >= 0) {
+      this.queuedOrder.splice(index, 1);
+    }
+    this.preparedPlans.delete(id);
+    this.freshContexts.delete(id);
+    const finishedAt = Date.now();
+    const record: SessionRecord = {
+      ...queued,
+      status: "stopped",
+      verdict: "unknown",
+      error: "Stopped by user",
+      finishedAt,
+      durationMs: Math.max(0, finishedAt - queued.startedAt),
+    };
+    this.store.writeMeta(record);
+    this.emitSystemEvent(id, "session.status", {
+      status: "stopped",
+      verdict: "unknown",
+      durationMs: record.durationMs,
+      error: record.error,
+    });
+    this.emitSystemEvent(id, "session.done", {
+      status: "stopped",
+      verdict: "unknown",
+      durationMs: record.durationMs,
+      error: record.error,
+    });
+    assert(!this.queued.has(id), "stopped queued session must leave queue");
     return true;
   }
 
@@ -1128,39 +1636,24 @@ export class SessionManager {
         session.finishedAt === null &&
         (session.status === "queued" || session.status === "running"),
     );
-    let started = 0;
+    const recovered: string[] = [];
     for (const session of sessions.slice(0, MAX_SESSIONS_RECOVERED)) {
-      if (this.active.has(session.id)) {
+      if (this.active.has(session.id) || this.queued.has(session.id)) {
         continue;
       }
-      if (this.active.size >= maxActiveSessions()) {
-        this.markRecoveryFailed(session);
-        continue;
+      if (recovered.length >= MAX_PENDING_SESSIONS) {
+        break;
       }
-      const controller = new AbortController();
-      this.active.set(session.id, {
-        controller,
-        gate: new PauseGate(),
-        browser: null,
-        takeoverSeq: 0,
-      });
-      void this.run(session.id, session, controller);
-      started += 1;
+      const record: SessionRecord = { ...session, status: "queued" };
+      this.store.writeMeta(record);
+      this.queued.set(record.id, record);
+      this.queuedOrder.push(record.id);
+      recovered.push(record.id);
     }
-    assert(started <= MAX_SESSIONS_RECOVERED, "recovered sessions must stay bounded");
-    return started;
-  }
-
-  private markRecoveryFailed(session: SessionRecord): void {
-    assert(session.id.length > 0, "failed recovery needs a session id");
-    const now = Date.now();
-    this.store.writeMeta({
-      ...session,
-      status: "failed",
-      error: "Too many unfinished sessions to recover",
-      finishedAt: now,
-      durationMs: Math.max(0, now - session.startedAt),
-    });
+    this.drainQueue();
+    assert(recovered.length <= MAX_SESSIONS_RECOVERED, "recovered sessions must stay bounded");
+    assert(recovered.every((id) => this.queued.has(id) || this.active.has(id)), "recovered");
+    return recovered.length;
   }
 
   private async launchBrowser(
@@ -1169,6 +1662,11 @@ export class SessionManager {
     emit: (type: string, data: Record<string, unknown>) => void,
     profile: VerificationProfile | null,
     targetUrl: string,
+    symbolExtractors: Readonly<Record<
+      string,
+      import("../core/invariants/profile.ts").SymbolExtractor
+    >>,
+    invariantProfile: InvariantProfile,
   ): Promise<{ readonly browser: SerializedBrowser; readonly snapshot: BrowserSnapshot }> {
     assert(record.targetUrl.length > 0, "browser target URL must be set");
     assert(id.length > 0, "browser session id must be set");
@@ -1183,6 +1681,10 @@ export class SessionManager {
         profile,
         record.verification?.driverConfig.faults.plan ?? null,
       ),
+      symbolExtractors,
+      actionWaitMs: invariantProfile.tolerances.debounceMs,
+      eventualConsistencyMs: invariantProfile.tolerances.eventualConsistencyMs,
+      isIgnoredRoute: (route) => isIgnoredRoute(invariantProfile, route),
       onLog: (entry: BrowserLogEntry) => emit("log", { channel: entry.channel, ...entry.data }),
     });
     const browser = new SerializedBrowser(driver);
@@ -1368,6 +1870,7 @@ export class SessionManager {
       durationMs,
       error: state.error,
     });
+    this.drainQueue();
   }
 
   private createEmitter(
@@ -1548,12 +2051,16 @@ export class SessionManager {
           rules: profile.proxyFaults.length,
         });
       }
+      const invariantBinding = profileBindingFromRecord(record, record.targetRoot);
+      const symbolExtractors = profileExtractors(invariantBinding.config);
       const launched = await this.launchBrowser(
         id,
         record,
         emit,
         profile,
         browserTargetUrl,
+        symbolExtractors,
+        invariantBinding.config,
       );
       browser = launched.browser;
       if (controller.signal.aborted) {
@@ -1567,15 +2074,62 @@ export class SessionManager {
       this.preparedPlans.delete(id);
       const plan = prepared?.plan ?? buildPlanForRun(record, profile, freshCtx);
       const direction = prepared?.direction ?? selectDirection(plan, record);
+      const planning = direction.arm === "white-box" ? (prepared?.planning ?? null) : null;
       const selectedRegressions = regressions.filter((scenario) =>
         plan.selectedRegressionIds.includes(scenario.id) &&
         direction.regressionIds.includes(scenario.id)
       );
-      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), plan);
+      const sessionPlan = planForArm(plan, direction.arm);
+      const planArtifact = writeVerificationPlan(this.store.artifactsDir(id), sessionPlan);
       state.artifacts = { ...state.artifacts, plan: planArtifact };
-      emit("plan", { plan });
+      const directionsArtifact = writeDirectionsArtifact(
+        this.store.artifactsDir(id),
+        sessionPlan,
+        direction,
+        planning,
+      );
+      state.artifacts = { ...state.artifacts, directions: directionsArtifact };
+      emit("plan", { plan: sessionPlan });
+      emit("directions", {
+        directionId: direction.id,
+        arm: direction.arm,
+        source: direction.source,
+        riskHypotheses: direction.riskHypotheses.length,
+        plannerError: planning?.error ?? null,
+      });
       const launchedShell = await this.launchShell(id, record, profile, emit);
       shell = launchedShell?.driver ?? null;
+      const invariantContext = buildSessionInvariants({
+        record,
+        binding: invariantBinding,
+        snapshot: launched.snapshot,
+        shellAvailable: shell !== null,
+        arm: direction.arm,
+      });
+      writeInvariantArtifacts(
+        this.store.artifactsDir(id),
+        record,
+        invariantContext,
+        direction.arm,
+        invariantContext.invariants,
+      );
+      state.artifacts = {
+        ...state.artifacts,
+        model: "model.json",
+        invariants: "invariants.json",
+      };
+      emit("invariant_model", {
+        profileId: invariantBinding.id,
+        profileRevision: invariantBinding.revision,
+        profileHash: invariantBinding.hash,
+        arm: direction.arm,
+        invariants: invariantContext.invariants.length,
+        rejected: invariantContext.rejected.length,
+        skipped: invariantContext.skipped.length,
+        probes: invariantContext.probes.length,
+      });
+      const discoveryEnabled = discoveryRedesignEnabled() &&
+        (profile === null || profile.claims.length === 0);
       const result = await runAgent({
         sessionId: id,
         instruction: record.instruction,
@@ -1591,16 +2145,46 @@ export class SessionManager {
         shellServices: launchedShell?.services ?? [],
         control: this.active.get(id)?.gate ?? null,
         initialSnapshot: launched.snapshot,
+        discoveryEnabled,
+        arm: direction.arm,
+        invariantProfile: invariantBinding.config,
+        invariantProfileHash: invariantBinding.hash,
+        targetModel: invariantContext.model,
+        targetInvariants: invariantContext.invariants,
+        targetProbes: invariantContext.probes,
+        direction,
         state: {
           load: () => this.store.readAgentState(id),
           save: (checkpoint: AgentCheckpoint) => this.store.writeAgentState(id, checkpoint),
         },
         onEvent: agentEvent,
       });
+      const finalInvariantContext: SessionInvariantContext = {
+        ...invariantContext,
+        model: modelWithStateGraph(invariantContext.model, result.stateGraph),
+      };
+      const runtimeFeedback = applyRuntimeInvariants({
+        model: finalInvariantContext.model,
+        arm: direction.arm,
+        binding: invariantBinding,
+        invariants: invariantContext.invariants,
+        evaluations: result.invariantEvaluations,
+        observations: result.observations,
+      });
+      emit("invariant_runtime", {
+        evaluations: result.invariantEvaluations.length,
+        observations: result.observations.length,
+        applied: runtimeFeedback.appliedEvaluations,
+        traceInvariants: runtimeFeedback.addedTrace,
+      });
       const statesText = `${JSON.stringify(result.stateGraph, null, 2)}\n`;
       assert(statesText.length <= MAX_REPORT_ARTIFACT_CHARS, "states artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "states.json"), statesText);
       state.artifacts = { ...state.artifacts, states: "states.json" };
+      const discoveryArtifact = writeDiscoveryArtifacts(this.store.artifactsDir(id), result);
+      if (discoveryArtifact !== null) {
+        state.artifacts = { ...state.artifacts, discovery: discoveryArtifact };
+      }
       emit("state_graph", {
         nodes: result.stateGraph.nodes.length,
         edges: result.stateGraph.edges.length,
@@ -1655,6 +2239,15 @@ export class SessionManager {
           scenario: result.scenario,
           scenarioOverflow: result.scenarioOverflow,
           candidates: result.candidates,
+          invariants: runtimeFeedback.invariants,
+          arm: direction.arm,
+          symbolExtractors,
+          invariantProfile: {
+            id: invariantBinding.id,
+            revision: invariantBinding.revision,
+            hash: invariantBinding.hash,
+          },
+          invariantProfileConfig: invariantBinding.config,
           legacyFindings: result.findings,
           detectors,
           budgetExhausted: result.budgetExhausted,
@@ -1669,6 +2262,11 @@ export class SessionManager {
           shellBackend: record.verification?.driverConfig.shell.driver ?? "target-exec",
           faultPlan: record.verification?.driverConfig.faults.plan ?? null,
           proxyUrl: proxy?.entryUrl ?? null,
+          timeoutMs: Math.min(1_800_000, Math.max(300_000, record.maxSteps * 5_000)),
+          shrink: invariantBinding.config.explorationPolicy.shrink,
+          reproductionRetries: verified
+            ? invariantBinding.config.explorationPolicy.retry
+            : 0,
           signal: controller.signal,
         });
       } finally {
@@ -1681,9 +2279,58 @@ export class SessionManager {
       }
       state.verdict = referee.verdict;
       state.summary = result.summary;
-      state.findings = referee.findings;
+      const reviewed = applyReviewPolicy({
+        findings: referee.findings,
+        candidates: result.candidates,
+        invariants: runtimeFeedback.invariants,
+        profile: invariantBinding.config,
+        nowMs: Date.now(),
+      });
+      state.findings = reviewed.findings;
       state.quarantinedFindings = referee.quarantinedFindings;
       state.referee = referee.report;
+      if (reviewed.waived > 0) {
+        emit("findings_waived", { count: reviewed.waived });
+      }
+      if (record.groupId !== undefined && record.groupId !== null && record.groupId.length > 0) {
+        const groupId = record.groupId;
+        const arm = record.arm ?? direction.arm;
+        const others = this.store.list().filter((session) =>
+          session.groupId === groupId && session.id !== id
+        );
+        const current: SessionRecord = {
+          ...record,
+          arm,
+          findings: state.findings,
+        };
+        const links = buildCrossLensLinks([...others, current], groupId);
+        writeCrossLensArtifact(this.store.artifactsDir(id), id, groupId, arm, links);
+        for (const session of others) {
+          if (!isTerminalStatus(session.status) || session.arm === null ||
+            session.arm === undefined) continue;
+          const dir = this.store.artifactsDir(session.id);
+          if (!existsSync(dir)) continue;
+          writeCrossLensArtifact(dir, session.id, groupId, session.arm, links);
+        }
+        state.artifacts = { ...state.artifacts, crossLensLinks: "cross-lens-links.json" };
+        emit("cross_lens_links", { groupId, links: links.length });
+      }
+      const finalInvariants = finalizeInvariants(
+        runtimeFeedback.invariants,
+        result.candidates,
+        referee.report,
+      );
+      writeInvariantArtifacts(
+        this.store.artifactsDir(id),
+        record,
+        finalInvariantContext,
+        direction.arm,
+        finalInvariants,
+        {
+          observations: result.observations.length,
+          evaluations: result.invariantEvaluations,
+        },
+      );
       if (record.targetRoot !== null && referee.findings.length > 0) {
         try {
           persistConfirmedRegressions(
@@ -1691,9 +2338,10 @@ export class SessionManager {
             id,
             result.candidates,
             result.scenario,
-            referee.findings,
+            state.findings,
             referee.verdict,
             record.targetBinding?.revision ?? record.verification?.revision ?? null,
+            finalInvariants,
           );
         } catch (caught) {
           state.error = state.error ?? `regression persistence failed: ${messageOf(caught)}`;
@@ -1722,15 +2370,19 @@ export class SessionManager {
       const reportText = `${JSON.stringify({
         version: 1,
         sessionId: id,
-        plan,
+        plan: sessionPlan,
         referee: referee.report,
-        findings: referee.findings,
+        findings: state.findings,
         quarantinedFindings: referee.quarantinedFindings,
         scenario: "scenario.json",
       }, null, 2)}\n`;
       assert(reportText.length <= MAX_REPORT_ARTIFACT_CHARS, "report artifact must stay bounded");
       writeFileSync(join(this.store.artifactsDir(id), "report.json"), reportText);
-      const coverage = buildCoverageReport({
+      const selectedRegressionSet = new Set(plan.selectedRegressionIds);
+      const regressionOutcomes = referee.report.candidates.filter((candidate) =>
+        selectedRegressionSet.has(candidate.candidateId)
+      );
+      const coverageBase = buildCoverageReport({
         sessionId: id,
         states: {
           nodes: result.stateGraph.nodes.length,
@@ -1741,8 +2393,30 @@ export class SessionManager {
         selectedClaims: direction.claimIds,
         selectedRegressionIds: plan.selectedRegressionIds,
         claims: referee.report.claims,
+        regressions: regressionOutcomes,
         detectorIssues: referee.report.detectorIssues,
         gaps: plan.gaps,
+      });
+      const invariantCoverage: InvariantCoverageMatrix = buildCoverageMatrix(
+        finalInvariantContext.model,
+        finalInvariants,
+        { sessionId: id },
+      );
+      const invariantGaps = invariantCoverageGaps(
+        finalInvariants,
+        result.invariantEvaluations,
+      );
+      const coverage = {
+        ...coverageBase,
+        arm: direction.arm,
+        profile: profileStamp(invariantBinding),
+        invariantCoverage,
+        invariantGaps,
+      };
+      emit("invariant_coverage", {
+        covered: invariantCoverage.coveredCount,
+        uncovered: invariantCoverage.uncoveredCount,
+        gaps: invariantGaps.length,
       });
       const coverageText = `${JSON.stringify(coverage, null, 2)}\n`;
       assert(coverageText.length <= MAX_REPORT_ARTIFACT_CHARS, "coverage artifact bound");

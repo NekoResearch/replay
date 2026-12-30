@@ -4,6 +4,7 @@ import type {
   Health,
   ModelsResponse,
   PublicSettings,
+  PlanPreviewResponse,
   SessionDetail,
   SessionRecord,
 } from "./types";
@@ -70,6 +71,27 @@ export async function apiGet<T>(path: string): Promise<T> {
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   return apiRequest<T>("POST", path, body);
+}
+
+export async function previewPlan(body: unknown): Promise<PlanPreviewResponse> {
+  return apiPostWithTimeout<PlanPreviewResponse>("/api/plans", body, 75_000);
+}
+
+async function apiPostWithTimeout<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<T> {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 120_000) {
+    throw new Error("API timeout must be an integer in [1000, 120000] ms");
+  }
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return readResponse<T>(response);
 }
 
 export async function apiRequest<T>(method: string, path: string, body?: unknown): Promise<T> {

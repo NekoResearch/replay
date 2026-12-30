@@ -22,6 +22,8 @@ import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 
 import { apiPost, artifactUrl, fetchSessionDetail } from "@/api";
+import { ArmBadge } from "@/components/arm-badge";
+import { SessionDirectionCard } from "@/components/SessionDirectionCard";
 import { getCached, setCached } from "@/cache";
 import { EvidenceImage } from "@/components/evidence-image";
 import { ProviderIcon } from "@/components/ProviderIcon";
@@ -55,6 +57,7 @@ import type {
   BrowserSnapshot,
   Finding,
   RefereeReport,
+  SessionArtifacts,
   SessionDetail,
   SessionEvent,
   SessionRecord,
@@ -636,6 +639,31 @@ function SessionMetaContent({
         label="coverage.json"
       />
       <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.discovery ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="discovery.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.directions ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="directions.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.model ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="model.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.invariants ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="invariants.json"
+      />
+      <ArtifactLink
+        href={artifactUrl(session.id, session.artifacts.crossLensLinks ?? null)}
+        icon={<FileJson className="size-3.5" />}
+        label="cross-lens-links.json"
+      />
+      <ArtifactLink
         href={artifactUrl(session.id, session.artifacts.telemetry)}
         icon={<FileJson className="size-3.5" />}
         label="telemetry.json"
@@ -866,6 +894,7 @@ function SessionHeader({
           {statusBadge(session.status)}
           {session.verdict !== "unknown" ? verdictBadge(session.verdict) : null}
           {session.direction ? <Badge variant="secondary">{session.direction}</Badge> : null}
+          {session.arm ? <ArmBadge arm={session.arm} /> : null}
           {session.source ? <SourceBadge source={session.source} /> : null}
           {session.verification ? (
             <Badge variant="secondary">{session.verification.kind}</Badge>
@@ -877,7 +906,7 @@ function SessionHeader({
           className="line-clamp-2 break-words text-sm text-foreground"
           title={session.instruction}
         >
-          {session.instruction}
+          {session.label ?? session.instruction}
         </CardDescription>
         <SessionActionButtons
           onStop={onStop}
@@ -1531,6 +1560,40 @@ function usageFromEvent(event: SessionEvent): SessionRecord["usage"] | null {
   };
 }
 
+const ARTIFACT_KEYS: readonly (keyof SessionArtifacts)[] = [
+  "video",
+  "trace",
+  "telemetry",
+  "scenario",
+  "plan",
+  "report",
+  "states",
+  "coverage",
+  "discovery",
+  "directions",
+  "model",
+  "invariants",
+  "crossLensLinks",
+  "playwrightExport",
+  "pytestExport",
+];
+
+function artifactsFromEvent(event: SessionEvent): Partial<SessionArtifacts> | null {
+  if (event.type !== "artifacts") {
+    return null;
+  }
+  const patch: Record<string, string | null> = {};
+  let count = 0;
+  for (const key of ARTIFACT_KEYS) {
+    const value = event.data[key];
+    if (typeof value === "string" || value === null) {
+      patch[key] = value;
+      count += 1;
+    }
+  }
+  return count > 0 ? (patch as Partial<SessionArtifacts>) : null;
+}
+
 function applyStreamEvent(
   previous: SessionDetail | null,
   event: SessionEvent,
@@ -1541,10 +1604,14 @@ function applyStreamEvent(
   const nextStatus =
     event.type === "session.status" ? String(event.data["status"] ?? "") : "";
   const usage = usageFromEvent(event);
+  const artifacts = artifactsFromEvent(event);
   const session: SessionRecord = {
     ...previous.session,
     ...(nextStatus ? { status: nextStatus as SessionRecord["status"] } : {}),
     ...(usage !== null ? { usage } : {}),
+    ...(artifacts !== null
+      ? { artifacts: { ...previous.session.artifacts, ...artifacts } }
+      : {}),
   };
   return { ...previous, session, events: [...previous.events, event] };
 }
@@ -1988,6 +2055,110 @@ function SessionTabs({
   );
 }
 
+export interface InvariantCoverageSummary {
+  readonly invariantCoverage?: {
+    readonly coveredCount?: number;
+    readonly uncoveredCount?: number;
+    readonly uncovered?: readonly string[];
+  };
+}
+
+interface InvariantArtifactSummary {
+  readonly profile?: {
+    readonly id?: string;
+    readonly revision?: string;
+    readonly hash?: string | null;
+  };
+  readonly arm?: string;
+  readonly coverageSummary?: string;
+  readonly invariants?: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly kind: string;
+    readonly provenance: string;
+    readonly confidence: string;
+    readonly validationStatus: string;
+  }[];
+}
+
+function InvariantModelCard({ session }: { readonly session: SessionRecord }) {
+  const invariantsUrl = artifactUrl(session.id, session.artifacts.invariants ?? null);
+  const coverageUrl = artifactUrl(session.id, session.artifacts.coverage ?? null);
+  const [artifact, setArtifact] = useState<InvariantArtifactSummary | null>(null);
+  const [coverage, setCoverage] = useState<InvariantCoverageSummary | null>(null);
+  useEffect(() => {
+    if (invariantsUrl === null) {
+      setArtifact(null);
+      setCoverage(null);
+      return;
+    }
+    let cancelled = false;
+    void fetch(invariantsUrl)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((value: unknown) => {
+        if (!cancelled && typeof value === "object" && value !== null) {
+          setArtifact(value as InvariantArtifactSummary);
+        }
+      })
+      .catch(() => undefined);
+    if (coverageUrl !== null) {
+      void fetch(coverageUrl)
+        .then((response) => (response.ok ? response.json() : null))
+        .then((value: unknown) => {
+          if (!cancelled && typeof value === "object" && value !== null) {
+            setCoverage(value as InvariantCoverageSummary);
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [invariantsUrl, coverageUrl]);
+  if (artifact === null) return null;
+  const invariants = artifact.invariants ?? [];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Target invariant model</CardTitle>
+        <CardDescription>
+          Profile {artifact.profile?.id ?? "default"} rev {artifact.profile?.revision ?? "1"}
+          {artifact.profile?.hash ? ` · ${artifact.profile.hash.slice(0, 12)}` : ""}
+          {artifact.arm ? ` · ${artifact.arm}` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-xs">
+        <div className="text-muted-foreground">
+          {artifact.coverageSummary ?? `${invariants.length} invariants`}
+          {coverage?.invariantCoverage ? (
+            <span>
+              {" "}· coverage {coverage.invariantCoverage.coveredCount ?? 0} covered,{" "}
+              {coverage.invariantCoverage.uncoveredCount ?? 0} open
+            </span>
+          ) : null}
+        </div>
+        {coverage?.invariantCoverage?.uncovered?.length ? (
+          <div className="font-mono text-[11px] text-muted-foreground">
+            Open coverage: {coverage.invariantCoverage.uncovered.slice(0, 5).join(", ")}
+          </div>
+        ) : null}
+        <div className="grid gap-2">
+          {invariants.slice(0, 8).map((invariant) => (
+            <div className="flex flex-wrap items-center gap-2" key={invariant.id}>
+              <Badge variant={invariant.validationStatus === "held" ? "secondary" : "outline"}>
+                {invariant.validationStatus}
+              </Badge>
+              <span className="font-mono text-muted-foreground">{invariant.provenance}</span>
+              <span className="font-mono text-muted-foreground">{invariant.confidence}</span>
+              <span className="min-w-0 truncate">{invariant.title}</span>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function SessionView({ sessionId }: { readonly sessionId: string }) {
   const data = useSessionData(sessionId);
   const [stopping, setStopping] = useState(false);
@@ -2057,6 +2228,8 @@ export function SessionView({ sessionId }: { readonly sessionId: string }) {
       {running && paused ? <TakeoverPanel sessionId={session.id} /> : null}
       {video !== null ? <VideoCard src={video} /> : null}
       <SummaryCard session={session} />
+      <SessionDirectionCard events={events} session={session} />
+      <InvariantModelCard session={session} />
       <RefereeCard session={session} />
       {session.source ? <SourceCard source={session.source} /> : null}
       <div

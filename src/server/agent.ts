@@ -9,7 +9,43 @@ import {
 } from "ai";
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import {
+  BROWSER_ACTIONS_MAX,
+  MAX_AGENT_STEP_LIMIT,
+  SCENARIO_STEPS_MAX,
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
 import { formatSnapshot } from "./browser.ts";
+import { armAllowsReadFile, armPromptLines, type DiscoveryArm } from "../core/arms.ts";
+import {
+  defaultInvariantProfile,
+  effectiveViewports,
+  formatViewportPresets,
+  isIgnoredRoute,
+  type InvariantProfile,
+} from "../core/invariants/profile.ts";
+import {
+  renderBoundaryGuidance,
+  renderInvariantTasks,
+  renderOnlineEvaluationNotice,
+  renderProbePlan,
+} from "../core/invariants/render.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
+import type { SoftwareModel, SymbolObservation } from "../core/invariants/model.ts";
+import type { ProbeTask } from "../core/invariants/probe.ts";
+import {
+  evaluateInvariants,
+  evaluationSymbolSummary,
+  type InvariantEvaluationResult,
+} from "../core/invariants/eval.ts";
+import {
+  directionPromptLines,
+  type DirectionBudget,
+  type PlannedDirection,
+} from "../core/directions.ts";
 import {
   SHELL_CALLS_MAX,
   SHELL_TIMEOUT_DEFAULT_MS,
@@ -25,7 +61,16 @@ import {
   parseCandidateFindings,
   type CandidateFinding,
 } from "../verifier/findings.ts";
-import { oracleSchema, type OracleSpec } from "../verifier/oracle.ts";
+import { evaluateOracle, oracleSchema, type OracleSpec } from "../verifier/oracle.ts";
+import {
+  buildDiscoveryPrepass,
+  discoveryPromptLines,
+  discoveryPlanSchema,
+  parseDiscoveryPlan,
+  parseDiscoveryPlanOrNull,
+  type DiscoveryPlan,
+  type DiscoveryPrepass,
+} from "../core/discovery.ts";
 import {
   createScenarioRecorder,
   parseScenarioSteps,
@@ -68,6 +113,10 @@ export interface AgentResult extends AgentFinish {
   readonly scenarioOverflow: boolean;
   readonly budgetExhausted: boolean;
   readonly stateGraph: StateGraphSnapshot;
+  readonly discoveryPrepass: DiscoveryPrepass | null;
+  readonly discoveryPlan: DiscoveryPlan | null;
+  readonly observations: readonly SymbolObservation[];
+  readonly invariantEvaluations: readonly InvariantEvaluationResult[];
 }
 
 export interface AgentCheckpoint {
@@ -83,6 +132,8 @@ export interface AgentCheckpoint {
   readonly budgetExhausted: boolean;
   readonly stateGraph: StateGraphSnapshot | null;
   readonly finish: AgentFinish | null;
+  readonly discoveryPlan: DiscoveryPlan | null;
+  readonly stuckCount: number;
 }
 
 export interface AgentStateStore {
@@ -106,6 +157,14 @@ export interface AgentContext {
   readonly shellServices?: readonly string[];
   readonly control?: AgentControl | null;
   readonly initialSnapshot: BrowserSnapshot;
+  readonly discoveryEnabled?: boolean;
+  readonly invariantProfile?: InvariantProfile;
+  readonly invariantProfileHash?: string | null;
+  readonly targetModel?: SoftwareModel;
+  readonly targetInvariants?: readonly Invariant[];
+  readonly targetProbes?: readonly ProbeTask[];
+  readonly arm?: DiscoveryArm;
+  readonly direction?: PlannedDirection | null;
   readonly state: AgentStateStore;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
 }
@@ -125,7 +184,13 @@ const RUN_TIMEOUT_MS = 15 * 60_000;
 const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
 const MAX_NON_BROWSER_STEPS = 16;
-const MAX_AGENT_STEP_LIMIT = 160;
+const STUCK_WARNING_THRESHOLD = 2;
+const FINISH_RESERVE_ACTIONS = 2;
+const MAX_AGENT_TURNS = 4;
+const MAX_ONLINE_OBSERVATIONS = 500;
+const CONTINUE_PROMPT =
+  "Continue testing with a tool call now. Do not reply with plain text only; " +
+  "call finish when the session is done.";
 const BROWSER_TOOLS = [
   "snapshot",
   "click",
@@ -133,11 +198,51 @@ const BROWSER_TOOLS = [
   "press",
   "navigate",
   "scroll",
+  "resize",
   "back",
   "reload",
 ] as const;
 const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "note"];
 const VERDICTS: readonly SessionVerdict[] = ["passed", "failed", "blocked"];
+
+function visibleSource(ctx: AgentContext): SourceContext | null {
+  assert(ctx !== null && typeof ctx === "object", "visible source needs context");
+  assert(ctx.arm === undefined || ctx.arm.length > 0, "visible source arm must be valid");
+  if (ctx.source === null) {
+    return null;
+  }
+  if (ctx.arm !== undefined && !armAllowsReadFile(ctx.arm)) {
+    return null;
+  }
+  return ctx.source;
+}
+
+function effectiveBudget(ctx: AgentContext): DirectionBudget {
+  const fallbackSourceReads = visibleSource(ctx) === null ? 0 : MAX_SOURCE_READS;
+  const raw = ctx.direction?.budget ?? {
+    browserActions: ctx.maxSteps,
+    sourceReads: fallbackSourceReads,
+    shellCalls: SHELL_CALLS_MAX,
+  };
+  const allowedSourceReads = visibleSource(ctx) === null ? 0 : raw.sourceReads;
+  const budget: DirectionBudget = {
+    browserActions: Math.max(1, Math.min(ctx.maxSteps, raw.browserActions)),
+    sourceReads: Math.max(0, Math.min(MAX_SOURCE_READS, allowedSourceReads)),
+    shellCalls: Math.max(0, Math.min(SHELL_CALLS_MAX, raw.shellCalls)),
+  };
+  assert(budget.browserActions <= ctx.maxSteps, "effective browser budget bounded");
+  assert(budget.sourceReads <= MAX_SOURCE_READS, "effective source budget bounded");
+  return budget;
+}
+
+function sourceReadsEnabled(ctx: AgentContext): boolean {
+  assert(ctx !== null && typeof ctx === "object", "source read check needs context");
+  assert(typeof effectiveBudget(ctx).sourceReads === "number", "source read budget exists");
+  if (visibleSource(ctx) === null) {
+    return false;
+  }
+  return effectiveBudget(ctx).sourceReads > 0;
+}
 
 const emptyObjectSchema = z.object({});
 const refSchema = z.object({
@@ -156,6 +261,10 @@ const navigateSchema = z.object({
 const scrollSchema = z.object({
   direction: z.enum(["up", "down", "left", "right", "top", "bottom"]),
   amount: z.number().int().min(50).max(2000).optional(),
+});
+const resizeSchema = z.object({
+  width: z.number().int().min(VIEWPORT_WIDTH_MIN).max(VIEWPORT_WIDTH_MAX),
+  height: z.number().int().min(VIEWPORT_HEIGHT_MIN).max(VIEWPORT_HEIGHT_MAX),
 });
 const readFileSchema = z.object({
   path: z.string().describe("Path relative to the repository root"),
@@ -178,6 +287,7 @@ const candidateSchema = z.object({
   severity: z.enum(["blocker", "major", "minor", "note"]),
   expected: z.string().max(600),
   actual: z.string().max(600),
+  invariantId: z.string().min(1).max(80).optional(),
   oracle: oracleSchema,
 });
 const finishSchema = z.object({
@@ -187,17 +297,21 @@ const finishSchema = z.object({
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
+  assert(value !== undefined, "record check input must exist");
+  assert(typeof value !== "function" && typeof value !== "symbol", "record check needs data");
   const record = typeof value === "object" && value !== null && !Array.isArray(value);
   assert(record || value === null || typeof value !== "object", "record type check");
   return record;
 }
 
 function truncate(value: string, limit: number): string {
-  assert(limit > 0, "truncate limit must be positive");
+  assert(limit > 0 && limit <= 1_000_000, "truncate limit must be positive and bounded");
+  assert(typeof value === "string", "truncate value must be text");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function errorText(error: unknown): string {
+  assert(error !== undefined, "error text input must exist");
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 800);
   assert(message.length <= 800, "error text must stay bounded");
   return message;
@@ -217,18 +331,151 @@ function runTimeoutMs(): number {
   return value;
 }
 
+function shellPromptLines(shellServices: readonly string[]): string[] {
+  assert(SHELL_CALLS_MAX >= 1, "shell prompt needs bounded calls");
+  assert(SHELL_TOTAL_MS_MAX >= 1_000, "shell prompt needs bounded time");
+  const lines = [
+    "- Use shell for bounded API, backend, database or CLI checks inside the target.",
+    "- Shell commands execute only inside the isolated target container, never on the host.",
+    `- You have at most ${SHELL_CALLS_MAX} shell calls and ` +
+      `${SHELL_TOTAL_MS_MAX / 1_000} seconds total shell execution.`,
+  ];
+  if (shellServices.length > 0) {
+    lines.push(`- Allowed shell services: ${shellServices.join(", ")}.`);
+  }
+  assert(lines.length >= 3 && lines.length <= 4, "shell prompt lines bounded");
+  return lines;
+}
+
+function sourcePromptLines(hasSource: boolean): string[] {
+  assert(typeof hasSource === "boolean", "source prompt flag must be boolean");
+  const lines = hasSource
+    ? [
+        "- Use read_file only to inspect the attached source repository.",
+        "- Branch context describes changes on the current code branch.",
+        "- Derive concrete invariants from the changed code, then verify every affected flow.",
+        "- Use read_file to inspect files in the attached repository when the diff is not enough.",
+        "- Do not report a finding from code inspection alone; confirm it in the running app.",
+      ]
+    : ["- No source repository or read_file tool is available for this session."];
+  assert(lines.length >= 1 && lines.length <= 5, "source prompt lines bounded");
+  return lines;
+}
+
+function discoveryModePromptLines(invariants: readonly Invariant[]): string[] {
+  assert(FINISH_RESERVE_ACTIONS >= 1, "discovery reserve must be positive");
+  const lines = [
+    "- Discovery mode: start by calling submit_discovery_plan with 1 to 5 bounded checks " +
+      "from the deterministic prepass. Browser and shell tools stay locked until it succeeds.",
+    "- Follow the plan one check at a time. Use the oracle template library for typed " +
+      "oracles instead of inventing new assertion shapes.",
+    "- A candidate whose typed oracle does not match the observed failure is rejected before " +
+      "the referee; fix the oracle or finish with what you actually observed.",
+    "- The oracle must assert the observed failure condition (for example body code 500 " +
+      "when the API reports 500), not the desired healthy behavior.",
+    ...renderBoundaryGuidance(invariants),
+    "- After a layout anomaly appears in LAYOUT WARNINGS, snapshot the page and confirm it " +
+      "with oracle kind layout_issue using a warning substring.",
+    "- Call propose_finding immediately when you observe a defect; do not save findings for " +
+      "the end. Include invariantId when the finding maps to a rendered target invariant.",
+    "- Do not finish after only the happy paths when planned checks or boundary cases remain.",
+    `- Reserve the last ${FINISH_RESERVE_ACTIONS} browser actions for propose_finding and ` +
+      "finish. Do not start a new flow when the reserve is active.",
+  ];
+  assert(lines.length >= 10 && lines.length <= 18, "discovery prompt lines must stay bounded");
+  return lines;
+}
+
+function boundedGuardrailList(items: readonly string[], maxItems: number): string {
+  assert(maxItems >= 1 && maxItems <= 8, "guardrail display limit bounded");
+  const joined = items.slice(0, maxItems).map((item) => item.slice(0, 80)).join(", ");
+  const bounded = joined.length > 400 ? `${joined.slice(0, 397)}...` : joined;
+  assert(bounded.length <= 400, "bounded guardrail list must stay short");
+  return bounded;
+}
+
+function profileGuardrailLines(profile: InvariantProfile): string[] {
+  assert(profile.version === 1, "profile guardrails need profile");
+  const lines: string[] = [];
+  if (profile.scope.ignoredRoutes.length > 0) {
+    lines.push("- Do not navigate to profile-ignored routes: " +
+      boundedGuardrailList(profile.scope.ignoredRoutes, 8) + ".");
+  }
+  if (profile.scope.destructiveActionGuardrails.length > 0) {
+    lines.push("- Respect destructive action guardrails: " +
+      boundedGuardrailList(profile.scope.destructiveActionGuardrails, 6) + ".");
+  }
+  if (profile.explorationPolicy.stopConditions.length > 0) {
+    lines.push("- Stop and report when these conditions occur: " +
+      boundedGuardrailList(profile.explorationPolicy.stopConditions, 6) + ".");
+  }
+  const policy = profile.explorationPolicy;
+  lines.push(
+    `- Exploration policy: breadth ${policy.breadth}, depth ${policy.depth}, ` +
+      `shrink ${policy.shrink ? "on" : "off"}, retry ${policy.retry}.`,
+  );
+  const weights = Object.entries(policy.actionWeights).slice(0, 6)
+    .map(([key, value]) => `${key}=${value}`).join(", ");
+  if (weights.length > 0) lines.push(`- Action weights: ${weights.slice(0, 240)}.`);
+  const tolerances = profile.tolerances;
+  lines.push(
+    `- Tolerances: rounding ${tolerances.rounding}, debounce ${tolerances.debounceMs}ms, ` +
+      `eventual consistency ${tolerances.eventualConsistencyMs}ms, ` +
+      `collation ${tolerances.collation}.`,
+  );
+  const env = profile.environment;
+  const envParts: string[] = [];
+  if (env.modes.length > 0) envParts.push(`modes ${boundedGuardrailList(env.modes, 4)}`);
+  const flagParts = Object.entries(env.featureFlags).slice(0, 6)
+    .map(([key, enabled]) => `${key}=${enabled ? "on" : "off"}`);
+  if (flagParts.length > 0) envParts.push(`flags ${flagParts.join(", ")}`);
+  if (env.seedAssumptions.length > 0) {
+    envParts.push(`seeds ${boundedGuardrailList(env.seedAssumptions, 3)}`);
+  }
+  if (env.resetHooks.length > 0) {
+    envParts.push(`reset ${boundedGuardrailList(env.resetHooks, 3)}`);
+  }
+  if (envParts.length > 0) {
+    lines.push(`- Environment context: ${envParts.join("; ").slice(0, 380)}.`);
+  }
+  if (profile.roles.length > 0) {
+    const roles = profile.roles.slice(0, 6).map((role) => {
+      const refs = role.usernameEnv !== null && role.passwordEnv !== null
+        ? ` (env ${role.usernameEnv}/${role.passwordEnv})`
+        : "";
+      return `${role.id}${refs}`;
+    }).join(", ");
+    lines.push(`- Declared roles: ${roles.slice(0, 380)}.`);
+  }
+  assert(lines.length <= 9, "profile guardrail lines bounded");
+  assert(lines.every((line) => line.length <= 500), "guardrail lines must stay bounded");
+  return lines;
+}
+
 function systemPrompt(
   maxSteps: number,
   hasSource: boolean,
   hasShell: boolean,
   shellServices: readonly string[],
+  discoveryEnabled: boolean,
+  arm: DiscoveryArm | undefined,
+  profile: InvariantProfile,
+  invariants: readonly Invariant[],
 ): string {
+  const viewportText = formatViewportPresets(effectiveViewports(profile));
   const lines = [
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
     "You drive a real headless browser against one deployed application target.",
-    "Use browser tools: snapshot, click, type, press, navigate, scroll, back, reload.",
-    "Use read_file only to inspect the attached source repository.",
+    `Use browser tools: ${BROWSER_TOOLS.join(", ")}.`,
+    `Use resize with the configured viewport presets: ${viewportText}.`,
+    ...profileGuardrailLines(profile),
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
+    "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
+    "- Prioritize functional workflow and data/state defects: exercise create, edit, delete, " +
+      "validation, filters, sorting, navigation, persistence and role boundaries end to end.",
+    "- Re-check transient loading or empty-shell states before reporting; avoid repeating the " +
+      "same viewport or scroll checks once verified.",
+    "Every assistant turn must call at least one tool. Never reply with plain text only.",
     "Rules:",
     "- Only interact with the target. External requests are blocked.",
     `- You have at most ${maxSteps} browser actions.`,
@@ -237,9 +484,10 @@ function systemPrompt(
     "- Never invent behavior. Record only behavior you observed in the running application.",
     "- If target notes include test credentials, use them to sign in instead of guessing.",
     "- Users may give only a high-level goal; you own the verification.",
-    "- Define the invariants each relevant flow must preserve, then test every affected flow.",
-    "- For each suspected bug call propose_finding with a deterministic oracle that matches " +
-      "the failure after the recorded steps are replayed from fresh state.",
+    "- Use the target-derived invariants shown in the prompt and test each applicable flow.",
+    "- Call propose_finding with a deterministic oracle matching the failure after fresh replay.",
+    "- Browser tool results include automatic ONLINE INVARIANT CHECK notices; treat FALSIFIED " +
+      "invariants as failure signals and verify or propose them.",
     "- The oracle must check observed state, shell stdout/exit, HTTP status or a browser " +
       "detector; do not use subjective prose as the oracle.",
     "- Finish status is advisory. The referee reproduces candidates from fresh state and " +
@@ -248,24 +496,15 @@ function systemPrompt(
     "- You must call finish before the action budget is exhausted. Reserve an action for finish.",
     "- Finish by calling finish with status, summary and any advisory findings.",
   ];
-  if (hasShell) {
-    lines.push(
-      "- Use shell for bounded API, backend, database or CLI checks inside the target.",
-      "- Shell commands execute only inside the isolated target container, never on the host.",
-      `- You have at most ${SHELL_CALLS_MAX} shell calls and ` +
-        `${SHELL_TOTAL_MS_MAX / 1_000} seconds total shell execution.`,
-    );
-    if (shellServices.length > 0) {
-      lines.push(`- Allowed shell services: ${shellServices.join(", ")}.`);
-    }
+  if (arm !== undefined) {
+    lines.push(...armPromptLines(arm));
   }
-  if (hasSource) {
-    lines.push(
-      "- Branch context describes changes on the current code branch.",
-      "- Derive concrete invariants from the changed code, then verify every affected flow.",
-      "- Use read_file to inspect files in the attached repository when the diff is not enough.",
-      "- Do not report a finding from code inspection alone; confirm it in the running app.",
-    );
+  if (hasShell) {
+    lines.push(...shellPromptLines(shellServices));
+  }
+  lines.push(...sourcePromptLines(hasSource));
+  if (discoveryEnabled) {
+    lines.push(...discoveryModePromptLines(invariants));
   }
   const prompt = lines.join("\n");
   assert(prompt.length > 0, "system prompt must not be empty");
@@ -305,10 +544,28 @@ function sourceContextLines(source: SourceContext | null): string[] {
   return lines;
 }
 
-function buildUserPrompt(ctx: AgentContext): string {
+function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass | null): string {
   assert(ctx.instruction.length > 0, "agent instruction must not be empty");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "agent max steps out of range");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "agent max steps out of range");
   const initial = formatSnapshot(ctx.initialSnapshot);
+  const discoveryLines = discoveryPrepass === null
+    ? []
+    : discoveryPromptLines(discoveryPrepass);
+  const targetInvariantLines = discoveryPrepass !== null ||
+    ctx.targetInvariants === undefined || ctx.targetInvariants.length === 0
+    ? []
+    : [
+        "",
+        ...renderInvariantTasks(ctx.targetInvariants, {
+          maxTasks: 24,
+          maxChars: 6_000,
+          arm: ctx.arm ?? "black-box",
+        }),
+        ...renderBoundaryGuidance(ctx.targetInvariants),
+      ];
+  const probeLines = ctx.targetProbes === undefined || ctx.targetProbes.length === 0
+    ? []
+    : ["", ...renderProbePlan(ctx.targetProbes)];
   const targetLines: string[] = [];
   if (ctx.targetName !== null && ctx.targetName.length > 0) {
     targetLines.push(`Target: ${ctx.targetName}`);
@@ -316,23 +573,31 @@ function buildUserPrompt(ctx: AgentContext): string {
   if (ctx.targetDescription !== null && ctx.targetDescription.trim().length > 0) {
     targetLines.push(`Target notes: ${truncate(ctx.targetDescription.trim(), 1_000)}`);
   }
-  const budgetLines = [
-    `You have ${ctx.maxSteps} browser actions and up to ${MAX_SOURCE_READS} source reads. ` +
-      "Begin testing and call finish when done.",
-  ];
+  const budget = effectiveBudget(ctx);
+  const directionLines = ctx.direction === undefined || ctx.direction === null
+    ? []
+    : directionPromptLines(ctx.direction);
+  const browserLine = budget.sourceReads > 0
+    ? `You have ${ctx.maxSteps} browser actions and up to ${budget.sourceReads} source reads.`
+    : `You have ${ctx.maxSteps} browser actions.`;
+  const budgetLines = [`${browserLine} Begin testing and call finish when done.`];
   if (ctx.shell !== null) {
     budgetLines.push(
-      `Shell budget: ${SHELL_CALLS_MAX} calls and ${SHELL_TOTAL_MS_MAX / 1_000} seconds total. ` +
-        "Use shell for backend, API or database checks.",
+      `Shell budget: ${budget.shellCalls} calls and ${SHELL_TOTAL_MS_MAX / 1_000} seconds ` +
+        "total. Use shell for backend, API or database checks.",
     );
   }
   const prompt = [
     `Target application: ${ctx.targetUrl}`,
     ...targetLines,
-    ...sourceContextLines(ctx.source),
+    ...sourceContextLines(visibleSource(ctx)),
+    ...directionLines,
     "",
     "Instruction:",
     ctx.instruction,
+    ...probeLines,
+    ...discoveryLines,
+    ...targetInvariantLines,
     "",
     "Initial page state:",
     initial,
@@ -351,15 +616,20 @@ function buildResumePrompt(
   shellMs: number,
 ): string {
   const remaining = Math.max(0, ctx.maxSteps - actions);
-  const sourceLines = ctx.source === null
+  const source = visibleSource(ctx);
+  const sourceLines = source === null
     ? []
     : [
-        `Branch under verification: ${ctx.source.branch} (${ctx.source.revision})`,
-        `Changed files: ${ctx.source.changedFiles.length}`,
+        `Branch under verification: ${source.branch} (${source.revision})`,
+        `Changed files: ${source.changedFiles.length}`,
       ];
+  const budget = effectiveBudget(ctx);
   const shellLine = ctx.shell === null
     ? []
-    : [`Shell used: ${shellCalls}/${SHELL_CALLS_MAX} calls, ${shellMs}/${SHELL_TOTAL_MS_MAX} ms.`];
+    : [
+        `Shell used: ${shellCalls}/${budget.shellCalls} calls, ` +
+          `${shellMs}/${SHELL_TOTAL_MS_MAX} ms.`,
+      ];
   const prompt = [
     "The Replay server restarted and this session is resuming.",
     "Continue the same instruction using the current page state below.",
@@ -374,6 +644,9 @@ function buildResumePrompt(
     "",
     `Budget used: ${actions}/${ctx.maxSteps}. Remaining actions: ${remaining}.`,
     ...shellLine,
+    ...(ctx.targetProbes === undefined || ctx.targetProbes.length === 0
+      ? []
+      : ["", ...renderProbePlan(ctx.targetProbes).slice(0, 14)]),
     "Call finish when done or blocked.",
   ].join("\n");
   assert(prompt.length > 0, "resume prompt must not be empty");
@@ -499,6 +772,36 @@ function parseCheckpointGraph(raw: unknown): StateGraphSnapshot | null | undefin
   return graph === null ? undefined : graph.toSnapshot();
 }
 
+function parseCheckpointDiscoveryPlan(raw: unknown): DiscoveryPlan | null | undefined {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const plan = parseDiscoveryPlanOrNull(raw);
+  return plan === null ? undefined : plan;
+}
+
+function parseCheckpointStuckCount(raw: unknown): number | null {
+  if (raw === undefined) {
+    return 0;
+  }
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 60) {
+    return null;
+  }
+  assert(raw >= 0 && raw <= 60, "stuck count must stay bounded");
+  return raw;
+}
+
+function parseCheckpointDiscovery(raw: Record<string, unknown>): {
+  readonly plan: DiscoveryPlan | null;
+  readonly stuckCount: number;
+} | null {
+  const plan = parseCheckpointDiscoveryPlan(raw["discoveryPlan"]);
+  if (plan === undefined) return null;
+  const stuckCount = parseCheckpointStuckCount(raw["stuckCount"]);
+  if (stuckCount === null) return null;
+  return { plan, stuckCount };
+}
+
 function parseCheckpointCore(
   raw: Record<string, unknown>,
 ): { readonly messages: unknown[]; readonly actions: number } | null {
@@ -511,7 +814,10 @@ function parseCheckpointCore(
   ) {
     return null;
   }
-  if (typeof actions !== "number" || !Number.isInteger(actions) || actions < 0 || actions > 60) {
+  if (
+    typeof actions !== "number" || !Number.isInteger(actions) ||
+    actions < 0 || actions > BROWSER_ACTIONS_MAX
+  ) {
     return null;
   }
   for (const message of messages) {
@@ -524,57 +830,43 @@ function parseCheckpointCore(
 
 export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(MAX_CHECKPOINT_MESSAGES > 0, "checkpoint message limit must be positive");
-  if (!isRecord(raw) || raw["version"] !== 1) {
-    return null;
-  }
+  if (!isRecord(raw) || raw["version"] !== 1) return null;
   const core = parseCheckpointCore(raw);
-  if (core === null) {
-    return null;
-  }
+  if (core === null) return null;
   const { messages, actions } = core;
   const sourceReads = parseCheckpointSourceReads(raw["sourceReads"]);
-  if (sourceReads === null) {
-    return null;
-  }
+  if (sourceReads === null) return null;
   const shellCalls = parseCheckpointCounter(raw["shellCalls"], "shell calls", SHELL_CALLS_MAX);
-  if (shellCalls === null) {
-    return null;
-  }
+  if (shellCalls === null) return null;
   const shellMs = parseCheckpointCounter(raw["shellMs"], "shell ms", SHELL_TOTAL_MS_MAX);
-  if (shellMs === null) {
-    return null;
-  }
+  if (shellMs === null) return null;
   const scenario = parseCheckpointScenario(raw["scenario"]);
-  if (scenario === null) {
-    return null;
-  }
+  if (scenario === null) return null;
   const scenarioOverflow = raw["scenarioOverflow"] === true;
   if (raw["scenarioOverflow"] !== undefined && typeof raw["scenarioOverflow"] !== "boolean") {
     return null;
   }
   const candidates = parseCheckpointCandidates(raw["candidates"]);
-  if (candidates === null) {
-    return null;
-  }
+  if (candidates === null) return null;
   const budgetExhausted = raw["budgetExhausted"] === true;
   if (raw["budgetExhausted"] !== undefined && typeof raw["budgetExhausted"] !== "boolean") {
     return null;
   }
   const finish = parseCheckpointFinish(raw["finish"]);
-  if (finish === undefined) {
-    return null;
-  }
+  if (finish === undefined) return null;
   const stateGraph = parseCheckpointGraph(raw["stateGraph"]);
-  if (stateGraph === undefined) {
-    return null;
-  }
+  if (stateGraph === undefined) return null;
+  const discovery = parseCheckpointDiscovery(raw);
+  if (discovery === null) return null;
+  const discoveryPlan = discovery.plan;
+  const stuckCount = discovery.stuckCount;
   assert(messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint messages must stay bounded");
   assert(actions >= 0, "checkpoint actions must be non-negative");
   assert(finish === null || finish.summary.length > 0, "checkpoint finish must have summary");
   assert(sourceReads >= 0 && sourceReads <= MAX_SOURCE_READS, "checkpoint reads bounded");
   assert(shellCalls >= 0 && shellCalls <= SHELL_CALLS_MAX, "checkpoint shell calls bounded");
   assert(shellMs >= 0 && shellMs <= SHELL_TOTAL_MS_MAX, "checkpoint shell ms bounded");
-  assert(scenario.length <= 80, "checkpoint scenario steps bounded");
+  assert(scenario.length <= SCENARIO_STEPS_MAX, "checkpoint scenario steps bounded");
   assert(candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   return {
     version: 1,
@@ -589,6 +881,8 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
     budgetExhausted,
     stateGraph,
     finish,
+    discoveryPlan,
+    stuckCount,
   };
 }
 
@@ -604,7 +898,7 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
   assert(candidate.shellCalls >= 0 && candidate.shellCalls <= SHELL_CALLS_MAX, "shell calls");
   assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
-  assert(candidate.scenario.length <= 80, "scenario steps");
+  assert(candidate.scenario.length <= SCENARIO_STEPS_MAX, "scenario steps");
   assert(candidate.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings");
   if (candidate.stateGraph !== null) {
     const graph = StateGraph.fromSnapshot(candidate.stateGraph);
@@ -789,6 +1083,51 @@ interface RunState {
   finish: AgentFinish | null;
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
+  readonly discoveryPrepass: DiscoveryPrepass | null;
+  readonly targetInvariants: readonly Invariant[];
+  readonly targetProbes: readonly ProbeTask[];
+  readonly observations: SymbolObservation[];
+  readonly onlineEvaluations: Map<string, InvariantEvaluationResult>;
+  discoveryPlan: DiscoveryPlan | null;
+  lastSnapshot: BrowserSnapshot | null;
+  stuckCount: number;
+}
+
+function discoveryPlanGate(state: RunState): string | null {
+  if (state.discoveryPrepass === null) {
+    return null;
+  }
+  if (state.discoveryPlan !== null) {
+    return null;
+  }
+  return (
+    "Submit a discovery plan first using submit_discovery_plan with 1 to 5 checks " +
+    "from the deterministic prepass."
+  );
+}
+
+function finishReserveNotice(state: RunState): string {
+  if (state.discoveryPrepass === null) {
+    return "";
+  }
+  const remaining = Math.max(0, state.ctx.maxSteps - state.actions.value);
+  if (remaining > FINISH_RESERVE_ACTIONS) {
+    return "";
+  }
+  return (
+    `\n\nFINISH RESERVE ACTIVE: ${remaining} browser action(s) left. ` +
+    "Call propose_finding for any observed bug and then finish instead of starting a new flow."
+  );
+}
+
+function loopNotice(state: RunState): string {
+  if (state.discoveryPrepass === null || state.stuckCount < STUCK_WARNING_THRESHOLD) {
+    return "";
+  }
+  return (
+    `\n\nLOOP WARNING: the page state repeated ${state.stuckCount} times without progress. ` +
+    "Change approach, revisit the plan, or finish instead of repeating the same action."
+  );
 }
 
 function removeOldestExchange(messages: ModelMessage[]): boolean {
@@ -860,7 +1199,17 @@ function formatCompactObservation(outcome: BrowserObservation, state: RunState):
   }
   const snapshot = outcome.snapshot;
   if (snapshot !== null) {
-    lines.push(`URL: ${snapshot.url}`, `TITLE: ${snapshot.title || "(none)"}`, "INTERACTIVE:");
+    lines.push(`URL: ${snapshot.url}`, `TITLE: ${snapshot.title || "(none)"}`);
+    if (snapshot.viewport !== undefined) {
+      lines.push(`VIEWPORT: ${snapshot.viewport.width}x${snapshot.viewport.height}`);
+    }
+    if ((snapshot.layout?.length ?? 0) > 0) {
+      lines.push("LAYOUT WARNINGS:");
+      for (const warning of snapshot.layout ?? []) {
+        lines.push(`- ${truncate(warning, 220)}`);
+      }
+    }
+    lines.push("INTERACTIVE:");
     for (const element of snapshot.elements) {
       const detail = element.detail.length > 0 ? ` ${truncate(element.detail, 80)}` : "";
       lines.push(`[${element.ref}] ${element.role} "${truncate(element.label, 70)}"${detail}`);
@@ -905,25 +1254,49 @@ function recordStateTransition(
   assert(state.graph.summary().nodes <= 500, "state graph nodes must stay bounded");
 }
 
+function scenarioArgs(
+  snapshot: BrowserSnapshot | null,
+  action: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  if (action !== "click" && action !== "type") return args;
+  const ref = args["ref"];
+  if (snapshot === null || typeof ref !== "string") return args;
+  const element = snapshot.elements.find((item) => item.ref === ref);
+  if (element === undefined) return args;
+  const enriched: Record<string, unknown> = {
+    ...args,
+    targetRole: truncate(element.role, 40),
+    targetLabel: truncate(element.label, 160),
+  };
+  assert(Object.keys(enriched).length <= 8, "scenario target args must stay bounded");
+  return enriched;
+}
+
 function recordScenario(
   state: RunState,
   driver: "browser" | "shell",
   action: string,
   args: Record<string, unknown>,
   evidence: readonly string[],
+  ok: boolean,
 ): void {
   assert(driver === "browser" || driver === "shell", "scenario driver must be valid");
   assert(action.length > 0, "scenario action must not be empty");
   const wasOverflow = state.scenario.overflow;
   try {
-    recordScenarioStep(state.scenario, { driver, action, args, evidence });
-  } catch {
-    state.scenario.overflow = true;
+    recordScenarioStep(state.scenario, { driver, action, args, evidence, ok });
+  } catch (error) {
+    state.ctx.onEvent("scenario_step_skipped", {
+      driver,
+      action,
+      reason: truncate(errorText(error), 200),
+    });
   }
   if (!wasOverflow && state.scenario.overflow) {
-    state.ctx.onEvent("scenario_overflow", { limit: 80 });
+    state.ctx.onEvent("scenario_overflow", { limit: SCENARIO_STEPS_MAX });
   }
-  assert(state.scenario.steps.length <= 80, "recorded scenario must stay bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "recorded scenario bounded");
 }
 
 async function awaitHumanControl(state: RunState): Promise<void> {
@@ -936,6 +1309,167 @@ async function awaitHumanControl(state: RunState): Promise<void> {
     throw new SessionStoppedError();
   }
   assert(state.ctx.control === control, "human control must remain stable");
+}
+
+function updateBrowserProgress(
+  state: RunState,
+  name: string,
+  beforeState: string | null,
+  outcome: BrowserObservation,
+): void {
+  if (outcome.snapshot !== null) {
+    state.lastSnapshot = outcome.snapshot;
+  }
+  if (state.discoveryPrepass === null || name === "snapshot" || name === "scroll" ||
+    name === "resize" || !outcome.ok) {
+    return;
+  }
+  if (beforeState !== null && state.graph.currentStateId === beforeState) {
+    state.stuckCount += 1;
+  } else {
+    state.stuckCount = 0;
+  }
+}
+
+function detectorKindsFor(browser: BrowserCapability): string[] {
+  assert(browser !== null && typeof browser === "object", "browser capability required");
+  const detectors = browser.detectors();
+  const kinds: string[] = [];
+  if (detectors.pageErrors.length > 0) kinds.push("page_error");
+  if (detectors.consoleErrors.length > 0) kinds.push("console_error");
+  if (detectors.httpErrors.length > 0) kinds.push("http_5xx");
+  if ((detectors.http4xxErrors?.length ?? 0) > 0) kinds.push("http_4xx");
+  if (detectors.requestFailures.length > 0) kinds.push("request_failure");
+  assert(kinds.length <= 5, "detector kind list must stay bounded");
+  return kinds;
+}
+
+function observationForSnapshot(
+  state: RunState,
+  snapshot: BrowserSnapshot,
+): SymbolObservation {
+  assert(snapshot.url.length > 0, "observed snapshot needs URL");
+  const symbols = { ...(snapshot.symbols ?? {}) };
+  assert(Object.keys(symbols).length <= 500, "observed symbols must stay bounded");
+  const observation: SymbolObservation = {
+    url: snapshot.url,
+    title: snapshot.title,
+    viewport: snapshot.viewport ?? null,
+    stateId: state.graph.currentStateId,
+    roleId: null,
+    symbols,
+    layoutWarnings: [...(snapshot.layout ?? [])].slice(0, 24),
+    detectorKinds: detectorKindsFor(state.ctx.browser),
+  };
+  return observation;
+}
+
+function evaluatedProbeCount(state: RunState): number {
+  assert(state.targetProbes.length <= 128, "target probe list bounded");
+  const count = state.targetProbes.filter((task) => {
+    const evaluation = state.onlineEvaluations.get(task.invariantId);
+    return evaluation?.status === "held" || evaluation?.status === "falsified";
+  }).length;
+  assert(count <= state.targetProbes.length, "evaluated probes cannot exceed plan");
+  return count;
+}
+
+function evaluateOnlineInvariants(
+  state: RunState,
+  snapshot: BrowserSnapshot | null,
+): readonly InvariantEvaluationResult[] {
+  if (state.targetInvariants.length === 0) return [];
+  const source = snapshot ?? state.lastSnapshot;
+  if (source === null) return [];
+  state.observations.push(observationForSnapshot(state, source));
+  if (state.observations.length > MAX_ONLINE_OBSERVATIONS) state.observations.shift();
+  const evaluations = evaluateInvariants(state.targetInvariants, {
+    observations: state.observations,
+  });
+  const changed: InvariantEvaluationResult[] = [];
+  for (const result of evaluations) {
+    const previous = state.onlineEvaluations.get(result.invariantId);
+    const merged = previous?.status === "falsified" && result.status !== "falsified"
+      ? previous
+      : result;
+    if (previous?.status !== merged.status) changed.push(merged);
+    state.onlineEvaluations.set(result.invariantId, merged);
+  }
+  if (changed.length > 0) {
+    state.ctx.onEvent("invariant_evaluation", {
+      summary: evaluationSymbolSummary(evaluations),
+      changed: changed.slice(0, 12).map((result) => ({
+        invariantId: result.invariantId,
+        status: result.status,
+        reason: result.reason.slice(0, 160),
+      })),
+      observations: state.observations.length,
+      probesTotal: state.targetProbes.length,
+      probesEvaluated: evaluatedProbeCount(state),
+    });
+  }
+  assert(state.observations.length <= MAX_ONLINE_OBSERVATIONS, "observation trace bounded");
+  return evaluations;
+}
+
+function ignoredNavigation(
+  state: RunState,
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (name !== "navigate" || state.ctx.invariantProfile === undefined) return null;
+  const raw = args["url"];
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw, state.ctx.targetUrl);
+  } catch {
+    return null;
+  }
+  const route = `${parsed.pathname}${parsed.search}`;
+  if (!isIgnoredRoute(state.ctx.invariantProfile, route)) return null;
+  const bounded = route.slice(0, 200);
+  assert(bounded.length > 0, "blocked route must be non-empty");
+  return bounded;
+}
+
+function destructiveGuardrailViolation(
+  state: RunState,
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  const profile = state.ctx.invariantProfile;
+  assert(profile === undefined || profile.version === 1, "guardrail profile must be valid");
+  if (profile === undefined || name !== "click" && name !== "type" && name !== "press") {
+    return null;
+  }
+  const guardrails = profile.scope.destructiveActionGuardrails.slice(0, 12);
+  if (guardrails.length === 0) return null;
+  const snapshot = state.lastSnapshot;
+  const ref = typeof args["ref"] === "string" ? args["ref"] : null;
+  const element = snapshot?.elements.find((item) => item.ref === ref);
+  const value = typeof args["value"] === "string" ? args["value"] : "";
+  const text = `${element?.label ?? ""} ${element?.detail ?? ""} ${value}`.toLowerCase();
+  if (text.trim().length === 0) return null;
+  for (const guardrail of guardrails) {
+    const phrase = guardrail.trim().toLowerCase();
+    if (phrase.length >= 3 && text.includes(phrase)) return guardrail.slice(0, 80);
+  }
+  return null;
+}
+
+function stopAtActionLimit(state: RunState): string {
+  assert(state.actions.value >= state.ctx.maxSteps, "action limit helper requires exhaustion");
+  const result: AgentFinish = {
+    verdict: "blocked",
+    summary: `Reached the ${state.ctx.maxSteps} action limit before finishing.`,
+    findings: [],
+  };
+  state.finish = result;
+  state.budgetExhausted.value = true;
+  state.ctx.onEvent("finish", { ...result, findings: [] });
+  saveCheckpoint(state);
+  return "Action limit reached. Session finished.";
 }
 
 function createBrowserTool(
@@ -957,35 +1491,54 @@ function createBrowserTool(
         return "Session already finished.";
       }
       await awaitHumanControl(state);
+      const planGate = discoveryPlanGate(state);
+      if (planGate !== null) {
+        return planGate;
+      }
       if (state.actions.value >= state.ctx.maxSteps) {
-        const result: AgentFinish = {
-          verdict: "blocked",
-          summary: `Reached the ${state.ctx.maxSteps} action limit before finishing.`,
-          findings: [],
-        };
-        state.finish = result;
-        state.budgetExhausted.value = true;
-        state.ctx.onEvent("finish", { ...result, findings: [] });
-        saveCheckpoint(state);
-        return "Action limit reached. Session finished.";
+        return stopAtActionLimit(state);
+      }
+      const args = isRecord(input) ? input : {};
+      const ignored = ignoredNavigation(state, name, args);
+      if (ignored !== null) {
+        state.ctx.onEvent("navigation_blocked", { url: ignored, reason: "ignored route" });
+        return `Navigation blocked: ${ignored} is listed in profile scope.ignoredRoutes.`;
+      }
+      const guardrail = destructiveGuardrailViolation(state, name, args);
+      if (guardrail !== null) {
+        state.ctx.onEvent("action_blocked", { guardrail, reason: "destructive guardrail" });
+        return `Action blocked by profile destructive guardrail: ${guardrail}.`;
       }
       const seq = state.actions.value + 1;
       state.actions.value = seq;
-      const args = isRecord(input) ? input : {};
+      const beforeState = state.graph.currentStateId;
+      const priorSnapshot = state.lastSnapshot;
       const outcome = await state.ctx.browser.execute(name, args, seq);
       emitStep(state.ctx, seq, name, args, outcome);
       recordStateTransition(state, name, args, outcome);
+      updateBrowserProgress(state, name, beforeState, outcome);
       recordScenario(
         state,
         "browser",
         name,
-        args,
+        scenarioArgs(priorSnapshot, name, args),
         outcome.screenshot === null ? [] : [outcome.screenshot],
+        outcome.ok,
       );
+      const onlineEvaluations = evaluateOnlineInvariants(state, state.lastSnapshot);
       saveCheckpoint(state);
       const used = `${state.actions.value}/${state.ctx.maxSteps}`;
-      const budget = `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]`;
-      return `${formatCompactObservation(outcome, state)}${budget}`;
+      const onlineNotice = renderOnlineEvaluationNotice(onlineEvaluations).join("\n");
+      const onlineText = onlineNotice.length === 0 ? "" : `\n\n${onlineNotice}`;
+      const tail = onlineText +
+        `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]` +
+        finishReserveNotice(state) + loopNotice(state);
+      assert(tail.length <= 3_600, "browser tool notices must stay bounded");
+      const body = truncate(
+        formatCompactObservation(outcome, state),
+        MAX_TOOL_OUTPUT_CHARS - tail.length,
+      );
+      return `${body}${tail}`;
     },
   });
 }
@@ -1035,8 +1588,11 @@ function emitShellEvent(
 }
 
 function shellBudgetText(state: RunState): string {
+  assert(state !== null && state.ctx.shell !== null, "shell budget needs shell context");
+  const budget = effectiveBudget(state.ctx);
+  assert(budget.shellCalls >= 0, "shell budget must be non-negative");
   return (
-    `[Budget: ${state.shellCalls.value}/${SHELL_CALLS_MAX} shell calls, ` +
+    `[Budget: ${state.shellCalls.value}/${budget.shellCalls} shell calls, ` +
     `${state.shellMs.value}/${SHELL_TOTAL_MS_MAX} ms; ` +
     `${state.actions.value}/${state.ctx.maxSteps} browser actions used.]`
   );
@@ -1058,6 +1614,10 @@ function createShellTool(state: RunState) {
         return "Session already finished.";
       }
       await awaitHumanControl(state);
+      const planGate = discoveryPlanGate(state);
+      if (planGate !== null) {
+        return planGate;
+      }
       if (state.ctx.shell === null) {
         return "Shell is not available for this target.";
       }
@@ -1065,8 +1625,9 @@ function createShellTool(state: RunState) {
       if (!parsed.success) {
         return "Invalid shell arguments.";
       }
-      if (state.shellCalls.value >= SHELL_CALLS_MAX) {
-        return `Shell call limit reached (${SHELL_CALLS_MAX}). Continue with browser verification.`;
+      const shellLimit = effectiveBudget(state.ctx).shellCalls;
+      if (state.shellCalls.value >= shellLimit) {
+        return `Shell call limit reached (${shellLimit}). Continue with browser verification.`;
       }
       const remainingMs = SHELL_TOTAL_MS_MAX - state.shellMs.value;
       if (remainingMs <= 0) {
@@ -1096,6 +1657,7 @@ function createShellTool(state: RunState) {
         "exec",
         { ...args, service: observation.service },
         observation.artifact === null ? [] : [observation.artifact],
+        observation.ok,
       );
       saveCheckpoint(state);
       const body = `${observation.text}\n\n${shellBudgetText(state)}`;
@@ -1105,12 +1667,141 @@ function createShellTool(state: RunState) {
   });
 }
 
+const IMMEDIATE_ORACLE_KINDS = new Set<OracleSpec["kind"]>([
+  "text_present",
+  "text_absent",
+  "url_contains",
+  "url_absent",
+  "detector",
+  "layout_issue",
+  "http_status",
+  "http_json_equals",
+  "invariant_expression",
+]);
+
+function shellOracleUnavailable(state: RunState, oracle: OracleSpec): string | null {
+  assert(oracle.kind.length > 0, "candidate oracle must have a kind");
+  if (state.ctx.shell !== null) {
+    return null;
+  }
+  if (oracle.kind.startsWith("shell_") || oracle.kind === "metamorphic_unchanged") {
+    return "shell oracles are unavailable without shell access; use browser, HTTP, " +
+      "detector or layout_issue oracles";
+  }
+  return null;
+}
+
+function oracleWithInvariantCollation(state: RunState, oracle: OracleSpec): OracleSpec {
+  assert(oracle.kind.length > 0, "oracle collation needs an oracle kind");
+  if (oracle.kind !== "invariant_expression" || oracle.collation !== undefined) return oracle;
+  const invariant = state.targetInvariants.find((item) => item.id === oracle.invariantId);
+  const tag = invariant?.tags.find((item) => item.startsWith("collation:"));
+  const collation = tag?.slice("collation:".length) ?? "";
+  if (collation.length === 0 || collation.length > 40) return oracle;
+  assert(collation.length <= 40, "invariant collation must be bounded");
+  return { ...oracle, collation };
+}
+
+async function immediateOracleRejection(
+  state: RunState,
+  oracle: OracleSpec,
+): Promise<string | null> {
+  assert(oracle.kind.length > 0, "candidate oracle must have a kind");
+  const unavailable = shellOracleUnavailable(state, oracle);
+  if (unavailable !== null) {
+    return unavailable;
+  }
+  if (state.discoveryPrepass === null || !IMMEDIATE_ORACLE_KINDS.has(oracle.kind)) {
+    return null;
+  }
+  const effectiveOracle = oracleWithInvariantCollation(state, oracle);
+  const snapshot = state.lastSnapshot ?? state.ctx.initialSnapshot;
+  const detectors = state.ctx.browser.detectors();
+  const probeHttp = state.ctx.browser.probeHttp;
+  const evaluation = await evaluateOracle(effectiveOracle, {
+    snapshot,
+    detectors,
+    fetchHttp: probeHttp === undefined
+      ? undefined
+      : (path) => state.ctx.browser.probeHttp!(path),
+    fetchStatus: probeHttp === undefined
+      ? undefined
+      : async (path) => (await state.ctx.browser.probeHttp!(path))?.status ?? null,
+  });
+  if (evaluation.blocked || evaluation.passed) {
+    return null;
+  }
+  assert(evaluation.reason.length > 0, "oracle rejection needs a reason");
+  return evaluation.reason;
+}
+
+function createSubmitPlanTool(state: RunState) {
+  assert(state.discoveryPrepass !== null, "submit_discovery_plan needs discovery prepass");
+  return tool({
+    description:
+      "Submit a bounded discovery plan with 1 to 5 checks derived from the deterministic prepass.",
+    inputSchema: discoveryPlanSchema,
+    execute: async (input: unknown): Promise<string> => {
+      if (state.ctx.signal.aborted) {
+        throw new SessionStoppedError();
+      }
+      if (state.finish !== null) {
+        return "Session already finished.";
+      }
+      await awaitHumanControl(state);
+      if (state.discoveryPrepass === null) {
+        return "Discovery mode is not enabled for this session.";
+      }
+      if (state.discoveryPlan !== null) {
+        return "Discovery plan already accepted. Execute it with browser or shell tools.";
+      }
+      let plan: DiscoveryPlan;
+      try {
+        plan = parseDiscoveryPlan(input);
+      } catch (error) {
+        return `Invalid discovery plan: ${errorText(error)}`;
+      }
+      state.discoveryPlan = plan;
+      state.ctx.onEvent("discovery_plan", { plan });
+      saveCheckpoint(state);
+      const first = plan.checks[0];
+      assert(first !== undefined, "accepted discovery plan must have a first check");
+      return (
+        `Discovery plan accepted: ${plan.checks.length} checks. Start with ${first.id} ` +
+        `[${first.template}]: ${first.goal}`
+      );
+    },
+  });
+}
+
+function normalizeCandidateTitle(value: string): string {
+  assert(value.length <= 200, "candidate title bounded before normalization");
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function duplicateCandidate(
+  state: RunState,
+  input: { readonly title: string; readonly oracle: OracleSpec },
+): CandidateFinding | null {
+  const title = normalizeCandidateTitle(input.title);
+  const oracle = JSON.stringify(input.oracle);
+  const grouping = state.ctx.invariantProfile?.reviewPolicy.duplicateGrouping ?? "oracle";
+  for (const existing of state.candidates) {
+    const titleMatch = normalizeCandidateTitle(existing.title) === title;
+    const oracleMatch = JSON.stringify(existing.oracle) === oracle;
+    if (grouping === "title" && titleMatch) return existing;
+    if (grouping === "oracle" && oracleMatch) return existing;
+    if (grouping === "root-cause" && (titleMatch || oracleMatch)) return existing;
+  }
+  return null;
+}
+
 function createProposeFindingTool(state: RunState) {
   assert(state !== null, "propose_finding tool needs run state");
   return tool({
     description:
-      "Record a suspected bug candidate with a typed oracle. The referee replays recorded " +
-      "steps from fresh target state and confirms it only if the oracle matches.",
+      "Record a suspected bug with a typed oracle asserting the observed failure condition " +
+      "(not the desired healthy state). The referee replays steps from fresh state.",
     inputSchema: candidateSchema,
     execute: async (input: unknown): Promise<string> => {
       if (state.ctx.signal.aborted) {
@@ -1126,6 +1817,29 @@ function createProposeFindingTool(state: RunState) {
       }
       if (state.candidates.length >= MAX_CANDIDATE_FINDINGS) {
         return `Finding candidate limit reached (${MAX_CANDIDATE_FINDINGS}).`;
+      }
+      const duplicate = duplicateCandidate(state, parsed.data);
+      if (duplicate !== null) {
+        const reason = `duplicate of ${duplicate.id}`;
+        state.ctx.onEvent("finding_candidate_rejected", {
+          title: parsed.data.title,
+          oracle: parsed.data.oracle,
+          reason,
+        });
+        return `Candidate not recorded: ${reason}. Continue testing other behavior.`;
+      }
+      const rejection = await immediateOracleRejection(state, parsed.data.oracle);
+      if (rejection !== null) {
+        state.ctx.onEvent("finding_candidate_rejected", {
+          title: parsed.data.title,
+          oracle: parsed.data.oracle,
+          reason: rejection,
+        });
+        return (
+          `Candidate not recorded: the typed oracle does not match the current observed ` +
+          `state (${truncate(rejection, 300)}). Adjust the oracle to the failure you ` +
+          "actually observed, or take the missing action, then call propose_finding again."
+        );
       }
       const candidate = makeCandidateInput(
         state.candidates.length + 1,
@@ -1156,8 +1870,11 @@ function createFinishTool(state: RunState) {
         return "Session already finished.";
       }
       const result = resultFromFinish(input);
-      state.finish = result;
-      state.ctx.onEvent("finish", { ...result, findings: result.findings });
+      const cleaned = state.candidates.length > 0
+        ? { ...result, findings: [] }
+        : result;
+      state.finish = cleaned;
+      state.ctx.onEvent("finish", { ...cleaned, findings: cleaned.findings });
       return "Session finished";
     },
   });
@@ -1180,12 +1897,13 @@ function createReadFileTool(state: RunState) {
         return "Invalid read_file arguments.";
       }
       const source = state.ctx.source;
-      if (source === null) {
-        return "No source repository is attached to this session.";
+      if (!sourceReadsEnabled(state.ctx) || source === null) {
+        return "Source reading is not available for this session.";
       }
-      if (state.sourceReads.value >= MAX_SOURCE_READS) {
+      const readsLimit = effectiveBudget(state.ctx).sourceReads;
+      if (state.sourceReads.value >= readsLimit) {
         return (
-          `Source read limit reached (${MAX_SOURCE_READS}). ` +
+          `Source read limit reached (${readsLimit}). ` +
           "Continue with browser verification."
         );
       }
@@ -1207,7 +1925,7 @@ function createReadFileTool(state: RunState) {
           `${slice.lineCount})${slice.truncated ? " [truncated]" : ""}:`;
         const text =
           `${header}\n${slice.content}\n\n` +
-          `[Source reads: ${state.sourceReads.value}/${MAX_SOURCE_READS}]`;
+          `[Source reads: ${state.sourceReads.value}/${readsLimit}]`;
         assert(text.length <= MAX_TOOL_OUTPUT_CHARS + 1_000, "source read output bounded");
         return truncate(text, MAX_TOOL_OUTPUT_CHARS);
       } catch (error) {
@@ -1226,10 +1944,9 @@ function createReadFileTool(state: RunState) {
   });
 }
 
-function createTools(state: RunState) {
-  assert(BROWSER_TOOLS.length === 8, "browser tool registry must stay complete");
-  assert(state.ctx.maxSteps >= 1, "tool creation needs a positive budget");
-  const baseTools = {
+function createBrowserActionTools(state: RunState) {
+  assert(BROWSER_TOOLS.length === 9, "browser tool registry must stay complete");
+  return {
     snapshot: createBrowserTool(
       state,
       "snapshot",
@@ -1266,26 +1983,42 @@ function createTools(state: RunState) {
       "Scroll the page up, down, left, right, top or bottom.",
       scrollSchema,
     ),
-    back: createBrowserTool(
+    resize: createBrowserTool(
       state,
-      "back",
-      "Go back in browser history.",
-      emptyObjectSchema,
+      "resize",
+      `Set the viewport size in CSS pixels. Presets: ` +
+        formatViewportPresets(effectiveViewports(
+          state.ctx.invariantProfile ?? defaultInvariantProfile(),
+        )) + ".",
+      resizeSchema,
     ),
-    reload: createBrowserTool(
-      state,
-      "reload",
-      "Reload the current page.",
-      emptyObjectSchema,
-    ),
-    read_file: createReadFileTool(state),
+    back: createBrowserTool(state, "back", "Go back in browser history.", emptyObjectSchema),
+    reload: createBrowserTool(state, "reload", "Reload the current page.", emptyObjectSchema),
+  };
+}
+
+function createTools(state: RunState): ToolSet {
+  assert(state.ctx.maxSteps >= 1, "tool creation needs a positive budget");
+  const baseTools = {
+    ...createBrowserActionTools(state),
     propose_finding: createProposeFindingTool(state),
     finish: createFinishTool(state),
+    ...(sourceReadsEnabled(state.ctx) ? { read_file: createReadFileTool(state) } : {}),
   };
   if (state.ctx.shell === null) {
-    return baseTools;
+    if (state.discoveryPrepass === null) {
+      return baseTools;
+    }
+    return { ...baseTools, submit_discovery_plan: createSubmitPlanTool(state) };
   }
-  return { ...baseTools, shell: createShellTool(state) };
+  if (state.discoveryPrepass === null) {
+    return { ...baseTools, shell: createShellTool(state) };
+  }
+  return {
+    ...baseTools,
+    shell: createShellTool(state),
+    submit_discovery_plan: createSubmitPlanTool(state),
+  };
 }
 
 function saveCheckpoint(state: RunState): void {
@@ -1295,8 +2028,9 @@ function saveCheckpoint(state: RunState): void {
   assert(state.sourceReads.value <= MAX_SOURCE_READS, "source read count must be bounded");
   assert(state.shellCalls.value >= 0 && state.shellCalls.value <= SHELL_CALLS_MAX, "shell calls");
   assert(state.shellMs.value >= 0 && state.shellMs.value <= SHELL_TOTAL_MS_MAX, "shell ms");
-  assert(state.scenario.steps.length <= 80, "scenario steps bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "scenario steps bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings bounded");
+  assert(state.stuckCount >= 0 && state.stuckCount <= 60, "stuck count must stay bounded");
   const compacted = compactModelMessages(state.messages);
   if (compacted !== state.messages) {
     state.messages.splice(0, state.messages.length, ...compacted);
@@ -1315,6 +2049,8 @@ function saveCheckpoint(state: RunState): void {
     budgetExhausted: state.budgetExhausted.value,
     stateGraph,
     finish: state.finish,
+    discoveryPlan: state.discoveryPlan,
+    stuckCount: state.stuckCount,
   });
   state.ctx.state.save(checkpoint);
 }
@@ -1322,9 +2058,10 @@ function saveCheckpoint(state: RunState): void {
 function initialMessages(
   checkpoint: AgentCheckpoint | null,
   ctx: AgentContext,
+  discoveryPrepass: DiscoveryPrepass | null,
 ): ModelMessage[] {
   if (checkpoint === null) {
-    return [{ role: "user", content: buildUserPrompt(ctx) }];
+    return [{ role: "user", content: buildUserPrompt(ctx, discoveryPrepass) }];
   }
   assert(checkpoint.actions >= 0, "checkpoint actions must be non-negative");
   return [
@@ -1343,7 +2080,7 @@ function initialMessages(
 
 export function agentStepLimit(maxSteps: number): number {
   assert(
-    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= 60,
+    Number.isInteger(maxSteps) && maxSteps >= 1 && maxSteps <= BROWSER_ACTIONS_MAX,
     "agent max steps out of range",
   );
   const nonBrowser = MAX_SOURCE_READS + SHELL_CALLS_MAX + MAX_CANDIDATE_FINDINGS +
@@ -1354,33 +2091,28 @@ export function agentStepLimit(maxSteps: number): number {
   return limit;
 }
 
-async function generateWithAgent(
+async function runModelTurn(
   ctx: AgentContext,
   state: RunState,
   tools: ReturnType<typeof createTools>,
   model: ReturnType<typeof createLanguageModel>,
   controller: AbortController,
   messages: ModelMessage[],
+  usage: UsageAccumulator,
 ): Promise<string> {
-  assert(messages.length > 0, "agent messages must not be empty");
-  assert(MODEL_MAX_RETRIES >= 0 && MODEL_MAX_RETRIES <= 5, "model retries must stay bounded");
-  let finalText = "";
-  const usage: UsageAccumulator = {
-    inputTokens: 0,
-    outputTokens: 0,
-    reportedCost: 0,
-    estimatedCost: 0,
-    allReported: true,
-    steps: 0,
-    pricing: pricingForModel(ctx.model),
-  };
+  assert(messages.length > 0, "agent turn messages must not be empty");
+  let turnText = "";
   const result = await generateText({
     model,
     system: systemPrompt(
       ctx.maxSteps,
-      ctx.source !== null,
+      visibleSource(ctx) !== null,
       ctx.shell !== null,
       ctx.shellServices ?? [],
+      state.discoveryPrepass !== null,
+      ctx.arm,
+      ctx.invariantProfile ?? defaultInvariantProfile(),
+      state.discoveryPrepass?.invariants ?? [],
     ),
     messages: [...messages],
     tools,
@@ -1396,8 +2128,8 @@ async function generateWithAgent(
     ],
     onStepFinish: (step) => {
       if (step.text.trim().length > 0) {
-        finalText = truncate(step.text, MAX_CONTENT_CHARS);
-        ctx.onEvent("assistant", { text: finalText });
+        turnText = truncate(step.text, MAX_CONTENT_CHARS);
+        ctx.onEvent("assistant", { text: turnText });
       }
       ctx.onEvent("usage", usageFromStep(usage, step));
       appendStep(state.messages, step);
@@ -1405,13 +2137,66 @@ async function generateWithAgent(
     },
   });
   assert(result !== null, "model generation must return a result");
+  return result.text || turnText;
+}
+
+async function generateWithAgent(
+  ctx: AgentContext,
+  state: RunState,
+  tools: ReturnType<typeof createTools>,
+  model: ReturnType<typeof createLanguageModel>,
+  controller: AbortController,
+  messages: ModelMessage[],
+): Promise<string> {
+  assert(messages.length > 0, "agent messages must not be empty");
+  assert(MODEL_MAX_RETRIES >= 0 && MODEL_MAX_RETRIES <= 5, "model retries must stay bounded");
+  const usage: UsageAccumulator = {
+    inputTokens: 0,
+    outputTokens: 0,
+    reportedCost: 0,
+    estimatedCost: 0,
+    allReported: true,
+    steps: 0,
+    pricing: pricingForModel(ctx.model),
+  };
+  let finalText = "";
+  for (let turn = 0; turn < MAX_AGENT_TURNS; turn += 1) {
+    if (controller.signal.aborted) {
+      break;
+    }
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+      break;
+    }
+    const turnMessages = turn === 0
+      ? [...messages]
+      : compactModelMessages(state.messages);
+    const text = await runModelTurn(
+      ctx,
+      state,
+      tools,
+      model,
+      controller,
+      turnMessages,
+      usage,
+    );
+    if (text.trim().length > 0) {
+      finalText = truncate(text, MAX_CONTENT_CHARS);
+    }
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+      break;
+    }
+    if (turn + 1 < MAX_AGENT_TURNS) {
+      state.messages.push({ role: "user", content: CONTINUE_PROMPT });
+      saveCheckpoint(state);
+    }
+  }
   assert(agentStepLimit(ctx.maxSteps) <= MAX_AGENT_STEP_LIMIT, "agent step cap bounded");
-  return result.text || finalText;
+  return finalText;
 }
 
 function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult {
   assert(finish.summary.length > 0, "agent result needs a summary");
-  assert(state.scenario.steps.length <= 80, "agent scenario must stay bounded");
+  assert(state.scenario.steps.length <= SCENARIO_STEPS_MAX, "agent scenario must stay bounded");
   assert(state.candidates.length <= MAX_CANDIDATE_FINDINGS, "agent candidates must stay bounded");
   const stateGraph = state.graph.toSnapshot();
   assert(stateGraph.nodes.length <= 500, "agent state graph must stay bounded");
@@ -1424,15 +2209,31 @@ function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult 
     scenarioOverflow: state.scenario.overflow,
     budgetExhausted: state.budgetExhausted.value,
     stateGraph,
+    discoveryPrepass: state.discoveryPrepass,
+    discoveryPlan: state.discoveryPlan,
+    observations: state.observations.map((observation) => ({
+      ...observation,
+      symbols: { ...observation.symbols },
+      layoutWarnings: [...observation.layoutWarnings],
+      detectorKinds: [...observation.detectorKinds],
+    })),
+    invariantEvaluations: [...state.onlineEvaluations.values()]
+      .sort((left, right) => left.invariantId.localeCompare(right.invariantId)),
   };
 }
 
-function resumedAgentResult(checkpoint: AgentCheckpoint): AgentResult | null {
+function resumedAgentResult(
+  checkpoint: AgentCheckpoint,
+  discoveryPrepass: DiscoveryPrepass | null,
+): AgentResult | null {
   if (checkpoint.finish === null) {
     return null;
   }
   assert(checkpoint.finish.summary.length > 0, "checkpoint finish needs summary");
-  assert(checkpoint.scenario.length <= 80, "checkpoint scenario must be bounded");
+  assert(
+    checkpoint.scenario.length <= SCENARIO_STEPS_MAX,
+    "checkpoint scenario must be bounded",
+  );
   assert(checkpoint.candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   const graph = checkpoint.stateGraph === null
     ? new StateGraph().toSnapshot()
@@ -1444,6 +2245,10 @@ function resumedAgentResult(checkpoint: AgentCheckpoint): AgentResult | null {
     scenarioOverflow: checkpoint.scenarioOverflow,
     budgetExhausted: checkpoint.budgetExhausted,
     stateGraph: graph,
+    discoveryPrepass,
+    discoveryPlan: checkpoint.discoveryPlan,
+    observations: [],
+    invariantEvaluations: [],
   };
 }
 
@@ -1451,9 +2256,10 @@ function buildRunState(
   checkpoint: AgentCheckpoint | null,
   messages: ModelMessage[],
   ctx: AgentContext,
+  discoveryPrepass: DiscoveryPrepass | null,
 ): RunState {
   assert(messages.length > 0, "run state needs messages");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "run state needs bounded steps");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "bounded run steps");
   const graph = checkpoint?.stateGraph === null || checkpoint?.stateGraph === undefined
     ? new StateGraph()
     : StateGraph.fromSnapshot(checkpoint.stateGraph);
@@ -1482,22 +2288,53 @@ function buildRunState(
     finish: null,
     messages,
     ctx,
+    discoveryPrepass,
+    targetInvariants: ctx.targetInvariants ?? discoveryPrepass?.invariants ?? [],
+    targetProbes: ctx.targetProbes ?? [],
+    observations: [],
+    onlineEvaluations: new Map(),
+    discoveryPlan: checkpoint?.discoveryPlan ?? null,
+    lastSnapshot: ctx.initialSnapshot,
+    stuckCount: checkpoint?.stuckCount ?? 0,
   };
-  assert(runState.actions.value >= 0 && runState.actions.value <= 60, "resumed actions bounded");
+  assert(
+    runState.actions.value >= 0 && runState.actions.value <= BROWSER_ACTIONS_MAX,
+    "resumed actions bounded",
+  );
   assert(runState.sourceReads.value >= 0, "resumed source reads must be non-negative");
   assert(runState.sourceReads.value <= MAX_SOURCE_READS, "resumed source reads bounded");
   assert(runState.shellCalls.value >= 0, "resumed shell calls must be non-negative");
   assert(runState.shellCalls.value <= SHELL_CALLS_MAX, "resumed shell calls bounded");
   assert(runState.shellMs.value >= 0, "resumed shell ms must be non-negative");
   assert(runState.shellMs.value <= SHELL_TOTAL_MS_MAX, "resumed shell ms bounded");
-  assert(runState.scenario.steps.length <= 80, "resumed scenario bounded");
+  assert(runState.scenario.steps.length <= SCENARIO_STEPS_MAX, "resumed scenario bounded");
   assert(runState.candidates.length <= MAX_CANDIDATE_FINDINGS, "resumed candidates bounded");
+  assert(runState.stuckCount >= 0 && runState.stuckCount <= 60, "resumed stuck bounded");
   return runState;
+}
+
+function discoveryPrepassFor(ctx: AgentContext): DiscoveryPrepass | null {
+  if (ctx.discoveryEnabled !== true) return null;
+  const prepass = buildDiscoveryPrepass({
+    targetUrl: ctx.targetUrl,
+    targetDescription: ctx.targetDescription,
+    snapshot: ctx.initialSnapshot,
+    hasShell: ctx.shell !== null,
+    instruction: ctx.instruction,
+    profile: ctx.invariantProfile ?? defaultInvariantProfile(),
+    profileHash: ctx.invariantProfileHash ?? null,
+    targetName: ctx.targetName,
+    model: ctx.targetModel,
+    invariants: ctx.targetInvariants,
+    arm: ctx.arm,
+  });
+  assert(prepass.invariants.length >= 1, "discovery prepass needs invariants");
+  return prepass;
 }
 
 export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   assert(ctx.instruction.length > 0, "agent needs an instruction");
-  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= 60, "agent max steps out of range");
+  assert(ctx.maxSteps >= 1 && ctx.maxSteps <= BROWSER_ACTIONS_MAX, "agent max steps range");
   assert(ctx.sessionId.length > 0, "agent needs a session id");
   if (ctx.signal.aborted) {
     throw new SessionStoppedError();
@@ -1508,16 +2345,18 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   } catch {
     checkpoint = null;
   }
+  const discoveryPrepass = discoveryPrepassFor(ctx);
   if (checkpoint !== null) {
-    const resumed = resumedAgentResult(checkpoint);
+    const resumed = resumedAgentResult(checkpoint, discoveryPrepass);
     if (resumed !== null) {
       return resumed;
     }
   }
-  const messages = initialMessages(checkpoint, ctx);
-  const runState = buildRunState(checkpoint, messages, ctx);
+  const messages = initialMessages(checkpoint, ctx, discoveryPrepass);
+  const runState = buildRunState(checkpoint, messages, ctx, discoveryPrepass);
+  evaluateOnlineInvariants(runState, runState.lastSnapshot);
   const tools = createTools(runState);
-  const model = ctx.languageModel ?? createLanguageModel(ctx.model);
+  const model = ctx.languageModel ?? createLanguageModel(ctx.model, ctx.sessionId);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   if (ctx.signal.aborted) {

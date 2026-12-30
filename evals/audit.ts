@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { assert } from "../src/manifest.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
@@ -144,20 +145,42 @@ function auditReal(auditRoot: string): number {
       });
       assert(log.exitCode === 0, "audit git log must work");
       const lines = log.stdout.toString().trim().split("\n").filter((line) => line.length > 0);
-      assert(lines.length === 1, "real fixture must have one commit with no patch history");
+      assert(lines.length === 2, "real fixture must have base and feature commits");
+      const changedFiles = Bun.spawnSync(
+        ["git", "-C", root, "diff", "--name-only", "main..HEAD"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      assert(changedFiles.exitCode === 0, "audit feature diff must work");
+      const paths = changedFiles.stdout.toString().trim().split("\n").filter((line) => line > "");
+      assert(
+        paths.length === 1 && paths[0] === item.patch.file,
+        "real feature branch must change one file",
+      );
     }
+    assert(
+      (cleanFiles.get(item.patch.file) ?? "").includes("replay eval harmless change"),
+      "clean feature change must be harmless",
+    );
+    assert(
+      !(bugFiles.get(item.patch.file) ?? "").includes("replay eval harmless change"),
+      "bug feature change must apply the patch",
+    );
     repos += 2;
   }
   return repos;
 }
 
 function main(): void {
-  const auditRoot = join(import.meta.dir, "..", "eval-audit-tmp");
-  const syntheticRepos = auditSynthetic(auditRoot);
-  const realRepos = auditReal(auditRoot);
-  process.stdout.write(
-    `eval audit passed: ${syntheticRepos} synthetic repos, ${realRepos} real repos\n`,
-  );
+  const auditRoot = mkdtempSync(join(tmpdir(), "replay-eval-audit-"));
+  try {
+    const syntheticRepos = auditSynthetic(auditRoot);
+    const realRepos = auditReal(auditRoot);
+    process.stdout.write(
+      `eval audit passed: ${syntheticRepos} synthetic repos, ${realRepos} real repos\n`,
+    );
+  } finally {
+    rmSync(auditRoot, { recursive: true, force: true });
+  }
 }
 
 main();

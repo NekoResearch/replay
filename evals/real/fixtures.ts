@@ -75,11 +75,8 @@ function restoreLinkdingBase(root: string): void {
   assert(readFileSync(path, "utf8").includes(clean), "linkding base creation must save");
 }
 
-function prepareLinkding(root: string, item: RealCase, variant: EvalVariant): void {
+function prepareLinkdingConfig(root: string): void {
   restoreLinkdingBase(root);
-  if (variant === "bug") {
-    applyPatch(root, item.patch);
-  }
   writeFile(
     root,
     ".replay/target/verify.json",
@@ -128,11 +125,8 @@ function rewritePocketBaseTarget(root: string): void {
   );
 }
 
-function preparePocketBase(root: string, item: RealCase, variant: EvalVariant): void {
+function preparePocketBaseConfig(root: string): void {
   rewritePocketBaseTarget(root);
-  if (variant === "bug") {
-    applyPatch(root, item.patch);
-  }
 }
 
 function git(root: string, args: readonly string[]): void {
@@ -143,13 +137,35 @@ function git(root: string, args: readonly string[]): void {
   assert(result.exitCode === 0, `real git ${args.join(" ")} failed: ${result.stderr.toString()}`);
 }
 
-function commitRepo(root: string): void {
+function initBaseRepo(root: string): void {
   git(root, ["init", "-q", "-b", "main"]);
   git(root, ["config", "user.email", "evals@example.com"]);
   git(root, ["config", "user.name", "Replay Real Evals"]);
   git(root, ["add", "-A"]);
-  git(root, ["commit", "-qm", "real eval fixture"]);
+  git(root, ["commit", "-qm", "real eval base"]);
   assert(existsSync(join(root, ".git")), "real fixture must be a git repo");
+}
+
+function applyCleanChange(root: string, item: RealCase): void {
+  const path = join(root, item.patch.file);
+  assert(existsSync(path), `clean change target missing: ${path}`);
+  const marker = item.repo === "linkding"
+    ? "# replay eval harmless change"
+    : "// replay eval harmless change";
+  const text = readFileSync(path, "utf8");
+  writeFileSync(path, `${text.trimEnd()}\n\n${marker}\n`, "utf8");
+  assert(readFileSync(path, "utf8") !== text, "clean change must touch the feature file");
+}
+
+function commitFeature(root: string, variant: EvalVariant): void {
+  git(root, ["checkout", "-q", "-b", "feature/replay-eval"]);
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-qm", variant === "bug" ? "replay eval bug" : "replay eval clean change"]);
+  const head = Bun.spawnSync(["git", "-C", root, "rev-parse", "--short", "HEAD"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  assert(head.exitCode === 0, "real eval feature commit must exist");
 }
 
 export function materializeRealCase(
@@ -166,11 +182,17 @@ export function materializeRealCase(
   }
   copyRepo(source, root);
   if (item.repo === "linkding") {
-    prepareLinkding(root, item, variant);
+    prepareLinkdingConfig(root);
   } else {
-    preparePocketBase(root, item, variant);
+    preparePocketBaseConfig(root);
   }
-  commitRepo(root);
+  initBaseRepo(root);
+  if (variant === "bug") {
+    applyPatch(root, item.patch);
+  } else {
+    applyCleanChange(root, item);
+  }
+  commitFeature(root, variant);
   assert(statSync(join(root, ".replay", "target.json")).size > 0, "real target manifest written");
   assert(existsSync(join(root, ".replay", "target")), "real target directory present");
   return root;
@@ -184,16 +206,15 @@ export function realTargetDescription(item: RealCase): string {
   if (item.repo === "linkding") {
     return "Local Linkding application. Login credentials: admin / admin.";
   }
-  return "Local PocketBase application.";
+  return "Local PocketBase application. Login credentials: agent@local.test / replay-agent-pass.";
 }
 
 export function realInstruction(): string {
   const text =
     "Explore the running application as an autonomous QA agent. Exercise its main user flows " +
-    "through the browser or shell, and inspect the attached repository when useful. If you find " +
-    "a reproducible defect, call propose_finding with a deterministic typed oracle based on the " +
-    "steps you performed, then call finish. If you find no reproducible defect, call finish " +
-    "without proposing a finding.";
+    "through the browser or shell. If you find a reproducible defect, call propose_finding " +
+    "with a deterministic typed oracle based on the steps you performed, then call finish. " +
+    "If you find no reproducible defect, call finish without proposing a finding.";
   assert(text.length > 0 && text.length <= 4_000, "real instruction must be bounded");
   return text;
 }

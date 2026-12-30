@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "reset": { "strategy": "fresh" },
+  "shell": {
+    "enabled": true,
+    "defaultService": "target",
+    "allowedServices": ["target"]
+  },
+  "claims": [
+    {
+      "id": "health-status",
+      "title": "Health endpoint returns 200",
+      "steps": [],
+      "oracle": { "kind": "http_status", "path": "/api/health", "expectStatus": 200 }
+    },
+    {
+      "id": "health-ok",
+      "title": "Health payload reports ok",
+      "steps": [],
+      "oracle": {
+        "kind": "http_json_equals",
+        "path": "/api/health",
+        "field": "ok",
+        "value": true
+      }
+    },
+    {
+      "id": "health-idle",
+      "title": "Health payload reports zero active sessions",
+      "steps": [],
+      "oracle": {
+        "kind": "http_json_equals",
+        "path": "/api/health",
+        "field": "activeSessions",
+        "value": 0
+      }
+    },
+    {
+      "id": "health-limit",
+      "title": "Health payload reports the default active session limit",
+      "steps": [],
+      "oracle": {
+        "kind": "http_json_equals",
+        "path": "/api/health",
+        "field": "maxActiveSessions",
+        "value": 5
+      }
+    },
+    {
+      "id": "health-no-model",
+      "title": "Inner Replay has no provider key",
+      "steps": [],
+      "oracle": {
+        "kind": "http_json_equals",
+        "path": "/api/health",
+        "field": "modelConfigured",
+        "value": false
+      }
+    },
+    {
+      "id": "home-ui",
+      "title": "Home renders the agent start surface",
+      "steps": [],
+      "oracle": { "kind": "text_present", "text": "Ready to test a target" }
+    },
+    {
+      "id": "agents-route",
+      "title": "Agents route renders coding agent setup",
+      "steps": [
+        { "driver": "browser", "action": "navigate", "args": { "url": "/agents" } }
+      ],
+      "oracle": {
+        "kind": "text_present",
+        "text": "Drive Replay from your coding agent"
+      }
+    },
+    {
+      "id": "targets-route",
+      "title": "Targets route renders the target list surface",
+      "steps": [
+        { "driver": "browser", "action": "navigate", "args": { "url": "/targets" } }
+      ],
+      "oracle": {
+        "kind": "text_present",
+        "text": "Named deployments your agents can test"
+      }
+    },
+    {
+      "id": "sessions-route",
+      "title": "Sessions route renders recorded sessions",
+      "steps": [
+        { "driver": "browser", "action": "navigate", "args": { "url": "/sessions" } }
+      ],
+      "oracle": { "kind": "text_present", "text": "Recorded sessions" }
+    },
+    {
+      "id": "settings-providers-route",
+      "title": "Provider settings route renders model providers",
+      "steps": [
+        {
+          "driver": "browser",
+          "action": "navigate",
+          "args": { "url": "/settings/providers" }
+        }
+      ],
+      "oracle": { "kind": "text_present", "text": "Model providers" }
+    },
+    {
+      "id": "settings-general-route",
+      "title": "General settings route renders workspace guidance",
+      "steps": [
+        {
+          "driver": "browser",
+          "action": "navigate",
+          "args": { "url": "/settings/general" }
+        }
+      ],
+      "oracle": { "kind": "text_present", "text": "Local workspace" }
+    },
+    {
+      "id": "api-targets-empty",
+      "title": "Fresh inner Replay starts with an empty target list",
+      "steps": [],
+      "oracle": {
+        "kind": "shell_exit_zero",
+        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/targets').then(async r=>{const d=await r.json();if(r.status!==200||!Array.isArray(d.targets)||d.targets.length!==0)process.exit(1)}).catch(()=>process.exit(1))\"",
+        "service": "target"
+      }
+    },
+    {
+      "id": "api-target-validation",
+      "title": "Target API rejects a non-http URL",
+      "steps": [],
+      "oracle": {
+        "kind": "shell_exit_zero",
+        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/targets',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'Bad',url:'ftp://example.com'})}).then(async r=>{const d=await r.json();if(r.status!==400||!String(d.error).includes('http'))process.exit(1)}).catch(()=>process.exit(1))\"",
+        "service": "target"
+      }
+    },
+    {
+      "id": "api-session-validation",
+      "title": "Session API rejects a malformed model id",
+      "steps": [],
+      "oracle": {
+        "kind": "shell_exit_zero",
+        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/sessions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({instruction:'test',targetUrl:'http://127.0.0.1:1',model:'not-a-model'})}).then(async r=>{const d=await r.json();if(r.status!==400||!String(d.error).includes('model must use'))process.exit(1)}).catch(()=>process.exit(1))\"",
+        "service": "target"
+      }
+    },
+    {
+      "id": "api-settings-no-keys",
+      "title": "Settings payload reports no configured provider",
+      "steps": [],
+      "oracle": {
+        "kind": "shell_stdout_contains",
+        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/settings').then(async r=>{const d=await r.json();console.log('configured='+String(d.settings.configured));if(r.status!==200||d.settings.configured!==false)process.exit(1)}).catch(()=>process.exit(1))\"",
+        "text": "configured=false",
+        "service": "target"
+      }
+    }
+  ]
+}

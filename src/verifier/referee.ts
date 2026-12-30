@@ -4,6 +4,17 @@ import { join, relative, resolve, sep } from "node:path";
 import type { TargetManifest } from "../manifest.ts";
 import { assert } from "../manifest.ts";
 import { BrowserDriver } from "../server/browser.ts";
+import type { DiscoveryArm } from "../core/arms.ts";
+import type { Invariant } from "../core/invariants/invariant.ts";
+import {
+  isIgnoredRoute,
+  type InvariantProfile,
+  type SymbolExtractor,
+} from "../core/invariants/profile.ts";
+import {
+  findingPolicyForInvariant,
+  isProvenanceAdmissible,
+} from "../core/invariants/policy.ts";
 import type {
   BrowserSnapshot,
   Finding,
@@ -58,6 +69,7 @@ import {
   type CandidateOutcome,
   type ClaimOutcome,
   type RefereeReport,
+  type ReproductionClassification,
   type Verdict,
 } from "./verdict.ts";
 
@@ -75,6 +87,15 @@ export interface RefereeOptions {
   readonly scenario: readonly ScenarioStep[];
   readonly scenarioOverflow: boolean;
   readonly candidates: readonly CandidateFinding[];
+  readonly invariants?: readonly Invariant[];
+  readonly arm?: DiscoveryArm;
+  readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
+  readonly invariantProfile?: {
+    readonly id: string;
+    readonly revision: string;
+    readonly hash: string | null;
+  } | null;
+  readonly invariantProfileConfig?: InvariantProfile | null;
   readonly legacyFindings: readonly Finding[];
   readonly detectors: BrowserDetectors;
   readonly budgetExhausted: boolean;
@@ -85,6 +106,9 @@ export interface RefereeOptions {
   readonly shellBackend?: ShellBackend;
   readonly faultPlan?: string | null;
   readonly proxyUrl?: string | null;
+  readonly timeoutMs?: number;
+  readonly shrink?: boolean;
+  readonly reproductionRetries?: number;
   readonly signal: AbortSignal;
 }
 
@@ -110,6 +134,9 @@ interface ScenarioRun {
 }
 
 const REFEREE_TIMEOUT_MS = 300_000;
+const REFEREE_TIMEOUT_MIN_MS = 1_000;
+const REFEREE_TIMEOUT_MAX_MS = 3_600_000;
+const MAX_REGRESSION_SCENARIOS = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
 const MAX_REPRO_ATTEMPTS = 2;
 const MAX_EVIDENCE_LINKS = 32;
 const MAX_EVIDENCE_BYTES = 10_000_000;
@@ -120,17 +147,20 @@ const SHELL_REPLAY_TIMEOUT_MS = 20_000;
 const ERROR_CHARS = 300;
 
 function truncate(value: string, limit: number): string {
+  assert(typeof value === "string", "truncate input must be text");
   assert(limit > 0, "truncate limit must be positive");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function errorMessage(error: unknown): string {
+  assert(error !== undefined, "error message input must exist");
   const message = error instanceof Error ? error.message : String(error);
   assert(message.length >= 0, "error message length must be non-negative");
   return truncate(message, ERROR_CHARS);
 }
 
 function checkedSignal(signal: AbortSignal, deadline: number): void {
+  assert(signal !== null && typeof signal.aborted === "boolean", "signal must be valid");
   assert(deadline > 0, "referee deadline must be positive");
   if (signal.aborted) {
     throw new Error("session stopped");
@@ -141,17 +171,27 @@ function checkedSignal(signal: AbortSignal, deadline: number): void {
 }
 
 function stepSummary(step: ScenarioStep, index: number): string {
+  assert(step.driver.length > 0 && step.action.length > 0, "step needs driver and action");
   assert(index >= 0, "step index must be non-negative");
   const detail = step.driver === "shell"
     ? String(step.args["command"] ?? "")
     : JSON.stringify(step.args);
-  return truncate(`${index + 1}. ${step.driver}.${step.action} ${detail}`, 240);
+  return truncate(`${index + 1}. ${step.driver}.${step.action} ${detail}`, 170);
 }
 
 function scenarioStepsText(steps: readonly ScenarioStep[]): string {
-  const lines = steps.slice(0, 12).map((step, index) => stepSummary(step, index));
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "step text input bounded");
+  const usable = steps.filter((step) => step.ok !== false);
+  const selected = usable.length <= 12
+    ? usable
+    : [...usable.slice(0, 4), ...usable.slice(-8)];
+  const lines = selected.map((step, index) => stepSummary(step, index));
+  if (usable.length > selected.length) {
+    const omitted = usable.length - selected.length;
+    lines.splice(4, 0, `... ${omitted} steps omitted ...`);
+  }
   const text = lines.join("\n");
-  assert(text.length <= 12 * 260, "scenario text must stay bounded");
+  assert(text.length <= 14 * 180, "scenario text must stay bounded");
   return truncate(text, MAX_STEP_TEXT_CHARS);
 }
 
@@ -159,6 +199,8 @@ function loadTargetContext(target: RefereeTarget | null): {
   readonly context: TargetContext | null;
   readonly error: string | null;
 } {
+  assert(target === null || target.root.length > 0, "target root must be present");
+  assert(target === null || target.instance.length > 0, "target instance must be present");
   if (target === null) {
     return { context: null, error: null };
   }
@@ -174,6 +216,7 @@ function loadTargetContext(target: RefereeTarget | null): {
 }
 
 function safeArtifactPath(artifactsDir: string, relativePath: string): string | null {
+  assert(relativePath.length <= 4_000, "artifact path must stay bounded");
   assert(artifactsDir.length > 0, "artifact dir must not be empty");
   if (relativePath.length === 0 || relativePath.startsWith("/") || relativePath.includes("..")) {
     return null;
@@ -221,6 +264,7 @@ function relevantEvidencePaths(
   limit: number,
   extra: readonly string[],
 ): string[] {
+  assert(Array.isArray(extra), "extra evidence must be an array");
   assert(limit >= 0 && limit <= SCENARIO_STEPS_MAX, "step slice limit out of range");
   const paths: string[] = [];
   for (const step of steps.slice(0, limit)) {
@@ -245,6 +289,8 @@ async function resetForAttempt(
   readonly state: null;
   readonly error: string;
 }> {
+  assert(context.instance.length > 0, "reset needs target instance");
+  assert(profile === null || profile.version === 1, "reset profile must be valid");
   try {
     const resetProfile = profile?.reset ?? { strategy: "fresh" as const };
     const strategy = resetProfile.strategy;
@@ -345,6 +391,8 @@ async function replaySteps(
   steps: readonly ScenarioStep[],
   signal: AbortSignal,
 ): Promise<{ readonly ok: boolean; readonly reason: string }> {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
+  assert(replay.snapshot !== null || replay.browser !== null, "replay state must be initialized");
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index];
     if (step === undefined) {
@@ -352,6 +400,9 @@ async function replaySteps(
     }
     if (signal.aborted) {
       return { ok: false, reason: "session stopped" };
+    }
+    if (step.ok === false) {
+      continue;
     }
     if (step.driver === "browser") {
       const outcome = await replay.browser.execute(step.action, { ...step.args }, index + 1);
@@ -395,6 +446,8 @@ async function replayShellCommand(
   command: string,
   service: string | null,
 ): Promise<ShellOracleResult> {
+  assert(command.length > 0 && command.length <= 4_000, "replay command bounded");
+  assert(service === null || service.length > 0, "shell service must be valid");
   if (signal.aborted) {
     throw new Error("session stopped");
   }
@@ -430,6 +483,8 @@ async function evaluatePersistenceOracle(
   oracle: Extract<OracleSpec, { readonly kind: "persists_after_reload" }>,
   reloadSeq: number,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle.text.length > 0, "persistence oracle needs text");
+  assert(Number.isInteger(reloadSeq) && reloadSeq >= 0, "reload sequence must be valid");
   const matchOracle: OracleSpec = oracle.absent === true
     ? { kind: "text_absent", text: oracle.text }
     : { kind: "text_present", text: oracle.text };
@@ -468,6 +523,8 @@ async function evaluateReplayOracle(
   probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>,
   probeBase?: (path: string) => Promise<HttpOracleResponse | null>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle !== null && targetUrl.length > 0, "replay oracle needs target URL");
+  assert(Number.isInteger(reloadSeq) && reloadSeq >= 0, "oracle reload sequence valid");
   if (oracle.kind === "persists_after_reload") {
     return evaluatePersistenceOracle(replay, oracle, reloadSeq);
   }
@@ -494,6 +551,8 @@ async function evaluateMetamorphicOracle(
   pre: ShellOracleResult | null,
   oracle: Extract<OracleSpec, { readonly kind: "metamorphic_unchanged" }>,
 ): Promise<{ readonly passed: boolean; readonly blocked: boolean; readonly reason: string }> {
+  assert(oracle.command.length > 0, "metamorphic oracle needs command");
+  assert(signal !== null && typeof signal.aborted === "boolean", "metamorphic needs signal");
   if (pre === null) {
     return { passed: false, blocked: true, reason: "metamorphic pre-command failed" };
   }
@@ -540,6 +599,14 @@ async function openReplay(
     artifactsDir: replayDir,
     recording: "fast",
     faults: faultRulesFor(profile, options.faultPlan ?? null),
+    symbolExtractors: options.symbolExtractors ?? {},
+    actionWaitMs: options.invariantProfileConfig?.tolerances.debounceMs,
+    eventualConsistencyMs: options.invariantProfileConfig?.tolerances.eventualConsistencyMs,
+    isIgnoredRoute: options.invariantProfileConfig === null ||
+      options.invariantProfileConfig === undefined
+      ? undefined
+      : (route: string) =>
+        isIgnoredRoute(options.invariantProfileConfig as InvariantProfile, route),
     onLog: () => {},
   });
   const initial = await browser.launch();
@@ -561,6 +628,8 @@ async function closeReplayQuietly(
   browser: BrowserDriver | null,
   replayState: ReplayState | null,
 ): Promise<void> {
+  assert(browser === null || typeof browser.close === "function", "browser close must be callable");
+  assert(replayState === null || typeof replayState === "object", "replay state must be valid");
   const shell = replayState?.shell ?? null;
   if (shell !== null) {
     try {
@@ -586,6 +655,8 @@ async function preMetamorphicShell(
   signal: AbortSignal,
   oracle: OracleSpec,
 ): Promise<ShellOracleResult | null> {
+  assert(oracle !== null, "pre metamorphic shell needs oracle");
+  assert(replayDir.length > 0, "pre metamorphic shell needs replay dir");
   if (oracle.kind !== "metamorphic_unchanged") {
     return null;
   }
@@ -608,6 +679,7 @@ function replayEvidence(
   replayDirRelative: string,
   replayState: ReplayState,
 ): readonly string[] {
+  assert(replayState !== null, "replay evidence state must exist");
   assert(replayDirRelative.length > 0, "replay evidence needs a directory");
   return replayState.lastScreenshot === null
     ? []
@@ -629,6 +701,8 @@ interface ScenarioOracleInput {
 }
 
 async function evaluateScenarioOracle(input: ScenarioOracleInput): Promise<OracleEvaluation> {
+  assert(input !== null && input.stepCount >= 0, "scenario oracle input valid");
+  assert(input.entryUrl.length > 0, "scenario oracle needs entry URL");
   if (input.oracle.kind === "metamorphic_unchanged") {
     return evaluateMetamorphicOracle(
       input.replay,
@@ -745,6 +819,50 @@ async function scenarioRoleBlock(
   return { outcome: "blocked", reason: auth.reason, evidence };
 }
 
+async function finishScenarioReplay(input: {
+  readonly options: RefereeOptions;
+  readonly context: TargetContext;
+  readonly profile: VerificationProfile | null;
+  readonly replayState: ReplayState;
+  readonly replayDir: string;
+  readonly replayDirRelative: string;
+  readonly replayUrl: string;
+  readonly steps: readonly ScenarioStep[];
+  readonly oracle: OracleSpec;
+}): Promise<ScenarioRun> {
+  assert(input.replayDir.length > 0 && input.replayDirRelative.length > 0, "replay paths valid");
+  assert(input.steps.length <= SCENARIO_STEPS_MAX, "replay steps bounded");
+  const preShell = await preMetamorphicShell(
+    input.replayState, input.context, input.profile, input.replayDir,
+    input.options.signal, input.oracle,
+  );
+  const replayed = await replaySteps(
+    input.replayState, input.context, input.profile, input.replayDir,
+    input.steps, input.options.signal,
+  );
+  const evidence = replayEvidence(input.replayDirRelative, input.replayState);
+  if (!replayed.ok) return { outcome: "error", reason: replayed.reason, evidence };
+  const evaluation = await evaluateScenarioOracle({
+    replay: input.replayState,
+    context: input.context,
+    profile: input.profile,
+    replayDir: input.replayDir,
+    oracle: input.oracle,
+    entryUrl: input.replayUrl,
+    signal: input.options.signal,
+    stepCount: input.steps.length,
+    probeMode: input.options.probeMode,
+    probeBase: input.options.probeBase,
+    preShell,
+  });
+  if (evaluation.blocked) return { outcome: "blocked", reason: evaluation.reason, evidence };
+  return {
+    outcome: evaluation.passed ? "pass" : "fail",
+    reason: evaluation.reason,
+    evidence,
+  };
+}
+
 async function runScenario(
   options: RefereeOptions,
   context: TargetContext,
@@ -754,6 +872,8 @@ async function runScenario(
   oracle: OracleSpec,
   label: string,
 ): Promise<ScenarioRun> {
+  assert(Array.isArray(steps) && steps.length <= SCENARIO_STEPS_MAX, "scenario steps bounded");
+  assert(oracle !== null, "scenario run needs oracle");
   assert(label.length > 0, "replay label must not be empty");
   const replayDirRelative = `repro/${label}`;
   const replayDir = join(options.artifactsDir, replayDirRelative);
@@ -778,37 +898,10 @@ async function runScenario(
     if (roleBlocked !== null) {
       return roleBlocked;
     }
-    const preShell = await preMetamorphicShell(
-      replayState, context, profile, replayDir, options.signal, oracle,
-    );
-    const replayed = await replaySteps(
-      replayState, context, profile, replayDir, steps, options.signal,
-    );
-    const evidence = replayEvidence(replayDirRelative, replayState);
-    if (!replayed.ok) {
-      return { outcome: "error", reason: replayed.reason, evidence };
-    }
-    const evaluation = await evaluateScenarioOracle({
-      replay: replayState,
-      context,
-      profile,
-      replayDir,
-      oracle,
-      entryUrl: replayUrl,
-      signal: options.signal,
-      stepCount: steps.length,
-      probeMode: options.probeMode,
-      probeBase: options.probeBase,
-      preShell,
+    return await finishScenarioReplay({
+      options, context, profile, replayState, replayDir, replayDirRelative,
+      replayUrl, steps, oracle,
     });
-    if (evaluation.blocked) {
-      return { outcome: "blocked", reason: evaluation.reason, evidence };
-    }
-    return {
-      outcome: evaluation.passed ? "pass" : "fail",
-      reason: evaluation.reason,
-      evidence,
-    };
   } catch (error) {
     return { outcome: "error", reason: errorMessage(error), evidence: [] };
   } finally {
@@ -821,6 +914,8 @@ async function evaluateClaim(
   context: TargetContext | null,
   claim: VerificationClaim,
 ): Promise<ClaimOutcome> {
+  assert(claim.steps.length <= SCENARIO_STEPS_MAX, "claim steps bounded");
+  assert(typeof claim.required === "boolean", "claim required flag must be boolean");
   assert(claim.id.length > 0, "claim needs an id");
   if (context === null) {
     return {
@@ -852,6 +947,8 @@ function detectorCandidates(
   detectors: BrowserDetectors,
   stepCount: number,
 ): CandidateFinding[] {
+  assert(stepCount >= 0 && stepCount <= SCENARIO_STEPS_MAX, "detector step count bounded");
+  assert(detectors !== null, "detector candidates need detectors");
   const merged = [...candidates];
   const hasDetectorCandidate = candidates.some(
     (candidate) => candidate.oracle.kind === "detector",
@@ -861,7 +958,6 @@ function detectorCandidates(
   }
   const kinds: DetectorKind[] = [
     "page_error",
-    "console_error",
     "http_5xx",
     "request_failure",
   ];
@@ -901,6 +997,7 @@ interface CandidateTask {
 }
 
 const SHRINK_ATTEMPTS_MAX = 6;
+const SHRINK_RESERVE_MS = 20_000;
 
 async function shrinkScenario(
   options: RefereeOptions,
@@ -908,8 +1005,10 @@ async function shrinkScenario(
   profile: VerificationProfile | null,
   task: CandidateTask,
   deadline: number,
-  budget: { exhausted: boolean },
 ): Promise<{ readonly steps: readonly ScenarioStep[]; readonly attempts: number }> {
+  assert(task.candidate.id.length > 0, "shrink needs candidate id");
+  assert(Array.isArray(task.steps) && task.steps.length <= SCENARIO_STEPS_MAX,
+    "shrink steps bounded");
   let current = [...task.steps];
   let attempts = 0;
   if (current.length <= 1) {
@@ -922,8 +1021,7 @@ async function shrinkScenario(
       if (options.signal.aborted) {
         return { steps: current, attempts };
       }
-      if (performance.now() > deadline) {
-        budget.exhausted = true;
+      if (deadline - performance.now() < SHRINK_RESERVE_MS) {
         return { steps: current, attempts };
       }
       const candidate = [...current.slice(0, index), ...current.slice(index + 1)];
@@ -948,45 +1046,140 @@ async function shrinkScenario(
   return { steps: current, attempts };
 }
 
-async function evaluateCandidate(
+interface PolicyGateResult {
+  readonly failure: string | null;
+  readonly requiresFreshConfirmation: boolean;
+  readonly reason: string;
+}
+
+function regressionForCandidate(
   options: RefereeOptions,
-  context: TargetContext | null,
-  profile: VerificationProfile | null,
-  task: CandidateTask,
-  deadline: number,
-  budget: { exhausted: boolean },
-): Promise<CandidateEvaluation> {
-  const candidate = task.candidate;
-  const base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual"> = {
+  candidate: CandidateFinding,
+): RegressionScenario | null {
+  assert(candidate.id.length > 0, "regression lookup needs candidate id");
+  const match = (options.regressionScenarios ?? []).find((scenario) =>
+    scenario.id === candidate.id
+  );
+  assert(match === undefined || match.id === candidate.id, "regression lookup must match id");
+  return match ?? null;
+}
+
+function regressionPolicyGate(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+  scenario: RegressionScenario,
+): PolicyGateResult {
+  assert(scenario.id.length > 0, "regression gate needs scenario id");
+  assert(scenario.invariantId === null || scenario.invariantId.length > 0,
+    "regression invariant id valid");
+  assert(candidate.id.length > 0 && scenario.id === candidate.id, "regression gate needs task");
+  if (scenario.invariantProvenance !== null) {
+    const arm = options.arm ?? "black-box";
+    if (!isProvenanceAdmissible(scenario.invariantProvenance, arm)) {
+      return {
+        failure: `invariant ${candidate.invariantId ?? scenario.id} provenance is not admissible ` +
+          `for ${arm}`,
+        requiresFreshConfirmation: false,
+        reason: "regression invariant provenance is not admissible for arm",
+      };
+    }
+  }
+  return {
+    failure: null,
+    requiresFreshConfirmation: true,
+    reason: "regression scenarios require fresh deterministic confirmation",
+  };
+}
+
+function invariantPolicyGate(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+): PolicyGateResult {
+  assert(candidate.id.length > 0, "policy gate needs candidate id");
+  if (candidate.invariantId === undefined) {
+    return {
+      failure: null,
+      requiresFreshConfirmation: true,
+      reason: "unattributed candidate requires fresh deterministic confirmation",
+    };
+  }
+  const invariant = (options.invariants ?? []).find((item) =>
+    item.id === candidate.invariantId
+  );
+  if (invariant === undefined) {
+    const regression = regressionForCandidate(options, candidate);
+    if (regression !== null) return regressionPolicyGate(options, candidate, regression);
+    return {
+      failure: `candidate references unknown invariant ${candidate.invariantId}`,
+      requiresFreshConfirmation: false,
+      reason: "unknown invariant",
+    };
+  }
+  const arm = options.arm ?? "black-box";
+  const decision = findingPolicyForInvariant(invariant, arm);
+  assert(decision.reason.length > 0, "policy decision needs reason");
+  return {
+    failure: decision.allowed ? null : decision.reason,
+    requiresFreshConfirmation: decision.requiresFreshConfirmation,
+    reason: decision.reason,
+  };
+}
+
+type CandidateBase = Pick<
+  Finding,
+  | "id" | "title" | "severity" | "expected" | "actual"
+  | "invariantId" | "oracleSignature"
+  | "profileId" | "profileRevision" | "profileHash"
+>;
+
+interface ReproductionOutcome {
+  readonly attempts: number;
+  readonly reproduced: number;
+  readonly blockedOrError: boolean;
+  readonly lastReason: string;
+  readonly extraEvidence: readonly string[];
+}
+
+function candidateBase(options: RefereeOptions, candidate: CandidateFinding): CandidateBase {
+  assert(options !== null, "candidate base needs options");
+  assert(candidate.oracle !== null, "candidate base needs oracle");
+  assert(candidate.id.length > 0 && candidate.title.length > 0, "candidate identity required");
+  return {
     id: candidate.id,
     title: candidate.title,
     severity: candidate.severity,
     expected: candidate.expected,
     actual: candidate.actual,
+    invariantId: candidate.invariantId ?? null,
+    oracleSignature: JSON.stringify(candidate.oracle),
+    profileId: options.invariantProfile?.id ?? null,
+    profileRevision: options.invariantProfile?.revision ?? null,
+    profileHash: options.invariantProfile?.hash ?? null,
   };
-  const steps = task.steps;
-  const stepsText = scenarioStepsText(steps);
-  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
-  if (context === null) {
-    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
-  }
-  if (options.scenarioOverflow && !task.regression) {
-    return quarantined(
-      base,
-      stepsText,
-      evidencePaths,
-      options,
-      0,
-      0,
-      "scenario exceeded 80 steps and cannot be replayed",
-    );
-  }
+}
+
+async function reproduceCandidate(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<ReproductionOutcome> {
+  assert(context.instance.length > 0, "reproduction needs target instance");
+  assert(Number.isFinite(deadline), "reproduction needs finite deadline");
+  assert(task.candidate.id.length > 0, "reproduction task needs candidate id");
   let attempts = 0;
   let reproduced = 0;
   let blockedOrError = false;
   let lastReason = "oracle did not match";
   const extraEvidence: string[] = [];
-  for (let attempt = 0; attempt < MAX_REPRO_ATTEMPTS; attempt += 1) {
+  const retries = options.reproductionRetries === undefined
+    ? 1
+    : Math.min(1, Math.max(0, Math.trunc(options.reproductionRetries)));
+  const maxAttempts = Math.min(MAX_REPRO_ATTEMPTS, 1 + retries);
+  assert(maxAttempts >= 1 && maxAttempts <= MAX_REPRO_ATTEMPTS, "reproduction attempts bounded");
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (options.signal.aborted) {
       blockedOrError = true;
       lastReason = "session stopped";
@@ -999,92 +1192,35 @@ async function evaluateCandidate(
       break;
     }
     attempts += 1;
-    const run = await runScenario(
-      options,
-      context,
-      profile,
-      null,
-      steps,
-      candidate.oracle,
-      `${candidate.id}-attempt-${attempts}`,
-    );
+    const run = await runScenario(options, context, profile, null, task.steps,
+      task.candidate.oracle, `${task.candidate.id}-attempt-${attempts}`);
     extraEvidence.push(...run.evidence);
     lastReason = run.reason;
     if (run.outcome === "pass") {
       reproduced += 1;
       continue;
     }
-    if (run.outcome === "blocked" || run.outcome === "error") {
-      blockedOrError = true;
-    }
-    if (run.outcome === "blocked") {
-      lastReason = `blocked: ${run.reason}`;
-    }
+    if (run.outcome === "blocked" || run.outcome === "error") blockedOrError = true;
+    if (run.outcome === "blocked") lastReason = `blocked: ${run.reason}`;
   }
-  const classification = classifyReproduction(
-    attempts,
-    reproduced,
-    blockedOrError,
-    task.regression,
-  );
-  const allEvidence = relevantEvidencePaths(steps, steps.length, extraEvidence);
-  const hashed = hashEvidence(options.artifactsDir, allEvidence);
-  if (classification.outcome === "confirmed") {
-    const shrunk = task.steps.length > 1 && context !== null
-      ? await shrinkScenario(options, context, profile, task, deadline, budget)
-      : { steps, attempts: 0 };
-    const reproduction = {
-      attempts,
-      reproduced,
-      deterministic: classification.deterministic,
-      outcome: "confirmed" as const,
-      reason: lastReason,
-    };
-    const finding: Finding = {
-      ...base,
-      steps: scenarioStepsText(shrunk.steps),
-      evidence: hashed,
-      reproduction,
-    };
-    assert(shrunk.steps.length <= task.steps.length, "finding scenario must shrink or stay same");
-    return {
-      finding,
-      outcome: {
-        candidateId: candidate.id,
-        title: candidate.title,
-        severity: candidate.severity,
-        outcome: "confirmed",
-        attempts,
-        reproduced,
-        deterministic: classification.deterministic,
-        reason: lastReason,
-      },
-    };
-  }
-  if (classification.outcome === "passed") {
-    const outcome: CandidateOutcome = {
-      candidateId: candidate.id,
-      title: candidate.title,
-      severity: candidate.severity,
-      outcome: "passed",
-      attempts,
-      reproduced,
-      deterministic: classification.deterministic,
-      reason: lastReason,
-    };
-    assert(outcome.outcome === "passed", "regression miss must be reported as passed");
-    return { finding: null, outcome };
-  }
-  const quarantinedFinding = buildQuarantined(
-    base,
-    stepsText,
-    hashed,
-    attempts,
-    reproduced,
-    lastReason,
-  );
+  assert(reproduced <= attempts, "reproduced count bounded by attempts");
+  return { attempts, reproduced, blockedOrError, lastReason, extraEvidence };
+}
+
+function policyQuarantine(
+  candidate: CandidateFinding,
+  base: CandidateBase,
+  stepsText: string,
+  hashed: readonly FindingEvidence[],
+  attempts: number,
+  reproduced: number,
+): CandidateEvaluation {
+  assert(base.id === candidate.id, "policy quarantine base must match candidate");
+  assert(attempts >= 0 && reproduced >= 0 && reproduced <= attempts, "policy attempt counts valid");
+  assert(candidate.id.length > 0, "policy quarantine needs candidate");
+  const reason = "fresh deterministic confirmation required by invariant policy";
   return {
-    finding: quarantinedFinding,
+    finding: buildQuarantined(base, stepsText, hashed, attempts, reproduced, reason),
     outcome: {
       candidateId: candidate.id,
       title: candidate.title,
@@ -1093,13 +1229,142 @@ async function evaluateCandidate(
       attempts,
       reproduced,
       deterministic: false,
-      reason: lastReason,
+      reason,
+    },
+  };
+}
+
+async function confirmedCandidate(
+  options: RefereeOptions,
+  context: TargetContext,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  base: CandidateBase,
+  reproduction: ReproductionOutcome,
+  classification: ReproductionClassification,
+  hashed: readonly FindingEvidence[],
+  deadline: number,
+): Promise<CandidateEvaluation> {
+  assert(task.candidate.id.length > 0, "confirmed candidate needs identity");
+  assert(context !== null, "confirmed candidate needs fresh target context");
+  const shrunk = options.mode === "verified" && options.shrink !== false &&
+      task.steps.length > 1
+    ? await shrinkScenario(options, context, profile, task, deadline)
+    : { steps: task.steps, attempts: 0 };
+  const finding: Finding = {
+    ...base,
+    steps: scenarioStepsText(shrunk.steps),
+    evidence: hashed,
+    reproduction: {
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      outcome: "confirmed",
+      reason: reproduction.lastReason,
+    },
+  };
+  assert(shrunk.steps.length <= task.steps.length, "finding scenario must shrink or stay same");
+  return {
+    finding,
+    outcome: {
+      candidateId: task.candidate.id,
+      title: task.candidate.title,
+      severity: task.candidate.severity,
+      outcome: "confirmed",
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      reason: reproduction.lastReason,
+    },
+  };
+}
+
+function passedCandidate(
+  candidate: CandidateFinding,
+  reproduction: ReproductionOutcome,
+  classification: ReproductionClassification,
+): CandidateEvaluation {
+  assert(reproduction.attempts >= 0, "passed candidate attempts valid");
+  assert(classification !== null, "passed candidate needs classification");
+  assert(candidate.id.length > 0, "passed candidate needs identity");
+  return {
+    finding: null,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "passed",
+      attempts: reproduction.attempts,
+      reproduced: reproduction.reproduced,
+      deterministic: classification.deterministic,
+      reason: reproduction.lastReason,
+    },
+  };
+}
+
+async function evaluateCandidate(
+  options: RefereeOptions,
+  context: TargetContext | null,
+  profile: VerificationProfile | null,
+  task: CandidateTask,
+  deadline: number,
+  budget: { exhausted: boolean },
+): Promise<CandidateEvaluation> {
+  assert(deadline > 0, "candidate evaluation needs deadline");
+  assert(task.steps.length <= SCENARIO_STEPS_MAX, "candidate steps bounded");
+  assert(task.candidate.id.length > 0, "candidate evaluation needs id");
+  const candidate = task.candidate;
+  const base = candidateBase(options, candidate);
+  const steps = task.steps;
+  const stepsText = scenarioStepsText(steps);
+  const evidencePaths = relevantEvidencePaths(steps, steps.length, []);
+  const policyGate = invariantPolicyGate(options, candidate);
+  if (policyGate.failure !== null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, policyGate.failure);
+  }
+  if (context === null) {
+    return quarantined(base, stepsText, evidencePaths, options, 0, 0, "fresh target unavailable");
+  }
+  const run = await reproduceCandidate(options, context, profile, task, deadline, budget);
+  const classification = classifyReproduction(
+    run.attempts, run.reproduced, run.blockedOrError, task.regression,
+  );
+  const allEvidence = relevantEvidencePaths(steps, steps.length, run.extraEvidence);
+  const hashed = hashEvidence(options.artifactsDir, allEvidence);
+  if (classification.outcome === "confirmed" && policyGate.requiresFreshConfirmation &&
+    !classification.deterministic) {
+    return policyQuarantine(candidate, base, stepsText, hashed, run.attempts, run.reproduced);
+  }
+  if (classification.outcome === "confirmed") {
+    return confirmedCandidate(options, context, profile, task, base, run, classification,
+      hashed, deadline);
+  }
+  if (classification.outcome === "passed") return passedCandidate(candidate, run, classification);
+  const quarantinedFinding = buildQuarantined(
+    base, stepsText, hashed, run.attempts, run.reproduced, run.lastReason,
+  );
+  return {
+    finding: quarantinedFinding,
+    outcome: {
+      candidateId: candidate.id,
+      title: candidate.title,
+      severity: candidate.severity,
+      outcome: "quarantined",
+      attempts: run.attempts,
+      reproduced: run.reproduced,
+      deterministic: false,
+      reason: run.lastReason,
     },
   };
 }
 
 function buildQuarantined(
-  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  base: Pick<
+    Finding,
+    | "id" | "title" | "severity" | "expected" | "actual"
+    | "invariantId" | "oracleSignature"
+    | "profileId" | "profileRevision" | "profileHash"
+  >,
   stepsText: string,
   evidence: readonly FindingEvidence[],
   attempts: number,
@@ -1123,7 +1388,12 @@ function buildQuarantined(
 }
 
 function quarantined(
-  base: Pick<Finding, "id" | "title" | "severity" | "expected" | "actual">,
+  base: Pick<
+    Finding,
+    | "id" | "title" | "severity" | "expected" | "actual"
+    | "invariantId" | "oracleSignature"
+    | "profileId" | "profileRevision" | "profileHash"
+  >,
   stepsText: string,
   evidencePaths: readonly string[],
   options: RefereeOptions,
@@ -1131,6 +1401,8 @@ function quarantined(
   reproduced: number,
   reason: string,
 ): CandidateEvaluation {
+  assert(options !== null && options.artifactsDir.length > 0, "quarantine needs options");
+  assert(Array.isArray(evidencePaths), "quarantine evidence paths must be an array");
   assert(options.artifactsDir.length > 0, "quarantine needs artifact dir");
   const evidence = hashEvidence(options.artifactsDir, evidencePaths);
   const finding = buildQuarantined(base, stepsText, evidence, attempts, reproduced, reason);
@@ -1179,6 +1451,8 @@ async function evaluateAllClaims(
   deadline: number,
   budget: { exhausted: boolean },
 ): Promise<ClaimOutcome[]> {
+  assert(Array.isArray(options.profile?.claims ?? []), "claims must be a list");
+  assert(deadline > 0, "claim evaluation needs deadline");
   const outcomes: ClaimOutcome[] = [];
   const allClaims = options.profile?.claims ?? [];
   const selected = options.claimIds === undefined || options.claimIds === null
@@ -1228,6 +1502,11 @@ function skipRemainingCandidates(
           severity: candidate.severity,
           expected: candidate.expected,
           actual: candidate.actual,
+          invariantId: candidate.invariantId ?? null,
+          oracleSignature: JSON.stringify(candidate.oracle),
+          profileId: options.invariantProfile?.id ?? null,
+          profileRevision: options.invariantProfile?.revision ?? null,
+          profileHash: options.invariantProfile?.hash ?? null,
         },
         scenarioStepsText(task.steps),
         relevantEvidencePaths(task.steps, task.steps.length, []),
@@ -1244,6 +1523,8 @@ async function evaluateAllCandidates(
   evidence: EvidenceContext,
   tasks: readonly CandidateTask[],
 ): Promise<CandidateEvaluation[]> {
+  assert(Array.isArray(tasks), "candidate tasks must be a list");
+  assert(evidence.deadline > 0, "candidate evaluation needs deadline");
   const results: CandidateEvaluation[] = [];
   for (let index = 0; index < tasks.length; index += 1) {
     if (performance.now() > evidence.deadline) {
@@ -1268,31 +1549,54 @@ async function evaluateAllCandidates(
   return results;
 }
 
+function withInvariantCollation(
+  options: RefereeOptions,
+  candidate: CandidateFinding,
+): CandidateFinding {
+  assert(candidate.id.length > 0, "candidate collation projection needs id");
+  if (candidate.oracle.kind !== "invariant_expression" ||
+    candidate.oracle.collation !== undefined) {
+    return candidate;
+  }
+  const invariantId = candidate.invariantId ?? candidate.oracle.invariantId;
+  const invariant = (options.invariants ?? []).find((item) => item.id === invariantId);
+  const tag = invariant?.tags.find((item) => item.startsWith("collation:"));
+  if (tag === undefined) return candidate;
+  const collation = tag.slice("collation:".length);
+  if (collation.length === 0) return candidate;
+  assert(collation.length <= 40, "invariant collation must be bounded");
+  return { ...candidate, oracle: { ...candidate.oracle, collation } };
+}
+
 function buildCandidateTasks(
   options: RefereeOptions,
   normalCandidates: readonly CandidateFinding[],
 ): CandidateTask[] {
+  assert(Array.isArray(normalCandidates), "candidate list must be an array");
+  assert(options !== null, "candidate tasks need options");
   const tasks: CandidateTask[] = normalCandidates.map((candidate) => ({
-    candidate,
+    candidate: withInvariantCollation(options, candidate),
     steps: options.scenario.slice(0, candidate.stepCount),
     regression: false,
   }));
   const regressions = options.regressionScenarios ?? [];
-  const maxTasks = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
+  const maxTasks = MAX_REGRESSION_SCENARIOS;
   for (const regression of regressions) {
     if (tasks.length >= maxTasks) {
       break;
     }
+    const regressionCandidate: CandidateFinding = {
+      id: regression.id,
+      title: `Regression: ${regression.title}`,
+      severity: regression.severity,
+      expected: regression.expected,
+      actual: regression.actual,
+      oracle: regression.oracle,
+      stepCount: regression.steps.length,
+      invariantId: regression.invariantId ?? undefined,
+    };
     tasks.push({
-      candidate: {
-        id: regression.id,
-        title: `Regression: ${regression.title}`,
-        severity: regression.severity,
-        expected: regression.expected,
-        actual: regression.actual,
-        oracle: regression.oracle,
-        stepCount: regression.steps.length,
-      },
+      candidate: withInvariantCollation(options, regressionCandidate),
       steps: regression.steps,
       regression: true,
     });
@@ -1306,6 +1610,8 @@ function mergeLegacyFindings(
   candidateEvaluations: readonly CandidateEvaluation[],
   quarantinedFindings: Finding[],
 ): CandidateOutcome[] {
+  assert(Array.isArray(quarantinedFindings), "legacy quarantine list must exist");
+  assert(options !== null, "legacy merge needs options");
   const slots = Math.max(0, MAX_CANDIDATE_FINDINGS - candidateEvaluations.length);
   const legacy = options.legacyFindings.slice(0, slots);
   const outcomes = legacy.map((finding, index) => legacyQuarantine(finding, index));
@@ -1318,6 +1624,9 @@ function mergeLegacyFindings(
     quarantinedFindings.push({
       ...finding,
       id: outcome.candidateId,
+      profileId: options.invariantProfile?.id ?? null,
+      profileRevision: options.invariantProfile?.revision ?? null,
+      profileHash: options.invariantProfile?.hash ?? null,
       evidence: [],
       reproduction: {
         attempts: 0,
@@ -1355,33 +1664,85 @@ function findingList(
   return findings;
 }
 
+interface RefereeCoverage {
+  readonly requiredClaimsTotal: number;
+  readonly requiredClaimsPassed: number;
+  readonly requiredClaimsFailed: number;
+  readonly requiredClaimsBlocked: number;
+  readonly requiredRegressionsTotal: number;
+  readonly requiredRegressionsPassed: number;
+  readonly coverageMet: boolean;
+}
+
+function computeRefereeCoverage(
+  options: RefereeOptions,
+  claimOutcomes: readonly ClaimOutcome[],
+  candidateEvaluations: readonly CandidateEvaluation[],
+): RefereeCoverage {
+  const requiredClaims = claimOutcomes.filter((claim) => claim.required);
+  const requiredClaimsPassed =
+    requiredClaims.filter((claim) => claim.outcome === "passed").length;
+  const requiredClaimsFailed =
+    requiredClaims.filter((claim) => claim.outcome === "failed").length;
+  const requiredClaimsBlocked =
+    requiredClaims.filter((claim) => claim.outcome === "blocked").length;
+  const regressionIds = new Set(
+    (options.regressionScenarios ?? []).map((scenario) => scenario.id),
+  );
+  const regressionOutcomes = candidateEvaluations
+    .map((evaluation) => evaluation.outcome)
+    .filter((outcome) => regressionIds.has(outcome.candidateId));
+  assert(
+    regressionOutcomes.length === regressionIds.size,
+    "every regression scenario must have one outcome",
+  );
+  const requiredRegressionsTotal = regressionOutcomes.length;
+  const requiredRegressionsPassed = regressionOutcomes.filter(
+    (outcome) => outcome.outcome === "passed",
+  ).length;
+  const claimsCovered = requiredClaims.every((claim) => claim.outcome === "passed");
+  const regressionsCovered = regressionOutcomes.every(
+    (outcome) => outcome.outcome === "passed",
+  );
+  const coverageMet =
+    (requiredClaims.length > 0 || requiredRegressionsTotal > 0) &&
+    claimsCovered &&
+    regressionsCovered;
+  assert(requiredClaimsPassed <= requiredClaims.length, "claim coverage must be bounded");
+  assert(
+    requiredRegressionsPassed <= requiredRegressionsTotal,
+    "regression coverage must be bounded",
+  );
+  return {
+    requiredClaimsTotal: requiredClaims.length,
+    requiredClaimsPassed,
+    requiredClaimsFailed,
+    requiredClaimsBlocked,
+    requiredRegressionsTotal,
+    requiredRegressionsPassed,
+    coverageMet,
+  };
+}
+
 function assembleReferee(assembly: RefereeAssembly): RefereeResult {
-  const { options, runtimeBlocked, deadline, budget, claimOutcomes, candidateEvaluations } =
-    assembly;
+  const { options, runtimeBlocked, budget, claimOutcomes, candidateEvaluations } = assembly;
   const confirmed = findingList(candidateEvaluations, "confirmed");
   const quarantinedFindings = findingList(candidateEvaluations, "quarantined");
   const legacyOutcomes = mergeLegacyFindings(options, candidateEvaluations, quarantinedFindings);
-  const requiredClaims = claimOutcomes.filter((claim) => claim.required);
-  const requiredPassed = requiredClaims.filter((claim) => claim.outcome === "passed").length;
-  const requiredFailed = requiredClaims.filter((claim) => claim.outcome === "failed").length;
-  const requiredBlocked = requiredClaims.filter((claim) => claim.outcome === "blocked").length;
-  const coverageMet =
-    requiredClaims.length > 0 &&
-    requiredClaims.every((claim) => claim.outcome === "passed");
-  if (performance.now() > deadline) {
-    budget.exhausted = true;
-  }
+  const coverage = computeRefereeCoverage(options, claimOutcomes, candidateEvaluations);
   const detectorIssues = detectorIssueCount(options.detectors);
   const verdict = deriveVerdict({
     mode: options.mode,
-    requiredClaimsTotal: requiredClaims.length,
-    requiredClaimsPassed: requiredPassed,
-    requiredClaimsFailed: requiredFailed,
-    requiredClaimsBlocked: requiredBlocked,
+    requiredClaimsTotal: coverage.requiredClaimsTotal,
+    requiredClaimsPassed: coverage.requiredClaimsPassed,
+    requiredClaimsFailed: coverage.requiredClaimsFailed,
+    requiredClaimsBlocked: coverage.requiredClaimsBlocked,
+    requiredRegressionsTotal: coverage.requiredRegressionsTotal,
+    requiredRegressionsPassed: coverage.requiredRegressionsPassed,
     confirmedFindings: confirmed.length,
     quarantinedFindings: quarantinedFindings.length,
     detectorIssues,
-    coverageMet,
+    coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
     runtimeBlocked,
   });
@@ -1392,8 +1753,10 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
   assert(candidateOutcomes.length <= MAX_CANDIDATE_FINDINGS * 2, "report bounded");
   const summary = refereeSummary(
     verdict,
-    requiredClaims.length,
-    requiredPassed,
+    coverage.requiredClaimsTotal,
+    coverage.requiredClaimsPassed,
+    coverage.requiredRegressionsTotal,
+    coverage.requiredRegressionsPassed,
     confirmed.length,
     quarantinedFindings.length,
     detectorIssues,
@@ -1408,7 +1771,7 @@ function assembleReferee(assembly: RefereeAssembly): RefereeResult {
     confirmedFindings: confirmed.length,
     quarantinedFindings: quarantinedFindings.length,
     detectorIssues,
-    coverageMet,
+    coverageMet: coverage.coverageMet,
     budgetExhausted: budget.exhausted,
     runtimeBlocked,
   };
@@ -1423,7 +1786,18 @@ export async function runReferee(options: RefereeOptions): Promise<RefereeResult
   assert(options.artifactsDir.length > 0, "referee needs an artifact directory");
   assert(options.scenario.length <= SCENARIO_STEPS_MAX, "referee scenario must stay bounded");
   assert(options.candidates.length <= MAX_CANDIDATE_FINDINGS, "referee candidates bounded");
-  const deadline = performance.now() + REFEREE_TIMEOUT_MS;
+  assert(
+    (options.regressionScenarios ?? []).length <= MAX_REGRESSION_SCENARIOS,
+    "referee regressions must stay bounded",
+  );
+  const timeoutMs = options.timeoutMs ?? REFEREE_TIMEOUT_MS;
+  assert(
+    Number.isInteger(timeoutMs) &&
+      timeoutMs >= REFEREE_TIMEOUT_MIN_MS &&
+      timeoutMs <= REFEREE_TIMEOUT_MAX_MS,
+    "referee timeout must be bounded",
+  );
+  const deadline = performance.now() + timeoutMs;
   const budget = { exhausted: options.budgetExhausted };
   const loaded = loadTargetContext(options.target);
   const runtimeBlocked = options.target !== null && loaded.error !== null;
@@ -1458,14 +1832,18 @@ function refereeSummary(
   verdict: Verdict,
   requiredTotal: number,
   requiredPassed: number,
+  regressionTotal: number,
+  regressionPassed: number,
   confirmed: number,
   quarantined: number,
   detectorIssues: number,
 ): string {
   assert(requiredPassed <= requiredTotal, "passed claims cannot exceed required total");
+  assert(regressionPassed <= regressionTotal, "passed regressions cannot exceed total");
   assert(confirmed >= 0 && quarantined >= 0, "finding counts must be non-negative");
   const text =
     `Referee verdict ${verdict}: ${requiredPassed}/${requiredTotal} required claims passed, ` +
+    `${regressionPassed}/${regressionTotal} regressions passed, ` +
     `${confirmed} confirmed findings, ${quarantined} quarantined, ` +
     `${detectorIssues} detector issues.`;
   assert(text.length > 0 && text.length <= 500, "referee summary must stay bounded");

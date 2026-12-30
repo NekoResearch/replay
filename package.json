@@ -25,6 +25,8 @@
     "docs/architecture.md",
     "docs/technical-reference.md",
     "docs/design/verifier-v2.md",
+    "docs/design/check-runner.md",
+    "docs/design/invariant-model.md",
     "README.md",
     "LICENSE",
     "evals"
@@ -46,7 +48,12 @@
     "evals": "bun run evals/cli.ts",
     "evals:check": "bun run evals/check.ts",
     "evals:real": "bun run evals/real/cli.ts",
-    "evals:audit": "bun run evals/audit.ts"
+    "evals:real:persist": "bun run evals/real/persist.ts",
+    "evals:real:compare": "bun run evals/real/compare.ts",
+    "evals:self": "bun run evals/self/run.ts",
+    "evals:audit": "bun run evals/audit.ts",
+    "calibrate:invariants": "bun run evals/invariant-calibration.ts",
+    "calibrate:invariant-targets": "bun run evals/invariant-target-calibration.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",

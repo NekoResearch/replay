@@ -411,3 +411,44 @@ export function readSourceFile(
     truncated,
   };
 }
+
+export async function listSourceFiles(
+  source: SourceContext,
+  limit = 400,
+): Promise<string[]> {
+  assert(source.repoRoot.length > 0, "source file list needs a repository root");
+  assert(Number.isInteger(limit) && limit >= 1 && limit <= 2_000, "source file list bounded");
+  const files: string[] = [];
+  try {
+    const raw = await gitOptional(source.repoRoot, ["ls-files"]);
+    if (raw !== null) {
+      for (const line of raw.split(/\r?\n/)) {
+        const path = line.trim();
+        if (path.length === 0 || path.length > MAX_PATH_CHARS || CONTROL_CHARS.test(path)) {
+          continue;
+        }
+        const segments = path.split("/");
+        if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+          continue;
+        }
+        files.push(path);
+        if (files.length >= limit) {
+          break;
+        }
+      }
+    }
+  } catch {
+    void source;
+  }
+  for (const changed of source.changedFiles) {
+    if (files.length >= limit) {
+      break;
+    }
+    if (!files.includes(changed)) {
+      files.push(changed);
+    }
+  }
+  assert(files.length <= limit, "source file list must stay bounded");
+  assert(files.every((path) => path.length > 0), "source file list entries non-empty");
+  return files;
+}

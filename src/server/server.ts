@@ -18,6 +18,7 @@ import type { StartSessionRequest } from "./types.ts";
 import { handleTargetAuxApi } from "./runtime-api.ts";
 
 const MAX_BODY_BYTES = 64_000;
+const SERVER_IDLE_TIMEOUT_SECONDS = 255;
 const DEFAULT_PORT = 4174;
 const DEFAULT_HOST = "127.0.0.1";
 const SSE_HEARTBEAT_MS = 15_000;
@@ -768,6 +769,15 @@ async function handleApi(
   if (catalogResponse !== null) {
     return catalogResponse;
   }
+  const groupLinks = /^\/api\/groups\/(g-[a-z0-9-]+)\/cross-lens-links$/.exec(pathname);
+  if (groupLinks !== null && method === "GET") {
+    const groupId = groupLinks[1] ?? "";
+    try {
+      return jsonResponse({ groupId, links: manager.crossLensLinks(groupId) });
+    } catch (error) {
+      return errorResponse(`cross-lens links failed: ${String(error).slice(0, 200)}`, 400);
+    }
+  }
   if (pathname === "/api/plans" && method === "POST") {
     try {
       const body = await readJsonObject(request);
@@ -833,7 +843,12 @@ export function startServer() {
   const catalog = new ModelCatalog();
   const manager = new SessionManager(store, { targets, catalog });
   const handler = createHandler({ store, targets, catalog, manager });
-  const server = Bun.serve({ port, hostname, fetch: handler, idleTimeout: 60 });
+  const server = Bun.serve({
+    port,
+    hostname,
+    fetch: handler,
+    idleTimeout: SERVER_IDLE_TIMEOUT_SECONDS,
+  });
   assert(server.port === port, "server must listen on configured port");
   void manager.recover().catch((error: unknown) => {
     process.stderr.write(`session recovery failed: ${messageOf(error)}\n`);

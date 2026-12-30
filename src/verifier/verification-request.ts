@@ -1,4 +1,5 @@
 import { assert } from "../manifest.ts";
+import { ArmPolicyError, parseDiscoveryArms, type DiscoveryArm } from "../core/arms.ts";
 import type {
   BrowserEngineName,
   VerificationKind,
@@ -30,6 +31,7 @@ export interface ParsedVerificationRequest {
   readonly shellEnabled: boolean | null;
   readonly shellDriver: ShellBackend;
   readonly faultPlan: string | null;
+  readonly discoveryArms: readonly DiscoveryArm[] | null;
 }
 
 const KINDS: readonly VerificationKind[] = ["bootstrap", "commit", "pr", "explore"];
@@ -40,6 +42,7 @@ const TOP_KEYS = new Set([
   "freshTargets",
   "resetPolicy",
   "mode",
+  "discoveryArms",
   "driverConfig",
 ]);
 const DRIVER_KEYS = new Set(["browser", "shell", "faults"]);
@@ -200,6 +203,7 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
       shellEnabled: null,
       shellDriver: "target-exec",
       faultPlan: null,
+      discoveryArms: null,
     };
   }
   if (!isRecord(raw)) {
@@ -235,6 +239,15 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
     }
     mode = modeRaw;
   }
+  let discoveryArms: readonly DiscoveryArm[] | null = null;
+  try {
+    discoveryArms = parseDiscoveryArms(raw["discoveryArms"]);
+  } catch (error) {
+    if (error instanceof ArmPolicyError) {
+      throw new VerificationRequestError(error.message);
+    }
+    throw error;
+  }
   const driver = parseDriverConfig(raw["driverConfig"]);
   const parsed: ParsedVerificationRequest = {
     provided: true,
@@ -248,6 +261,7 @@ export function parseVerificationRequest(raw: unknown): ParsedVerificationReques
     shellEnabled: driver.shellEnabled,
     shellDriver: driver.shellDriver,
     faultPlan: driver.faultPlan,
+    discoveryArms,
   };
   assert(parsed.kind.length > 0, "parsed verification kind must exist");
   assert(parsed.resetPolicy === "fresh", "parsed reset policy must be fresh");

@@ -302,6 +302,11 @@ describe("model settings", () => {
       modelId: "deepseek/deepseek-v4.1-flash-1214",
       variant: "max",
     });
+    expect(parseModelParts("opencode/deepseek-v4.1-flash")).toEqual({
+      providerId: "opencode",
+      modelId: "deepseek-v4.1-flash",
+      variant: null,
+    });
     expect(parseModelParts("bad")).toBeNull();
     expect(validateModelValue("")).toBeNull();
     expect(() => validateModelValue("missing-provider")).toThrow();
@@ -318,6 +323,11 @@ describe("model settings", () => {
     updateProviderKey("zai", "test-key-87654321");
     expect(providerKeySource("zai")).toBe("settings");
     clearProviderKey("zai");
+    updateProviderKey("opencode", "test-key-opencode");
+    expect(providerKeySource("opencode")).toBe("settings");
+    expect(providerKey("opencode")).toBe("test-key-opencode");
+    clearProviderKey("opencode");
+    expect(providerKeySource("opencode")).toBe("missing");
     expect(() => updateProviderKey("unknown", "test-key-12345678")).toThrow();
     expect(() => updateProviderKey("zai", "short")).toThrow();
   });

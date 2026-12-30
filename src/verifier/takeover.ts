@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
 import {
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
+import {
   BROWSER_ACTIONS,
   assertBrowserAction,
   type BrowserActionName,
@@ -41,6 +47,12 @@ const actionSchemas: Readonly<Record<BrowserActionName, z.ZodTypeAny>> = {
       amount: z.number().int().min(50).max(2_000).optional(),
     })
     .strict(),
+  resize: z
+    .object({
+      width: z.number().int().min(VIEWPORT_WIDTH_MIN).max(VIEWPORT_WIDTH_MAX),
+      height: z.number().int().min(VIEWPORT_HEIGHT_MIN).max(VIEWPORT_HEIGHT_MAX),
+    })
+    .strict(),
   back: emptyArgs,
   reload: emptyArgs,
 };
@@ -57,7 +69,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function parseTakeoverRequest(raw: unknown): TakeoverRequest {
-  assert(BROWSER_ACTIONS.length === 8, "takeover action table must stay complete");
+  assert(BROWSER_ACTIONS.length === 9, "takeover action table must stay complete");
   assert(Object.keys(actionSchemas).length === BROWSER_ACTIONS.length, "schemas complete");
   if (JSON.stringify(raw ?? null).length > MAX_JSON_CHARS) {
     throw new TakeoverInputError("takeover request is too large");

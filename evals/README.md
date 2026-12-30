@@ -55,13 +55,17 @@ and runs every selected variant through the product surface:
    the repo, emits a Dockerfile that only extends that image, and removes all
    claims/oracles from `verify.json`.
 3. `POST /api/sessions` starts fresh-target verification with requirement-based
-   instruction, one discovery direction, action/timeout budgets and options.
+   instruction, one discovery direction per requested arm (black-box, white-box or
+   both), action/timeout budgets and options. Black-box sessions receive no source
+   context or `read_file`; white-box sessions receive the repository, branch diff
+   and scoped risk hypotheses when the fixture provides a feature-branch change.
 4. Replay runs its real planner, fresh target build/boot, browser/shell agent
    loop, `propose_finding` submission, independent referee replay, evidence
    hashing and artifact writers.
-5. The runner verifies verdict, claim/no-assistance state, referee finding
-   confirmation or clean non-confirmation, plan/scenario/report/coverage/states
-   artifacts, artifact manifest and cleanup (`instances=0`, `activeSessions=0`).
+5. The runner verifies verdict, arm separation, claim/no-assistance state, referee
+   finding confirmation or clean non-confirmation, plan/scenario/report/coverage/
+   states/directions artifacts, artifact manifest and cleanup (`instances=0`,
+   `activeSessions=0`).
 5. The runner removes the target, any remaining instances and the fixture.
 
 For local development, fixtures can be kept with `--keep-work`.
@@ -72,11 +76,13 @@ For local development, fixtures can be kept with `--keep-work`.
 bun run evals:check
 bun run evals:audit
 
-# Smoke tier: 14 dev cases x clean+bug = 28 e2e runs
-bun run evals -- --mode discover --tier smoke --report evals/reports/smoke.json
+# Three discovery-arm scenarios (versioned under data/evals/eval-NNNN/<arm>/)
+bun run evals -- --mode discover --tier smoke --arms black-box
+bun run evals -- --mode discover --tier smoke --arms white-box
+bun run evals -- --mode discover --tier smoke --arms both
 
-# Full corpus: 70 cases x clean+bug = 140 e2e runs
-bun run evals -- --mode discover --tier full --report evals/reports/full.json
+# Full corpus per arm: 70 cases x clean+bug = 140 e2e runs (both adds a session per case)
+bun run evals -- --mode discover --tier full --arms black-box
 
 # Focused runs
 bun run evals -- --tier full --category backend,combined --difficulty super-hard
@@ -93,10 +99,29 @@ Options:
 - `--difficulty easy,medium,hard,super-hard`
 - `--split all|dev|holdout`
 - `--case <id>`
-- `--report <path>`
+- `--arms black-box|white-box|both` (default `black-box`; `both` runs one session per arm)
+- `--eval-number <n>` (default next `eval-NNNN` under gitignored `data/evals/`)
+- `--report <path>` (overrides the versioned report path)
 - `--keep-work`
 
 The runner exits `0` only when every selected variant passes all checks.
+
+## Self-QA benchmark
+
+Replay's own runtime is also a target: `.replay/target.json` builds an inner
+Replay with isolated data, no provider keys and no Chromium. Run the lifecycle
+proof and the deterministic claims through an already-running outer server:
+
+```sh
+bun run replay -- verify --root . --json
+bun run evals:self -- --mode claims --report workingdocs/selfqa-claims.json
+bun run evals:self -- --mode discovery --report workingdocs/selfqa-discovery.json
+```
+
+`evals:self` uses `opencode/deepseek-v4.1-flash` by default. The claims layer
+must pass all required claims with `coverageMet` and no findings. The discovery
+layer explores a temporary inner Replay copy with an empty profile and reports
+confirmed findings and artifacts. See [self/README.md](self/README.md).
 
 ## Report and scoring
 
@@ -126,4 +151,7 @@ exhaustion on clean runs, and zero leaked target instances or active sessions.
 
 The first baseline should be the current verifier before testing prompt/plan
 injection, stateful claim grouping, oracle coverage tightening, direction
-policy changes or reproduction policy changes.
+policy changes or reproduction policy changes. Keep one eval number per
+scenario/slot and compare reports from `data/evals/eval-NNNN/<arm>/report.json`;
+`data/` is gitignored, so copy a report into `workingdocs/` only when a
+human-readable summary is needed.

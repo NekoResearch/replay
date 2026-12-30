@@ -9,8 +9,26 @@ import { buildProfile, manifestRaw, materializeCase } from "../evals/fixtures.ts
 import { buildReport, formatReport } from "../evals/report.ts";
 import type { EvalVariantResult } from "../evals/types.ts";
 import { REAL_CASES, validateRealCases } from "../evals/real/cases.ts";
+import {
+  parseEvalNumber,
+  resolveEvalOutputPaths,
+  writeEvalReport,
+  nextEvalNumber,
+  evalNumberLabel,
+} from "../evals/eval-store.ts";
+import {
+  armsList,
+  artifactManifestProblems,
+  asEvalSession,
+  verdictChecks,
+} from "../evals/real/checks.ts";
+import { materializeRealCase } from "../evals/real/fixtures.ts";
+import { collectSourceContext } from "../src/server/source.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-evals-test-"));
+const realReposRoot =
+  process.env["REPLAY_REAL_REPOS_DIR"] ?? join(import.meta.dir, "../../examples");
+const realReposAvailable = existsSync(realReposRoot);
 
 afterAll(() => {
   rmSync(tempRoot, { recursive: true, force: true });
@@ -167,4 +185,90 @@ describe("eval report", () => {
     const text = formatReport(report);
     expect(text).toContain("backend-sorting [bug] verdict");
   });
+});
+
+describe("versioned eval store", () => {
+  test("allocates versioned eval numbers and writes json plus markdown", () => {
+    const root = join(tempRoot, "eval-store");
+    expect(nextEvalNumber(root)).toBe(1);
+    const paths = resolveEvalOutputPaths({
+      evalNumber: parseEvalNumber("7"),
+      arm: "white-box",
+      root,
+    });
+    expect(evalNumberLabel(paths.evalNumber)).toBe("eval-0007");
+    expect(paths.reportPath.endsWith(join("eval-0007", "white-box", "report.json"))).toBe(true);
+    const report = buildReport([], {
+      commit: "abc1234",
+      model: "test/model",
+      tier: "filtered",
+      mode: "discover",
+      discoveryArms: "white-box",
+    });
+    writeEvalReport(paths, report, formatReport(report));
+    expect(existsSync(paths.reportPath)).toBe(true);
+    expect(existsSync(paths.summaryPath)).toBe(true);
+    expect(readFileSync(paths.summaryPath, "utf8")).toContain("eval-0007");
+    expect(nextEvalNumber(root)).toBe(8);
+    expect(() => parseEvalNumber("0")).toThrow();
+    expect(() => parseEvalNumber("abc")).toThrow();
+    expect(parseEvalNumber(null)).toBeNull();
+  });
+});
+
+describe("real eval shared checks", () => {
+  test("checks arm separation, verdicts and artifact files", () => {
+    expect(armsList("both")).toEqual(["black-box", "white-box"]);
+    expect(armsList("white-box")).toEqual(["white-box"]);
+    const session = (arm: string, id: string) => asEvalSession({
+      id,
+      status: "completed",
+      verdict: "failed",
+      error: null,
+      arm,
+      referee: { confirmedFindings: 1, claims: [] },
+      artifacts: {
+        plan: "plan.json",
+        scenario: "scenario.json",
+        report: "report.json",
+        coverage: "coverage.json",
+        states: "states.json",
+        directions: "directions.json",
+      },
+      usage: { totalTokens: 100 },
+    });
+    const sessions = [session("black-box", "s-1"), session("white-box", "s-2")];
+    const checks = verdictChecks("bug", sessions, "both");
+    expect(checks.every((check) => check.passed)).toBe(true);
+    const wrong = verdictChecks("bug", [session("black-box", "s-1")], "both");
+    expect(wrong.some((check) => !check.passed && check.name === "arms")).toBe(true);
+    const files = [
+      "plan.json",
+      "scenario.json",
+      "report.json",
+      "coverage.json",
+      "states.json",
+      "directions.json",
+    ];
+    expect(artifactManifestProblems(files)).toEqual([]);
+    expect(artifactManifestProblems(["plan.json"])).toContain("directions.json:missing");
+    expect(artifactManifestProblems(null)).toEqual(["manifest:invalid"]);
+  });
+
+  test.skipIf(!realReposAvailable)(
+    "real fixtures expose a feature branch diff for both clean and bug variants",
+    async () => {
+      const item = REAL_CASES.find((entry) => entry.id === "real-linkding-create-bookmark");
+      expect(item).toBeDefined();
+      const clean = materializeRealCase(item!, "clean", join(tempRoot, "real-fixture"));
+      const bug = materializeRealCase(item!, "bug", join(tempRoot, "real-fixture"));
+      const cleanSource = await collectSourceContext(clean);
+      const bugSource = await collectSourceContext(bug);
+      expect(cleanSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
+      expect(bugSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
+      expect(cleanSource.branch).toBe("feature/replay-eval");
+      expect(bugSource.diff).toContain("form.save()");
+      expect(cleanSource.diff).not.toContain("form.save()");
+    },
+  );
 });

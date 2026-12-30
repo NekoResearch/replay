@@ -17,6 +17,8 @@ describe("replay CLI", () => {
   test("routes target and session command names", () => {
     expect(isTargetCommand("build")).toBe(true);
     expect(isTargetCommand("verify")).toBe(true);
+    expect(isTargetCommand("check")).toBe(true);
+    expect(isTargetCommand("invariant-profile")).toBe(true);
     expect(isTargetCommand("run")).toBe(false);
     expect(isWebCommand("run")).toBe(true);
     expect(isWebCommand("show")).toBe(true);
@@ -29,6 +31,31 @@ describe("replay CLI", () => {
     const stdout = new TextDecoder().decode(result.stdout);
     expect(stdout).toContain("Target commands:");
     expect(stdout).toContain("Session commands:");
+    expect(stdout).toContain("check");
+    expect(stdout).toContain("Check flags:");
+  });
+
+  test("check rejects an unknown claim id before touching Docker", () => {
+    const result = run([
+      "check",
+      "--root",
+      join(import.meta.dir, ".."),
+      "--claim",
+      "missing-claim",
+    ]);
+    expect(result.exitCode).toBe(2);
+    const stderr = new TextDecoder().decode(result.stderr);
+    expect(stderr).toContain("unknown claim id");
+  });
+
+  test("rejects oversized numeric flags with a typed usage error", () => {
+    const result = run([
+      "up", "--root", ".", "--port", "00000000000000000000000000000000000000001",
+    ]);
+    expect(result.exitCode).toBe(2);
+    const stderr = new TextDecoder().decode(result.stderr);
+    expect(stderr).toContain("must be a bounded integer");
+    expect(stderr).not.toContain("assertion failed");
   });
 
   test("rejects unknown commands with exit code 2", () => {
@@ -45,6 +72,31 @@ describe("replay CLI", () => {
     expect(status.installCommand).toContain(`playwright-core@${status.version}`);
     expect(status.installCommand).toContain("install chromium");
     expect(typeof status.installed).toBe("boolean");
+  });
+
+  test("writes and reads a target invariant profile from the CLI", () => {
+    const root = mkdtempSync(join(tmpdir(), "replay-invariant-cli-"));
+    try {
+      const profile = JSON.stringify({
+        version: 1,
+        id: "cli-shop",
+        contracts: [{ id: "total", statement: "total >= 0" }],
+      });
+      const written = run(["invariant-profile", "--root", root, "--set", profile, "--json"]);
+      expect(written.exitCode).toBe(0);
+      const writeBody = JSON.parse(new TextDecoder().decode(written.stdout));
+      expect(writeBody.id).toBe("cli-shop");
+      expect(writeBody.source).toBe("file");
+      expect(existsSync(join(root, ".replay", "target", "invariant-profile.json"))).toBe(true);
+      const read = run(["invariant-profile", "--root", root, "--json"]);
+      expect(read.exitCode).toBe(0);
+      const readBody = JSON.parse(new TextDecoder().decode(read.stdout));
+      expect(readBody.effective.contracts[0].id).toBe("total");
+      const invalid = run(["invariant-profile", "--root", root, "--set", "{"]);
+      expect(invalid.exitCode).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("installs the bundled replay-target skill into a custom directory", () => {

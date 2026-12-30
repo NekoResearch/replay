@@ -1,6 +1,121 @@
 export type FindingSeverity = "blocker" | "major" | "minor" | "note";
 export type SessionStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 export type SessionVerdict = "passed" | "failed" | "blocked" | "inconclusive" | "unknown";
+export type DiscoveryArm = "black-box" | "white-box";
+
+export interface DirectionBudget {
+  readonly browserActions: number;
+  readonly sourceReads: number;
+  readonly shellCalls: number;
+}
+
+export type DirectionSource =
+  | "code-risk"
+  | "black-box-lens"
+  | "white-box-lens"
+  | "claim"
+  | "regression"
+  | "deterministic";
+
+export interface RiskHypothesis {
+  readonly id: string;
+  readonly statement: string;
+  readonly observable: string;
+  readonly entryPath: string | null;
+}
+
+export interface PlannedDirection {
+  readonly id: string;
+  readonly label: string;
+  readonly brief: string;
+  readonly claimIds: readonly string[];
+  readonly regressionIds: readonly string[];
+  readonly roleIds: readonly string[];
+  readonly arm: DiscoveryArm;
+  readonly source: DirectionSource;
+  readonly riskHypotheses: readonly RiskHypothesis[];
+  readonly entryPaths: readonly string[];
+  readonly scope: readonly string[];
+  readonly suggestedChecks: readonly string[];
+  readonly priority: number;
+  readonly budget: DirectionBudget;
+}
+
+export interface VerificationPlan {
+  readonly version: 1;
+  readonly kind: "bootstrap" | "commit" | "pr" | "explore";
+  readonly revision: string | null;
+  readonly base: string | null;
+  readonly targetMode: string | null;
+  readonly freshTargets: boolean;
+  readonly changedFiles: readonly string[];
+  readonly requiredClaimIds: readonly string[];
+  readonly optionalClaimIds: readonly string[];
+  readonly selectedClaimIds: readonly string[];
+  readonly impactedClaims: readonly string[];
+  readonly availableRegressionIds: readonly string[];
+  readonly selectedRegressionIds: readonly string[];
+  readonly impactedRegressions: readonly string[];
+  readonly flows: readonly string[];
+  readonly gaps: readonly string[];
+  readonly shellServices: readonly string[];
+  readonly selectionReason: string;
+  readonly maxParallel: number;
+  readonly directions: readonly PlannedDirection[];
+  readonly directionStrategy: string;
+  readonly arms: readonly DiscoveryArm[];
+}
+
+export interface RiskPlanDropped {
+  readonly index: number;
+  readonly reason: string;
+}
+
+export interface RiskPlanUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number | null;
+  readonly estimated: boolean;
+}
+
+export interface RiskPlanResult {
+  readonly version: 1;
+  readonly arm: "white-box";
+  readonly model: string;
+  readonly kind: VerificationPlan["kind"];
+  readonly revision: string | null;
+  readonly base: string | null;
+  readonly changedFiles: readonly string[];
+  readonly allowedFilesCount: number;
+  readonly maxDirections: number;
+  readonly durationMs: number;
+  readonly promptChars: number;
+  readonly rawText: string | null;
+  readonly directions: readonly PlannedDirection[];
+  readonly dropped: readonly RiskPlanDropped[];
+  readonly error: string | null;
+  readonly usage: RiskPlanUsage;
+}
+
+export interface PlanPreviewResponse {
+  readonly plan: VerificationPlan;
+  readonly source: SourceContext | null;
+  readonly verification: VerificationRecord | null;
+  readonly targetRoot: string | null;
+  readonly targetInstance: string | null;
+  readonly planning: RiskPlanResult | null;
+}
+
+export interface DirectionsArtifact {
+  readonly version: 1;
+  readonly arms: readonly DiscoveryArm[];
+  readonly selectedDirection: PlannedDirection;
+  readonly directions: readonly PlannedDirection[];
+  readonly riskPlan: RiskPlanResult | null;
+  readonly dropped: readonly RiskPlanDropped[];
+  readonly plannerError: string | null;
+}
 
 export interface FindingEvidence {
   readonly path: string;
@@ -15,6 +130,11 @@ export interface Finding {
   readonly steps: string;
   readonly expected: string;
   readonly actual: string;
+  readonly invariantId?: string | null;
+  readonly oracleSignature?: string | null;
+  readonly profileId?: string | null;
+  readonly profileRevision?: string | null;
+  readonly profileHash?: string | null;
   readonly evidence?: readonly FindingEvidence[];
   readonly reproduction?: {
     readonly attempts: number;
@@ -63,6 +183,11 @@ export interface SessionArtifacts {
   readonly report?: string | null;
   readonly states?: string | null;
   readonly coverage?: string | null;
+  readonly discovery?: string | null;
+  readonly directions?: string | null;
+  readonly model?: string | null;
+  readonly invariants?: string | null;
+  readonly crossLensLinks?: string | null;
   readonly playwrightExport?: string | null;
   readonly pytestExport?: string | null;
 }
@@ -106,6 +231,7 @@ export interface VerificationRecord {
   readonly freshTargets: boolean;
   readonly resetPolicy: "fresh";
   readonly mode: string | null;
+  readonly discoveryArms?: readonly DiscoveryArm[];
   readonly driverConfig: {
     readonly browser: { readonly driver: "playwright"; readonly engine: string };
     readonly shell: {
@@ -118,6 +244,7 @@ export interface VerificationRecord {
 
 export interface SessionRecord {
   readonly id: string;
+  readonly label?: string | null;
   readonly instruction: string;
   readonly targetUrl: string;
   readonly maxSteps: number;
@@ -130,6 +257,8 @@ export interface SessionRecord {
   readonly groupId?: string | null;
   readonly direction?: string | null;
   readonly directionId?: string | null;
+  readonly arm?: DiscoveryArm | null;
+  readonly directionBudget?: DirectionBudget | null;
   readonly recording?: "full" | "fast";
   readonly verification?: VerificationRecord | null;
   readonly targetBinding?: TargetBinding | null;

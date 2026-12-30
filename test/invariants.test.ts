@@ -112,7 +112,7 @@ describe("INV-DRIVER-1 declared driver actions and engines", () => {
   });
 
   test("accepts every declared action and rejects unknown actions", () => {
-    expect(BROWSER_ACTIONS.length).toBe(8);
+    expect(BROWSER_ACTIONS.length).toBe(9);
     for (const action of BROWSER_ACTIONS) {
       expect(assertBrowserAction(action)).toBe(action);
     }
@@ -748,7 +748,7 @@ describe("INV-PROFILE-1 and INV-PR-1 profile roles and plan selection", () => {
     expect(JSON.parse(serializePlan(auto)).directions.length).toBe(8);
     expect(() => buildVerificationPlan({ ...base, maxParallel: 0 })).toThrow();
     expect(() =>
-      buildVerificationPlan({ ...base, requestedDirections: 9 })
+      buildVerificationPlan({ ...base, requestedDirections: 13 })
     ).toThrow();
   });
 });
@@ -975,6 +975,31 @@ describe("INV-FLAKE-1 and INV-EXPORT-1 classification and export contracts", () 
         .toBe(true);
     }
     expect(buildCoverageReport({ ...base, claims: [] }).coverageMet).toBe(false);
+    const regression = {
+      candidateId: "reg-0123456789ab",
+      title: "Regression: checkout bug",
+      severity: "major" as const,
+      outcome: "passed" as const,
+      attempts: 2,
+      reproduced: 0,
+      deterministic: true,
+      reason: "oracle did not match",
+    };
+    const regressionOnly = buildCoverageReport({
+      ...base,
+      claims: [],
+      selectedClaims: [],
+      regressions: [regression],
+    });
+    expect(regressionOnly.coverageMet).toBe(true);
+    expect(regressionOnly.regressions).toEqual([regression]);
+    expect(buildCoverageReport({
+      ...base,
+      claims: [],
+      selectedClaims: [],
+      regressions: [{ ...regression, outcome: "confirmed", reproduced: 2 }],
+    }).coverageMet).toBe(false);
+    expect(buildCoverageReport({ ...base, claims: [], regressions: [] }).coverageMet).toBe(false);
     expect(() => buildCoverageReport({ ...base, claims: [], sessionId: "" })).toThrow();
   });
 
@@ -1083,6 +1108,21 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
       evidence: ["steps/0001.png"],
     });
     expect(step.evidence).toEqual(["steps/0001.png"]);
+    expect(step.ok).toBe(true);
+    const failedStep = parseScenarioStep({
+      driver: "browser",
+      action: "resize",
+      args: { width: 390, height: 844 },
+      ok: false,
+    });
+    expect(failedStep.ok).toBe(false);
+    expect(() =>
+      parseScenarioStep({
+        driver: "browser",
+        action: "resize",
+        args: { width: 100, height: 844 },
+      })
+    ).toThrow();
     const shellStep = parseScenarioStep({
       driver: "shell",
       action: "exec",
@@ -1171,6 +1211,14 @@ describe("INV-SCENARIO-1 and INV-FINDING-1 scenario and candidate bounds", () =>
     const base = { snapshot, detectors };
     const present = parseOracle({ kind: "text_present", text: "bookmark" });
     expect((await evaluateOracle(present, base)).passed).toBe(true);
+    const layoutOracle = parseOracle({ kind: "layout_issue", text: "overlap" });
+    const layoutSnapshot = {
+      ...snapshot,
+      layout: ["overlap \"Long label\" with \"3 open issues\""],
+    };
+    expect((await evaluateOracle(layoutOracle, { ...base, snapshot: layoutSnapshot })).passed)
+      .toBe(true);
+    expect((await evaluateOracle(layoutOracle, base)).passed).toBe(false);
     const absent = parseOracle({ kind: "text_absent", text: "boom" });
     expect((await evaluateOracle(absent, base)).passed).toBe(true);
     const urlOracle = parseOracle({ kind: "url_contains", text: "/bookmarks" });
@@ -1357,6 +1405,8 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
                               requiredClaimsPassed: passed,
                               requiredClaimsFailed: failed,
                               requiredClaimsBlocked: blocked,
+                              requiredRegressionsTotal: 0,
+                              requiredRegressionsPassed: 0,
                               confirmedFindings: confirmed + (runState ? 1 : 0),
                               quarantinedFindings: quarantined,
                               detectorIssues: detector,
@@ -1418,6 +1468,8 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
       requiredClaimsPassed: 1,
       requiredClaimsFailed: 0,
       requiredClaimsBlocked: 0,
+      requiredRegressionsTotal: 0,
+      requiredRegressionsPassed: 0,
       confirmedFindings: 0,
       quarantinedFindings: 0,
       detectorIssues: 0,
@@ -1431,6 +1483,37 @@ describe("INV-VERDICT-1..3 referee verdict derivation", () => {
     expect(() => deriveVerdict({ ...base, requiredClaimsFailed: 1 })).toThrow();
     expect(() => deriveVerdict({ ...base, confirmedFindings: 1.5 })).toThrow();
     expect(() => deriveVerdict({ ...base, coverageMet: "yes" as never })).toThrow();
+    expect(() => deriveVerdict({
+      ...base,
+      requiredClaimsTotal: 0,
+      requiredClaimsPassed: 0,
+      requiredRegressionsTotal: 2,
+      requiredRegressionsPassed: 1,
+      coverageMet: true,
+    })).not.toThrow();
+  });
+
+  test("passes a verified regressions-only check when every regression passes", () => {
+    const base: VerdictInput = {
+      mode: "verified",
+      requiredClaimsTotal: 0,
+      requiredClaimsPassed: 0,
+      requiredClaimsFailed: 0,
+      requiredClaimsBlocked: 0,
+      requiredRegressionsTotal: 2,
+      requiredRegressionsPassed: 2,
+      confirmedFindings: 0,
+      quarantinedFindings: 0,
+      detectorIssues: 0,
+      coverageMet: true,
+      budgetExhausted: false,
+      runtimeBlocked: false,
+    };
+    expect(deriveVerdict(base)).toBe("passed");
+    expect(deriveVerdict({ ...base, requiredRegressionsPassed: 1 })).toBe("inconclusive");
+    expect(deriveVerdict({ ...base, confirmedFindings: 1 })).toBe("failed");
+    expect(deriveVerdict({ ...base, requiredRegressionsTotal: 0, requiredRegressionsPassed: 0,
+      coverageMet: false })).toBe("inconclusive");
   });
 });
 
@@ -1572,6 +1655,21 @@ describe("INV-STATE-1 and INV-CONTEXT-1 state graph and context bounds", () => {
       text,
     };
   }
+
+  test("round-trips state graph nodes beyond the legacy 60 action bound", () => {
+    const graph = new StateGraph();
+    const snapshot: BrowserSnapshot = {
+      url: "http://127.0.0.1:4174/items/70",
+      title: "Items",
+      elements: [{ ref: "e1", role: "button", label: "Delete", detail: "" }],
+      text: "Item 70 delete",
+    };
+    graph.recordState(snapshot, 0, null);
+    graph.recordState(snapshot, 70, null);
+    const restored = StateGraph.fromSnapshot(graph.toSnapshot());
+    expect(restored).not.toBeNull();
+    expect(restored?.toSnapshot().nodes[0]?.lastStepSeq).toBe(70);
+  });
 
   test("dedupes states, links edges, caps graph size and round-trips", () => {
     const graph = new StateGraph();
@@ -1735,6 +1833,7 @@ describe("INV-TAKEOVER-1 audited human takeover", () => {
       { action: "press", args: { key: "Enter" } },
       { action: "navigate", args: { url: "/items" } },
       { action: "scroll", args: { direction: "down", amount: 600 } },
+      { action: "resize", args: { width: 390, height: 844 } },
       { action: "back", args: {} },
       { action: "reload" },
     ];
@@ -1752,6 +1851,9 @@ describe("INV-TAKEOVER-1 audited human takeover", () => {
       { action: "navigate", args: { url: "x".repeat(2_001) } },
       { action: "scroll", args: { direction: "sideways" } },
       { action: "scroll", args: { direction: "down", amount: 10 } },
+      { action: "resize", args: { width: 100, height: 844 } },
+      { action: "resize", args: { width: 390 } },
+      { action: "resize", args: { width: 390, height: 844, extra: true } },
       { action: "snapshot", args: { ref: "e1" } },
       { action: "snapshot", args: { text: "x".repeat(3_000) } },
       { action: "snapshot", extra: true },
@@ -2049,12 +2151,15 @@ describe("INV-BUDGET-3 agent step cap includes non-browser actions", () => {
   test("non-browser shell, source and proposal turns do not exhaust the agent loop early", () => {
     const forTwo = agentStepLimit(2);
     const forTwenty = agentStepLimit(20);
-    const forMax = agentStepLimit(60);
+    const forMax = agentStepLimit(120);
+    const forLong = agentStepLimit(360);
     expect(forTwo).toBeGreaterThan(2 + 30);
     expect(forTwenty).toBeGreaterThan(20 + 12 + 30);
-    expect(forMax).toBeGreaterThanOrEqual(60 + 30);
-    expect(forMax).toBeLessThanOrEqual(160);
-    for (const steps of [0, 61, 1.5]) {
+    expect(forMax).toBeGreaterThanOrEqual(120 + 30);
+    expect(forMax).toBeLessThanOrEqual(224);
+    expect(forLong).toBeGreaterThanOrEqual(360 + 30);
+    expect(forLong).toBeLessThanOrEqual(480);
+    for (const steps of [0, 361, 1.5]) {
       expect(() => agentStepLimit(steps)).toThrow();
     }
   });

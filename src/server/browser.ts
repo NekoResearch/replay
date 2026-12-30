@@ -36,9 +36,28 @@ import {
 } from "../verifier/contracts.ts";
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 import { assert } from "../manifest.ts";
-import type { BrowserDetectors } from "../verifier/oracle.ts";
+import type { SymbolExtractor } from "../core/invariants/profile.ts";
+import type { DataValue } from "../core/invariants/expression.ts";
+import {
+  extractBrowserSymbols,
+  pushResponseRecord,
+  truncateNetworkBody,
+  type NetworkResponseRecord,
+} from "./observers.ts";
+import {
+  VIEWPORT_HEIGHT_MAX,
+  VIEWPORT_HEIGHT_MIN,
+  VIEWPORT_WIDTH_MAX,
+  VIEWPORT_WIDTH_MIN,
+} from "../core/limits.ts";
+import type { BrowserDetectors, HttpOracleResponse } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { BrowserSnapshot, BrowserSnapshotElement } from "./types.ts";
+
+interface ResolvedTarget {
+  readonly locator: Locator;
+  readonly ref: string;
+}
 
 type PlaywrightBrowserType = typeof chromium;
 interface SharedBrowserEntry {
@@ -52,7 +71,31 @@ const PLAYWRIGHT_BROWSERS: Readonly<Record<BrowserEngine, PlaywrightBrowserType>
   webkit: webkitBrowser,
 };
 
+export async function closeSharedBrowsers(): Promise<void> {
+  assert(sharedBrowsers instanceof Map, "shared browser cache must exist");
+  const entries = [...sharedBrowsers.values()];
+  assert(entries.length <= 3, "shared browser entries bounded before close");
+  sharedBrowsers.clear();
+  for (const entry of entries) {
+    const pending = entry.launch;
+    const launched = pending === null ? null : await pending.catch(() => null);
+    const browser = entry.browser ?? launched;
+    entry.browser = null;
+    entry.launch = null;
+    if (browser !== null) {
+      try {
+        await browser.close();
+      } catch {
+        void browser;
+      }
+    }
+  }
+  assert(sharedBrowsers.size === 0, "shared browser cache must be empty after close");
+  assert(entries.length <= 3, "shared browser close stays bounded by engine count");
+}
+
 async function requireEngineInstalled(engine: BrowserEngine): Promise<void> {
+  assert(engine.length > 0, "browser engine must not be empty");
   assertBrowserEngine(engine);
   if (engine === "chromium") {
     requireChromium();
@@ -134,19 +177,84 @@ export interface BrowserOptions {
   readonly engine?: BrowserEngine;
   readonly engineFactory?: (engine: BrowserEngine) => Promise<Browser>;
   readonly faults?: readonly FaultRule[];
+  readonly symbolExtractors?: Readonly<Record<string, SymbolExtractor>>;
+  readonly actionWaitMs?: number;
+  readonly eventualConsistencyMs?: number;
+  readonly isIgnoredRoute?: (route: string) => boolean;
   readonly onLog: (entry: BrowserLogEntry) => void;
 }
 
 export type BrowserArtifacts = BrowserToolArtifacts;
 
 const REF_PATTERN = /^e\d{1,4}$/;
+function boundSnapshotSymbols(
+  symbols: Readonly<Record<string, DataValue>>,
+): Readonly<Record<string, DataValue>> {
+  assert(typeof symbols === "object" && symbols !== null, "snapshot symbols need object");
+  const keys = Object.keys(symbols).sort().slice(0, 128);
+  const bounded: Record<string, DataValue> = {};
+  let bytes = 2;
+  for (const key of keys) {
+    const value = symbols[key];
+    if (value === undefined) continue;
+    const entry = JSON.stringify([key, value]);
+    if (entry.length > 180_000) continue;
+    if (bytes + entry.length > 180_000) break;
+    bounded[key] = value;
+    bytes += entry.length;
+  }
+  assert(Object.keys(bounded).length <= 128, "bounded snapshot symbols count");
+  return bounded;
+}
+
+function snapshotLoadingElement(element: BrowserSnapshot["elements"][number]): boolean {
+  assert(element !== null && typeof element === "object", "loading element must be an object");
+  assert(typeof element.role === "string" && typeof element.label === "string",
+    "loading element role and label must be text");
+  const ariaBusy = typeof element.detail === "string" && element.detail.includes("aria-busy=true");
+  return /^(loading|spinner|progressbar)$/i.test(element.role) || ariaBusy ||
+    /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(element.label.trim());
+}
+
+export function genericSnapshotSymbols(snapshot: Pick<BrowserSnapshot, "elements" | "text">): {
+  readonly "page.ready": boolean;
+  readonly "page.loading": boolean;
+  readonly "page.content": boolean;
+} {
+  assert(snapshot !== null && typeof snapshot === "object", "generic symbols need snapshot");
+  assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
+  const pageText = snapshot.text.trim();
+  const textIsLoading = /^(?:loading|please wait)(?:[.!\u2026]*)$/i.test(pageText);
+  const loading = snapshot.elements.some(snapshotLoadingElement) || textIsLoading;
+  const content = snapshot.elements.some((element) => !snapshotLoadingElement(element)) ||
+    (pageText.length > 0 && !textIsLoading);
+  const ready = !loading && content;
+  assert(typeof ready === "boolean" && typeof loading === "boolean", "generic symbol result");
+  assert(snapshot.text.length <= 100_000, "snapshot text bounded for generic symbols");
+  assert(snapshot.elements.length <= 500, "snapshot elements bounded for generic symbols");
+  return { "page.ready": ready, "page.loading": loading, "page.content": content };
+}
 const MAX_TEXT_CHARS = 5_000;
 const MAX_SNAPSHOT_CHARS = 12_000;
 const MAX_ELEMENTS = 90;
+const MAX_LOADING_ELEMENTS = 8;
+const LOADING_SELECTORS = [
+  '[role="progressbar"]',
+  '[aria-busy="true"]',
+];
 const ACTION_WAIT_MS = 250;
-const CLICK_TIMEOUT_MS = 5_000;
+const CLICK_TIMEOUT_MS = 12_000;
+const SEMANTIC_WAIT_MS = 1_500;
 const NAV_TIMEOUT_MS = 15_000;
+const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
+
+export function isBrowserResourceLoadError(text: string): boolean {
+  assert(typeof text === "string", "console text must be a string");
+  assert(text.length >= 0 && text.length <= 100_000, "console text bounded");
+  return RESOURCE_ERROR_PATTERN.test(text);
+}
 const MAX_SCROLL_PX = 2_000;
+const MAX_LAYOUT_WARNINGS = 12;
 const KEY_NAMES = [
   "Enter",
   "Escape",
@@ -260,72 +368,178 @@ const CURSOR_OVERLAY_SCRIPT = String.raw`(() => {
 
 const SNAPSHOT_SCRIPT = String.raw`(() => {
   const SELECTOR = ${JSON.stringify(ELEMENT_SELECTORS.join(","))};
+  const LOADING_SELECTOR = ${JSON.stringify(LOADING_SELECTORS.join(","))};
   const norm = (value) => (value || "").replace(/\s+/g, " ").trim();
+  const ancestorHidden = (node) => {
+    let ancestor = node.parentElement;
+    for (let depth = 0; depth < 1024 && ancestor; depth += 1) {
+      const style = getComputedStyle(ancestor);
+      if (style.display === "none" || style.visibility === "hidden" ||
+          Number(style.opacity) === 0) return true;
+      ancestor = ancestor.parentElement;
+    }
+    return ancestor !== null;
+  };
   document.querySelectorAll("[data-replay-ref]").forEach((node) => {
     node.removeAttribute("data-replay-ref");
   });
   const elements = [];
   const seen = new Set();
   let index = 1;
-  for (const node of document.querySelectorAll(SELECTOR)) {
-    if (index > ${MAX_ELEMENTS}) {
-      break;
-    }
-    if (seen.has(node)) {
-      continue;
-    }
+  const captureNode = (node, forceLoading) => {
+    if (index > ${MAX_ELEMENTS} || seen.has(node)) return;
     seen.add(node);
-    const rect = node.getBoundingClientRect();
-    const style = getComputedStyle(node);
-    const hidden = rect.width <= 0 || rect.height <= 0 || style.visibility === "hidden" ||
-      style.display === "none" || Number(style.opacity) === 0;
-    if (hidden) {
-      continue;
-    }
+    const rect = node.getBoundingClientRect(); const style = getComputedStyle(node);
+    const explicitRole = (node.getAttribute("role") || "").toLowerCase();
+    const structuralLoading = explicitRole === "progressbar" ||
+      node.getAttribute("aria-busy") === "true";
+    const invisible = style.visibility === "hidden" || style.display === "none" ||
+      Number(style.opacity) === 0 || ancestorHidden(node);
+    if (invisible || ((rect.width <= 0 || rect.height <= 0) && !structuralLoading &&
+        !forceLoading)) return;
     const tag = node.tagName.toLowerCase();
     const ref = "e" + index++;
     node.setAttribute("data-replay-ref", ref);
     let role = node.getAttribute("role") || tag;
+    let inputButton = false;
     if (tag === "input") {
       const type = (node.getAttribute("type") || "text").toLowerCase();
-      role = type === "checkbox" || type === "radio" ? type : "textbox";
-    } else if (tag === "select") {
-      role = "combobox";
-    } else if (tag === "textarea") {
-      role = "textbox";
-    } else if (tag === "a") {
-      role = "link";
-    } else if (tag === "button" || tag === "summary") {
-      role = "button";
-    }
+      if (type === "checkbox" || type === "radio") role = type;
+      else if (type === "submit" || type === "button" || type === "reset" || type === "image") {
+        role = "button"; inputButton = true;
+      } else role = "textbox";
+    } else if (tag === "select") role = "combobox";
+    else if (tag === "textarea") role = "textbox";
+    else if (tag === "a") role = "link";
+    else if (tag === "button" || tag === "summary") role = "button";
+    const inputLabel = inputButton ? (node.getAttribute("value") || "Submit") : "";
     const labelSource = node.getAttribute("aria-label") || node.getAttribute("title") ||
-      node.innerText || node.getAttribute("placeholder") || node.getAttribute("name") ||
-      node.getAttribute("alt") || (tag === "canvas" ? "[canvas]" : "");
+      inputLabel || node.innerText || node.getAttribute("placeholder") ||
+      node.getAttribute("name") || node.getAttribute("alt") ||
+      (tag === "canvas" ? "[canvas]" : "");
     const label = norm(labelSource).slice(0, 140);
     const detail = [];
+    if (node.getAttribute("aria-busy") === "true") detail.push("aria-busy=true");
     if (tag === "input" || tag === "textarea") {
       const placeholder = node.getAttribute("placeholder");
       const value = "value" in node ? String(node.value || "") : "";
-      if (placeholder) {
-        detail.push("placeholder=" + JSON.stringify(placeholder.slice(0, 60)));
-      }
-      if (value) {
-        detail.push("value=" + JSON.stringify(value.slice(0, 60)));
-      }
-      if (node.checked) {
-        detail.push("checked");
-      }
+      if (placeholder) detail.push("placeholder=" + JSON.stringify(placeholder.slice(0, 60)));
+      if (value) detail.push("value=" + JSON.stringify(value.slice(0, 60)));
+      if (node.checked) detail.push("checked");
     }
     if (tag === "a") {
       const href = node.getAttribute("href");
-      if (href) {
-        detail.push("href=" + JSON.stringify(href.slice(0, 100)));
+      if (href) detail.push("href=" + JSON.stringify(href.slice(0, 100)));
+    }
+    if (node.disabled === true) detail.push("disabled");
+    elements.push({ ref, role, label, detail: detail.join(" ") });
+  };
+  let inspected = 0;
+  for (const node of document.querySelectorAll(SELECTOR)) {
+    if (inspected >= 4000 || index > ${MAX_ELEMENTS}) break;
+    inspected += 1;
+    captureNode(node, false);
+  }
+  let loadingCaptured = 0;
+  let loadingInspected = 0;
+  for (const node of document.querySelectorAll(LOADING_SELECTOR)) {
+    if (loadingInspected >= 512 || loadingCaptured >= ${MAX_LOADING_ELEMENTS} ||
+        index > ${MAX_ELEMENTS}) break;
+    loadingInspected += 1;
+    const before = elements.length;
+    captureNode(node, true);
+    if (elements.length > before) loadingCaptured += 1;
+  }
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  const layout = [];
+  const vpLabel = viewport.width + "x" + viewport.height;
+  if (document.documentElement.scrollWidth > viewport.width + 2) {
+    layout.push(
+      "horizontal-overflow scrollWidth=" + document.documentElement.scrollWidth +
+      " viewport=" + vpLabel,
+    );
+  }
+  const TEXT_SELECTOR =
+    "a,button,span,div,p,li,td,th,label,h1,h2,h3,h4,h5,strong,small,em,time";
+  const boxes = [];
+  for (const node of document.querySelectorAll(TEXT_SELECTOR)) {
+    if (boxes.length >= 140 || layout.length >= ${MAX_LAYOUT_WARNINGS}) {
+      break;
+    }
+    let ownText = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        ownText += child.nodeValue || "";
       }
     }
-    if (node.disabled === true) {
-      detail.push("disabled");
+    const text = norm(ownText).slice(0, 60);
+    if (text.length === 0) {
+      continue;
     }
-    elements.push({ ref, role, label, detail: detail.join(" ") });
+    const rect = node.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) {
+      continue;
+    }
+    const style = getComputedStyle(node);
+    if (style.visibility === "hidden" || style.display === "none" ||
+        Number(style.opacity) === 0) {
+      continue;
+    }
+    const tag = node.tagName.toLowerCase();
+    let overlay = false;
+    let ancestor = node;
+    for (let depth = 0; depth < 8 && ancestor; depth++) {
+      const position = getComputedStyle(ancestor).position;
+      if (position === "fixed" || position === "absolute") {
+        overlay = true;
+        break;
+      }
+      ancestor = ancestor.parentElement;
+    }
+    boxes.push({ node, text, tag, rect, overlay });
+    const left = Math.round(rect.left);
+    const right = Math.round(rect.right);
+    if (rect.right > viewport.width + 2 || rect.left < -2) {
+      layout.push(
+        "clipped " + tag + " \"" + text + "\" x=" + left + ".." + right +
+        " viewport=" + vpLabel,
+      );
+      continue;
+    }
+    const clippedX = style.overflowX === "hidden" || style.overflowX === "clip" ||
+      style.textOverflow === "ellipsis";
+    if (clippedX && node.scrollWidth > node.clientWidth + 2) {
+      layout.push(
+        "truncated " + tag + " \"" + text + "\" scrollWidth=" + node.scrollWidth +
+        " clientWidth=" + node.clientWidth,
+      );
+    }
+  }
+  for (let i = 0; i < boxes.length && layout.length < ${MAX_LAYOUT_WARNINGS}; i++) {
+    const a = boxes[i];
+    for (let j = i + 1; j < boxes.length && layout.length < ${MAX_LAYOUT_WARNINGS}; j++) {
+      const b = boxes[j];
+      if (a.overlay || b.overlay || a.node.contains(b.node) || b.node.contains(a.node)) {
+        continue;
+      }
+      const x1 = Math.max(a.rect.left, b.rect.left);
+      const y1 = Math.max(a.rect.top, b.rect.top);
+      const x2 = Math.min(a.rect.right, b.rect.right);
+      const y2 = Math.min(a.rect.bottom, b.rect.bottom);
+      if (x2 - x1 < 3 || y2 - y1 < 3) {
+        continue;
+      }
+      const overlap = (x2 - x1) * (y2 - y1);
+      const minArea = Math.min(
+        a.rect.width * a.rect.height,
+        b.rect.width * b.rect.height,
+      );
+      if (minArea <= 0 || overlap / minArea < 0.2) {
+        continue;
+      }
+      layout.push("overlap \"" + a.text + "\" with \"" + b.text + "\"");
+      break;
+    }
   }
   const bodyText = (document.body ? document.body.innerText : "")
     .split(/\n+/)
@@ -337,17 +551,30 @@ const SNAPSHOT_SCRIPT = String.raw`(() => {
     title: document.title || "",
     elements,
     text: bodyText.slice(0, ${MAX_TEXT_CHARS}),
+    viewport,
+    layout,
   };
 })()`;
 
 export function formatSnapshot(snapshot: BrowserSnapshot): string {
   assert(snapshot.url.length > 0, "snapshot needs a URL");
+  assert(Array.isArray(snapshot.elements), "snapshot elements must be an array");
+  assert(typeof snapshot.text === "string", "snapshot text must be a string");
+  assert((snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS, "layout warnings bounded");
   const lines = [
     `URL: ${snapshot.url}`,
     `TITLE: ${snapshot.title || "(none)"}`,
-    "",
-    "INTERACTIVE:",
   ];
+  if (snapshot.viewport !== undefined) {
+    lines.push(`VIEWPORT: ${snapshot.viewport.width}x${snapshot.viewport.height}`);
+  }
+  if ((snapshot.layout?.length ?? 0) > 0) {
+    lines.push("LAYOUT WARNINGS:");
+    for (const warning of snapshot.layout ?? []) {
+      lines.push(`- ${warning.slice(0, 240)}`);
+    }
+  }
+  lines.push("", "INTERACTIVE:");
   for (const element of snapshot.elements) {
     const detail = element.detail.length > 0 ? ` ${element.detail}` : "";
     lines.push(`[${element.ref}] ${element.role} "${element.label}"${detail}`);
@@ -358,16 +585,22 @@ export function formatSnapshot(snapshot: BrowserSnapshot): string {
 }
 
 function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  assert(error !== undefined, "error message input must exist");
+  const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  assert(message.length <= 500, "browser error message must stay bounded");
+  return message;
 }
 
 function truncate(value: string, limit: number): string {
-  assert(limit > 0, "truncate limit must be positive");
+  assert(typeof value === "string", "truncate input must be text");
+  assert(limit > 0 && limit <= 1_000_000, "truncate limit must be positive and bounded");
   return value.length > limit ? `${value.slice(0, limit)}...` : value;
 }
 
 function normalizeAgentUrl(targetUrl: string): string {
-  assert(targetUrl.length > 0, "target URL must not be empty");
+  assert(targetUrl.length > 0 && targetUrl.length <= 2_000, "target URL must be bounded");
+  assert(targetUrl.startsWith("http://") || targetUrl.startsWith("https://"),
+    "target URL must be absolute HTTP");
   const parsed = new URL(targetUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("target URL must use http or https");
@@ -376,7 +609,11 @@ function normalizeAgentUrl(targetUrl: string): string {
 }
 
 function sanitizeLoginError(error: unknown, credentials: RoleCredentials): string {
+  assert(error !== undefined, "login error must exist");
+  assert(credentials !== null && typeof credentials.username === "string",
+    "role credentials must be valid");
   const raw = error instanceof Error ? error.message : String(error);
+  assert(raw.length >= 0, "login error length must be non-negative");
   let clean = raw;
   if (credentials.username.length > 0) {
     clean = clean.split(credentials.username).join("***");
@@ -408,7 +645,16 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   private readonly consoleErrorDetails: string[] = [];
   private readonly pageErrorDetails: string[] = [];
   private readonly httpErrorDetails: string[] = [];
+  private readonly http4xxDetails: string[] = [];
   private readonly requestFailureDetails: string[] = [];
+  private layoutIssueDetails: string[] = [];
+  private readonly symbolExtractors: Readonly<Record<string, SymbolExtractor>>;
+  private readonly needsNetworkSymbols: boolean;
+  private readonly responseRecords: NetworkResponseRecord[] = [];
+  private readonly pendingResponses = new Set<Promise<void>>();
+  private readonly actionWaitMs: number;
+  private readonly eventualConsistencyMs: number;
+  private readonly isIgnoredRoute: ((route: string) => boolean) | null;
   private lastRefs = new Map<string, BrowserSnapshotElement>();
   private closedArtifacts: BrowserArtifacts | null = null;
 
@@ -421,6 +667,17 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     this.engine = assertBrowserEngine(options.engine ?? "chromium");
     this.engineFactory = options.engineFactory;
     this.faults = options.faults ?? [];
+    this.symbolExtractors = options.symbolExtractors ?? {};
+    this.needsNetworkSymbols = Object.values(this.symbolExtractors).some((extractor) =>
+      extractor.from === "network" || extractor.from === "json" || extractor.from === "header"
+    );
+    this.actionWaitMs = Math.min(5_000, Math.max(0, options.actionWaitMs ?? ACTION_WAIT_MS));
+    this.eventualConsistencyMs = Math.min(
+      5_000,
+      Math.max(100, options.eventualConsistencyMs ?? 5_000),
+    );
+    this.isIgnoredRoute = options.isIgnoredRoute ?? null;
+    assert(Object.keys(this.symbolExtractors).length <= 128, "symbol extractors bounded");
     assert(this.faults.length <= 16, "browser fault rules must stay bounded");
     for (const rule of this.faults) {
       assert(!this.faultRemaining.has(rule.id), "browser fault rule ids must be unique");
@@ -432,6 +689,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   lifecycleState(): DriverLifecycleState {
+    assert(this.lifecycle !== null && typeof this.lifecycle.current === "string",
+      "browser lifecycle state must exist");
+    assert(this.lifecycle.current.length > 0, "browser lifecycle state must be named");
     return this.lifecycle.current;
   }
 
@@ -460,7 +720,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
       waitUntil: "domcontentloaded",
       timeout: NAV_TIMEOUT_MS,
     });
-    await this.page.waitForTimeout(ACTION_WAIT_MS);
+    await this.page.waitForTimeout(this.actionWaitMs);
     const snapshot = await this.captureSnapshot();
     await this.screenshotFile("steps/0000.png");
     this.lifecycle.activate();
@@ -488,7 +748,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         waitUntil: "domcontentloaded",
         timeout: NAV_TIMEOUT_MS,
       });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
       await page.locator(spec.usernameSelector).first().fill(credentials.username, {
         timeout: CLICK_TIMEOUT_MS,
       });
@@ -496,7 +756,7 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         timeout: CLICK_TIMEOUT_MS,
       });
       await page.locator(spec.submitSelector).first().click({ timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS * 2);
+      await page.waitForTimeout(this.actionWaitMs * 2);
       screenshot = await this.screenshotFile("steps/role-login.png");
       const finalUrl = new URL(page.url());
       if (finalUrl.origin !== this.origin) {
@@ -534,6 +794,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private matchFault(pathname: string, method: string): FaultRule | null {
     assert(pathname.startsWith("/"), "fault path must be absolute");
+    assert(Array.isArray(this.faults), "fault list must exist");
+    if (this.faults.length === 0) return null;
+    assert(typeof method === "string" && method.length > 0, "fault method must be text");
     for (const rule of this.faults) {
       const remaining = this.faultRemaining.get(rule.id) ?? 0;
       if (remaining <= 0) {
@@ -558,6 +821,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     abort(errorCode?: string): Promise<void>;
     fulfill(options: { status?: number; contentType?: string; body?: string }): Promise<void>;
   }): Promise<void> {
+    assert(route !== null && typeof route.request === "function", "route handler needs route");
+    assert(typeof route.abort === "function", "route handler needs abort control");
     const raw = route.request().url();
     let parsed: URL;
     try {
@@ -604,6 +869,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private emitLog(channel: BrowserLogChannel, data: Record<string, unknown>): void {
+    assert(channel.length > 0, "browser log channel must not be empty");
+    assert(data !== null && typeof data === "object", "browser log data must be an object");
     try {
       this.onLog({ channel, data });
     } catch {
@@ -612,16 +879,19 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private attachListeners(page: Page): void {
+    assert(page !== null && typeof page.on === "function", "listener attachment needs a page");
+    assert(this.lifecycle.current.length > 0, "listener attachment needs lifecycle state");
     page.on("console", (message) => {
       const level = message.type();
-      if (level === "error") {
+      const text = message.text();
+      if (level === "error" && !isBrowserResourceLoadError(text)) {
         this.consoleErrors += 1;
-        this.remember(this.consoleErrorDetails, truncate(message.text(), 400));
+        this.remember(this.consoleErrorDetails, truncate(text, 400));
       }
       if (level === "error" || level === "warning") {
         this.emitLog("console", {
           level,
-          text: truncate(message.text(), 800),
+          text: truncate(text, 800),
           location: truncate(message.location().url, 200),
         });
       }
@@ -660,14 +930,78 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     target.push(value);
   }
 
+  private async captureResponse(response: Response): Promise<void> {
+    assert(this.responseRecords.length <= 32, "response cache must be bounded");
+    assert(response !== null && typeof response.url === "function", "capture needs response");
+    try {
+      const headers = await response.allHeaders();
+      const contentType = headers["content-type"] ?? "";
+      const declaredHeader = headers["content-length"];
+      let declaredBytes = declaredHeader === undefined ? Number.NaN : Number(declaredHeader);
+      try {
+        const sizes = await response.request().sizes();
+        if (sizes.responseBodySize > 0) declaredBytes = sizes.responseBodySize;
+      } catch {
+        void 0;
+      }
+      const canReadBody = Number.isFinite(declaredBytes) && declaredBytes >= 0 &&
+        declaredBytes <= 500_000;
+      let body = "";
+      if (canReadBody && (contentType.includes("json") || contentType.includes("text"))) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const timeout = new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve(""), 2_000);
+        });
+        try {
+          const text = await Promise.race([response.text(), timeout]);
+          body = truncateNetworkBody(text);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      }
+      const url = response.url();
+      let path = "/";
+      try {
+        path = new URL(url).pathname;
+      } catch {
+        path = url.slice(0, 200);
+      }
+      pushResponseRecord(this.responseRecords, {
+        url,
+        path,
+        status: response.status(),
+        headers,
+        body,
+      });
+    } catch {
+      return;
+    }
+  }
+
   private logResponse(response: Response): void {
+    assert(response !== null && typeof response.status === "function",
+      "response log needs response");
+    assert(Number.isInteger(response.status()), "response status must be an integer");
     const type = response.request().resourceType();
+    assert(type.length > 0, "response resource type must exist");
     if (type !== "fetch" && type !== "xhr" && type !== "document") {
       return;
+    }
+    if (this.needsNetworkSymbols && this.pendingResponses.size < 8) {
+      const capture = this.captureResponse(response).finally(() => {
+        this.pendingResponses.delete(capture);
+      });
+      this.pendingResponses.add(capture);
     }
     if (response.status() >= 500) {
       this.remember(
         this.httpErrorDetails,
+        `${response.request().method()} ${response.url()} ${response.status()}`,
+      );
+    }
+    if (response.status() >= 400 && response.status() < 500) {
+      this.remember(
+        this.http4xxDetails,
         `${response.request().method()} ${response.url()} ${response.status()}`,
       );
     }
@@ -684,14 +1018,31 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private requirePage(): Page {
     assert(this.page !== null, "browser page is not ready");
+    assert(this.lifecycle.current.length > 0, "browser page requires lifecycle state");
     return this.page;
   }
 
   private async pageIsClosed(): Promise<boolean> {
+    assert(this.lifecycle.current.length > 0, "page closed check needs lifecycle state");
+    assert(this.targetUrl.length > 0, "page closed check needs target URL");
     try {
       return this.requirePage().isClosed();
     } catch {
       return true;
+    }
+  }
+
+  private async awaitPendingResponses(): Promise<void> {
+    assert(this.pendingResponses.size <= 8, "pending response captures must stay bounded");
+    if (this.pendingResponses.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => resolve(), 1_000);
+    });
+    try {
+      await Promise.race([Promise.allSettled([...this.pendingResponses]), timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -701,14 +1052,39 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     }
     const raw = await this.requirePage().evaluate(SNAPSHOT_SCRIPT);
     const snapshot = raw as BrowserSnapshot;
+    assert(
+      (snapshot.layout?.length ?? 0) <= MAX_LAYOUT_WARNINGS,
+      "snapshot layout warnings bounded",
+    );
+    this.layoutIssueDetails = [...(snapshot.layout ?? [])];
     this.lastRefs = new Map();
     for (const element of snapshot.elements) {
       this.lastRefs.set(element.ref, element);
     }
-    return snapshot;
+    const extractorCount = Object.keys(this.symbolExtractors).length;
+    if (extractorCount > 0) await this.awaitPendingResponses();
+    const symbols = extractorCount === 0
+      ? {}
+      : await extractBrowserSymbols(
+        this.requirePage(),
+        this.symbolExtractors,
+        this.responseRecords,
+      );
+    assert(extractorCount <= 128, "snapshot extractor count bounded");
+    const bounded = { ...boundSnapshotSymbols(symbols) };
+    for (const [name, value] of Object.entries(genericSnapshotSymbols(snapshot))) {
+      if (Object.keys(bounded).length >= 128) break;
+      if (!Object.hasOwn(bounded, name)) bounded[name] = value;
+    }
+    const boundedSymbols = boundSnapshotSymbols(bounded);
+    assert(Object.keys(boundedSymbols).length <= 128, "snapshot symbol count bounded");
+    assert(JSON.stringify(boundedSymbols).length <= 200_000, "snapshot symbols bounded");
+    return { ...snapshot, symbols: boundedSymbols };
   }
 
   private async trySnapshot(): Promise<BrowserSnapshot | null> {
+    assert(this.lifecycle.current.length > 0, "snapshot attempt needs lifecycle state");
+    assert(this.artifactsDir.length > 0, "snapshot attempt needs artifacts dir");
     try {
       return await this.captureSnapshot();
     } catch {
@@ -718,6 +1094,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
 
   private async screenshotFile(relative: string): Promise<string | null> {
     assert(relative.startsWith("steps/"), "screenshots must live under steps/");
+    assert(relative.length <= 200, "screenshot path must be bounded");
+    assert(this.artifactsDir.length > 0, "screenshot needs artifacts dir");
     try {
       if (await this.pageIsClosed()) {
         return null;
@@ -738,6 +1116,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     error: string | null,
     startedAt: number,
   ): Promise<BrowserToolOutcome> {
+    assert(Number.isInteger(stepSeq) && stepSeq >= 0, "outcome step sequence must be valid");
+    assert(typeof summary === "string" && typeof ok === "boolean", "outcome fields valid");
     const snapshot = await this.trySnapshot();
     const screenshot = await this.screenshotFile(`steps/${String(stepSeq).padStart(4, "0")}.png`);
     const baseText = snapshot === null ? "(snapshot failed)" : formatSnapshot(snapshot);
@@ -753,10 +1133,9 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     };
   }
 
-  private async pointTo(page: Page, ref: string): Promise<Locator> {
-    assert(ref.length > 0, "cursor target needs a ref");
+  private async pointToLocator(page: Page, locator: Locator): Promise<void> {
     assert(!page.isClosed(), "cursor target page must be open");
-    const locator = page.locator(`[data-replay-ref="${ref}"]`).first();
+    assert(locator !== null && typeof locator.boundingBox === "function", "locator must exist");
     try {
       const box = await locator.boundingBox({ timeout: 1_000 });
       if (box !== null) {
@@ -764,83 +1143,242 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
         await page.waitForTimeout(120);
       }
     } catch {
-      return locator;
+      return;
     }
+  }
+
+  private async pointTo(page: Page, ref: string): Promise<Locator> {
+    assert(ref.length > 0, "cursor target needs a ref");
+    assert(!page.isClosed(), "cursor target page must be open");
+    const locator = page.locator(`[data-replay-ref="${ref}"]`).first();
+    await this.pointToLocator(page, locator);
     return locator;
   }
 
-  private async perform(name: string, args: Record<string, unknown>): Promise<string> {
-    const page = this.requirePage();
-    if (name === "snapshot") {
-      return "Captured page snapshot";
+  private semanticLocators(page: Page, role: string, label: string): Locator[] {
+    assert(role.length > 0 && label.length > 0, "semantic locator needs role and label");
+    const locators: Locator[] = [];
+    try {
+      locators.push(page.getByRole(role as never, { name: label, exact: true }).first());
+    } catch {
+      void 0;
     }
-    if (name === "click") {
-      const ref = this.readRef(args);
-      const element = this.lastRefs.get(ref);
-      const label = element ? ` (${element.role} "${element.label}")` : "";
+    try {
+      locators.push(page.getByLabel(label, { exact: false }).first());
+      locators.push(page.getByPlaceholder(label, { exact: false }).first());
+    } catch {
+      void 0;
+    }
+    assert(locators.length <= 3, "semantic locator candidates must stay bounded");
+    return locators;
+  }
+
+  private refMatches(
+    ref: string,
+    role: string | null,
+    label: string | null,
+  ): boolean {
+    assert(ref.length > 0, "ref identity check needs a ref");
+    const element = this.lastRefs.get(ref);
+    if (element === undefined) {
+      return false;
+    }
+    if (role !== null && element.role !== role) {
+      return false;
+    }
+    if (label !== null && element.label !== label) {
+      return false;
+    }
+    return true;
+  }
+
+  private async resolveTarget(
+    page: Page,
+    args: Record<string, unknown>,
+  ): Promise<ResolvedTarget> {
+    assert(page !== null && !page.isClosed(), "target resolution needs an open page");
+    assert(args !== null && typeof args === "object", "target resolution needs args");
+    const ref = this.readRef(args);
+    const role = this.optionalStringArg(args, "targetRole", 40);
+    const label = this.optionalStringArg(args, "targetLabel", 160);
+    if (this.refMatches(ref, role, label)) {
       const locator = await this.pointTo(page, ref);
-      await locator.click({ timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Clicked [${ref}]${label}`;
+      return { locator, ref };
+    }
+    if (role !== null && label !== null) {
+      for (const candidate of this.semanticLocators(page, role, label)) {
+        try {
+          await candidate.waitFor({ state: "visible", timeout: SEMANTIC_WAIT_MS });
+          await this.pointToLocator(page, candidate);
+          return { locator: candidate, ref };
+        } catch {
+          continue;
+        }
+      }
+    }
+    const locator = await this.pointTo(page, ref);
+    return { locator, ref };
+  }
+
+  private optionalStringArg(
+    args: Record<string, unknown>,
+    key: string,
+    max: number,
+  ): string | null {
+    const value = args[key];
+    if (value === undefined) return null;
+    assert(typeof value === "string" && value.length <= max, "optional arg must be bounded string");
+    return value.length > 0 ? value : null;
+  }
+
+  private async settleAfterAction(page: Page): Promise<void> {
+    assert(page !== null && !page.isClosed(), "settle needs an open page");
+    assert(this.eventualConsistencyMs >= 100, "eventual consistency bound must be valid");
+    try {
+      await page.waitForLoadState("domcontentloaded", { timeout: this.eventualConsistencyMs });
+    } catch {
+      void 0;
+    }
+    await page.waitForTimeout(this.actionWaitMs);
+  }
+
+  private routeForUrl(url: string): string | null {
+    assert(url.length > 0, "route URL must not be empty");
+    try {
+      const parsed = new URL(url, this.targetUrl);
+      return `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private assertRouteAllowed(url: string): void {
+    assert(url.length > 0, "route check needs URL");
+    if (this.isIgnoredRoute === null) return;
+    const route = this.routeForUrl(url);
+    if (route !== null && this.isIgnoredRoute(route)) {
+      throw new Error(`route ${route.slice(0, 200)} is ignored by profile`);
+    }
+  }
+
+  private async restoreIfIgnored(page: Page, forward: boolean): Promise<boolean> {
+    assert(page !== null && typeof forward === "boolean", "restore ignored route needs inputs");
+    assert(this.targetUrl.length > 0, "restore ignored route needs target URL");
+    if (this.isIgnoredRoute === null) return false;
+    const route = this.routeForUrl(page.url());
+    if (route === null || !this.isIgnoredRoute(route)) return false;
+    try {
+      if (forward) {
+        await page.goForward({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      } else {
+        await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      }
+    } catch {
+      void 0;
+    }
+    throw new Error(`route ${route.slice(0, 200)} is ignored by profile`);
+  }
+
+  private async clickTarget(page: Page, target: ResolvedTarget): Promise<string> {
+    assert(target.ref.length > 0, "click target needs ref");
+    const href = await target.locator.getAttribute("href", { timeout: 1_000 }).catch(() => null);
+    if (typeof href === "string" && href.length > 0) {
+      const resolved = new URL(href, page.url());
+      if (resolved.origin === this.origin) this.assertRouteAllowed(resolved.toString());
+    }
+    const element = this.lastRefs.get(target.ref);
+    const label = element ? ` (${element.role} "${element.label}")` : "";
+    await target.locator.click({ timeout: CLICK_TIMEOUT_MS });
+    await this.settleAfterAction(page);
+    await this.restoreIfIgnored(page, false);
+    return `Clicked [${target.ref}]${label}`;
+  }
+
+  private async navigateTarget(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "navigate needs page");
+    const raw = this.readStringArg(args, "url", 2_000);
+    const resolved = new URL(raw, this.targetUrl);
+    if (resolved.origin !== this.origin) {
+      throw new Error("navigate is limited to the target origin");
+    }
+    this.assertRouteAllowed(resolved.toString());
+    await page.goto(resolved.toString(), {
+      waitUntil: "domcontentloaded",
+      timeout: NAV_TIMEOUT_MS,
+    });
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Navigated to ${resolved.toString()}`;
+  }
+
+  private async perform(name: string, args: Record<string, unknown>): Promise<string> {
+    assert(name.length > 0 && name.length <= 40, "browser action needs a bounded name");
+    assert(args !== null && typeof args === "object", "browser action needs args");
+    const page = this.requirePage();
+    if (name === "snapshot") return "Captured page snapshot";
+    if (name === "click") {
+      return this.clickTarget(page, await this.resolveTarget(page, args));
     }
     if (name === "type") {
-      const ref = this.readRef(args);
       const text = this.readTextArg(args, "text", 2_000);
-      const element = this.lastRefs.get(ref);
+      const target = await this.resolveTarget(page, args);
+      const element = this.lastRefs.get(target.ref);
       const label = element ? ` (${element.role} "${element.label}")` : "";
-      const locator = await this.pointTo(page, ref);
-      await locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Typed into [${ref}]${label}: ${truncate(text, 80)}`;
+      await target.locator.fill(text, { timeout: CLICK_TIMEOUT_MS });
+      await this.settleAfterAction(page);
+      await this.restoreIfIgnored(page, false);
+      return `Typed into [${target.ref}]${label}: ${truncate(text, 80)}`;
     }
     if (name === "press") {
       const key = this.readStringArg(args, "key", 40);
-      if (!KEY_PATTERN.test(key)) {
-        throw new Error(`unsupported key "${key}"`);
-      }
+      if (!KEY_PATTERN.test(key)) throw new Error(`unsupported key "${key}"`);
       await page.keyboard.press(key);
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await this.settleAfterAction(page);
+      await this.restoreIfIgnored(page, false);
       return `Pressed ${key}`;
     }
-    if (name === "navigate") {
-      const raw = this.readStringArg(args, "url", 2_000);
-      const resolved = new URL(raw, this.targetUrl);
-      if (resolved.origin !== this.origin) {
-        throw new Error("navigate is limited to the target origin");
-      }
-      await page.goto(resolved.toString(), {
-        waitUntil: "domcontentloaded",
-        timeout: NAV_TIMEOUT_MS,
-      });
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Navigated to ${resolved.toString()}`;
-    }
-    if (name === "scroll") {
-      const direction = this.readStringArg(args, "direction", 16);
-      const amountRaw = args["amount"];
-      const amount =
-        typeof amountRaw === "number" && Number.isFinite(amountRaw)
-          ? Math.max(50, Math.min(MAX_SCROLL_PX, Math.round(amountRaw)))
-          : 600;
-      const delta = this.scrollDelta(direction, amount);
-      await page.mouse.wheel(delta.x, delta.y);
-      await page.waitForTimeout(ACTION_WAIT_MS);
-      return `Scrolled ${direction} by ${amount}px`;
-    }
+    if (name === "navigate") return this.navigateTarget(page, args);
+    if (name === "scroll") return this.scrollPage(page, args);
+    if (name === "resize") return this.resizePage(page, args);
     if (name === "back") {
       await page.goBack({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
+      await this.restoreIfIgnored(page, true);
       return "Navigated back";
     }
     if (name === "reload") {
       await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(ACTION_WAIT_MS);
+      await page.waitForTimeout(this.actionWaitMs);
+      await this.restoreIfIgnored(page, false);
       return "Reloaded page";
     }
     throw new Error(`unknown tool "${name}"`);
   }
 
+  private async scrollPage(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "scroll needs page");
+    const direction = this.readStringArg(args, "direction", 16);
+    const amountRaw = args["amount"];
+    const amount = typeof amountRaw === "number" && Number.isFinite(amountRaw)
+      ? Math.max(50, Math.min(MAX_SCROLL_PX, Math.round(amountRaw)))
+      : 600;
+    const delta = this.scrollDelta(direction, amount);
+    await page.mouse.wheel(delta.x, delta.y);
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Scrolled ${direction} by ${amount}px`;
+  }
+
+  private async resizePage(page: Page, args: Record<string, unknown>): Promise<string> {
+    assert(page !== null, "resize needs page");
+    const width = this.readViewportArg(args, "width", VIEWPORT_WIDTH_MIN, VIEWPORT_WIDTH_MAX);
+    const height = this.readViewportArg(args, "height", VIEWPORT_HEIGHT_MIN, VIEWPORT_HEIGHT_MAX);
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(this.actionWaitMs);
+    return `Resized viewport to ${width}x${height}`;
+  }
+
   private scrollDelta(direction: string, amount: number): { x: number; y: number } {
+    assert(Number.isFinite(amount) && amount >= 0, "scroll amount must be finite");
+    assert(direction.length > 0, "scroll direction must be named");
     if (direction === "up") {
       return { x: 0, y: -amount };
     }
@@ -863,6 +1401,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private readRef(args: Record<string, unknown>): string {
+    assert(args !== null && typeof args === "object", "ref arguments must be an object");
+    assert(args["ref"] !== undefined, "ref argument must be present");
     const ref = this.readStringArg(args, "ref", 8);
     if (!REF_PATTERN.test(ref)) {
       throw new Error("ref must look like e1");
@@ -870,7 +1410,24 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
     return ref;
   }
 
+  private readViewportArg(
+    args: Record<string, unknown>,
+    key: string,
+    min: number,
+    max: number,
+  ): number {
+    assert(min > 0 && min < max, "viewport bounds must be ordered");
+    const value = args[key];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`${key} must be an integer in [${min}, ${max}]`);
+    }
+    assert(value >= min && value <= max, "viewport argument must stay bounded");
+    return value;
+  }
+
   private readStringArg(args: Record<string, unknown>, key: string, max: number): string {
+    assert(key.length > 0, "argument key must not be empty");
+    assert(Number.isInteger(max) && max > 0, "argument max must be positive");
     const value = args[key];
     if (typeof value !== "string" || value.length === 0 || value.length > max) {
       throw new Error(`argument ${key} must be a non-empty string up to ${max} chars`);
@@ -879,6 +1436,8 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   private readTextArg(args: Record<string, unknown>, key: string, max: number): string {
+    assert(key.length > 0, "text argument key must not be empty");
+    assert(Number.isInteger(max) && max > 0, "text argument max must be positive");
     const value = args[key];
     if (typeof value !== "string" || value.length > max) {
       throw new Error(`argument ${key} must be a string up to ${max} chars`);
@@ -958,19 +1517,46 @@ export class BrowserDriver implements BrowserCapability, AuthCapability {
   }
 
   blockedCount(): number {
+    assert(this.blockedRequests >= 0, "blocked count must be non-negative");
     return this.blockedRequests;
   }
 
   errorCount(): number {
+    assert(this.consoleErrors >= 0, "console error count must be non-negative");
     return this.consoleErrors;
   }
 
   detectors(): BrowserDetectors {
+    assert(this.lifecycle.current.length > 0, "detector read needs lifecycle state");
     return {
       consoleErrors: [...this.consoleErrorDetails],
       pageErrors: [...this.pageErrorDetails],
       httpErrors: [...this.httpErrorDetails],
+      http4xxErrors: [...this.http4xxDetails],
       requestFailures: [...this.requestFailureDetails],
+      layoutIssues: [...this.layoutIssueDetails],
     };
+  }
+
+  async probeHttp(path: string): Promise<HttpOracleResponse | null> {
+    assert(path.startsWith("/"), "HTTP probe path must be absolute");
+    if (this.page === null || this.page.isClosed()) {
+      return null;
+    }
+    let resolved: URL;
+    try {
+      resolved = new URL(path, this.targetUrl);
+    } catch {
+      return null;
+    }
+    if (resolved.origin !== this.origin) return null;
+    try {
+      const response = await this.page.request.get(resolved.toString(), { timeout: 5_000 });
+      const body = (await response.text()).slice(0, 20_000);
+      assert(body.length <= 20_000, "HTTP probe body must stay bounded");
+      return { status: response.status(), body };
+    } catch {
+      return null;
+    }
   }
 }

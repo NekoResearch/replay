@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { assert } from "../manifest.ts";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
 import type { RoleLoginSpec } from "./contracts.ts";
+import { SCENARIO_STEPS_MAX } from "../core/limits.ts";
 import {
   ScenarioError,
   parseScenarioSteps,
@@ -265,7 +266,7 @@ function parseClaim(raw: unknown): VerificationClaim {
     }
     throw error;
   }
-  assert(steps.length <= 80, "claim steps must stay bounded");
+  assert(steps.length <= SCENARIO_STEPS_MAX, "claim steps must stay bounded");
   assert(oracle.kind.length > 0, "claim oracle must have a kind");
   return { id, title: title.trim(), required, role, steps, oracle };
 }
