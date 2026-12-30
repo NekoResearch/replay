@@ -185,11 +185,7 @@ export function defaultDirectionBudget(
     "budget maxSteps range",
   );
   assert(Number.isInteger(priority) && priority >= 1 && priority <= 5, "budget priority range");
-  let browserCap = maxSteps;
-  if (arm === "white-box") {
-    browserCap = priority === 1 ? 18 : priority === 2 ? 14 : 10;
-  }
-  const browserActions = Math.max(1, Math.min(BROWSER_ACTIONS_MAX, maxSteps, browserCap));
+  const browserActions = Math.max(1, Math.min(BROWSER_ACTIONS_MAX, maxSteps));
   const sourceReads = arm === "white-box" ? (priority <= 1 ? 5 : priority <= 2 ? 4 : 2) : 0;
   const shellCalls = arm === "white-box" ? (priority <= 1 ? 8 : 6) : 6;
   const budget: DirectionBudget = { browserActions, sourceReads, shellCalls };

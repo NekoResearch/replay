@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert } from "../manifest.ts";
+import { BROWSER_ACTIONS_MAX } from "../core/limits.ts";
 import type { DiscoveryArm } from "../core/arms.ts";
 import {
   MAX_PLANNED_DIRECTIONS,
@@ -609,7 +610,7 @@ function buildWorkDirections(
   assert(count >= 1 && count <= MAX_PLANNED_DIRECTIONS, "work direction count bounded");
   const claimBuckets = partitionIds(selectedClaimIds, count);
   const regressionBuckets = partitionIds(selectedRegressionIds, count);
-  const maxSteps = input.maxSteps ?? 40;
+  const maxSteps = input.maxSteps ?? BROWSER_ACTIONS_MAX;
   const arm = input.arms?.[0] ?? "black-box";
   const probes = input.probes ?? [];
   const invariants = input.invariants ?? [];
@@ -689,7 +690,7 @@ function buildArmDiscoveryDirections(
   arms: readonly DiscoveryArm[],
 ): { readonly directions: PlannedDirection[]; readonly strategy: string } {
   assert(arms.length >= 1, "discovery arms must not be empty");
-  const maxSteps = input.maxSteps ?? 40;
+  const maxSteps = input.maxSteps ?? BROWSER_ACTIONS_MAX;
   const probes = input.probes ?? [];
   const invariants = input.invariants ?? [];
   const riskDirections = enrichRiskDirections(
@@ -783,7 +784,7 @@ function buildDirections(
       ? Math.max(1, Math.min(5, 6 - index))
       : Math.min(5, index + 1);
     directions.push(
-      lensDirection(index, "black-box", "black-box-lens", input.maxSteps ?? 40,
+      lensDirection(index, "black-box", "black-box-lens", input.maxSteps ?? BROWSER_ACTIONS_MAX,
         priority, { lensIndex, bundles, invariants }),
     );
   }

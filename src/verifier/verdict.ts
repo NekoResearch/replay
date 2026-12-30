@@ -12,7 +12,7 @@ export interface VerdictInput {
   readonly requiredRegressionsTotal: number;
   readonly requiredRegressionsPassed: number;
   readonly confirmedFindings: number;
-  readonly quarantinedFindings: number;
+  readonly unverifiedFindings: number;
   readonly detectorIssues: number;
   readonly coverageMet: boolean;
   readonly budgetExhausted: boolean;
@@ -26,11 +26,18 @@ export interface ClaimOutcome {
   readonly reason: string;
 }
 
+export type CandidateOutcomeStatus =
+  | "confirmed"
+  | "unverified"
+  | "disproved"
+  | "passed"
+  | "rejected";
+
 export interface CandidateOutcome {
   readonly candidateId: string;
   readonly title: string;
   readonly severity: FindingSeverity;
-  readonly outcome: "confirmed" | "quarantined" | "passed";
+  readonly outcome: CandidateOutcomeStatus;
   readonly attempts: number;
   readonly reproduced: number;
   readonly deterministic: boolean;
@@ -38,7 +45,7 @@ export interface CandidateOutcome {
 }
 
 export interface ReproductionClassification {
-  readonly outcome: "confirmed" | "quarantined" | "passed";
+  readonly outcome: "confirmed" | "unverified" | "disproved" | "passed";
   readonly deterministic: boolean;
 }
 
@@ -52,11 +59,10 @@ export function classifyReproduction(
   assert(reproduced >= 0 && reproduced <= attempts, "reproduced count cannot exceed attempts");
   assert(typeof blockedOrError === "boolean", "blocked flag must be boolean");
   assert(typeof regression === "boolean", "regression flag must be boolean");
-  const deterministic =
-    attempts === 2 && reproduced === 2 && !blockedOrError;
+  const deterministic = attempts === 2 && reproduced === 2 && !blockedOrError;
   if (reproduced > 0) {
     if (regression && reproduced < 2) {
-      return { outcome: "quarantined", deterministic: false };
+      return { outcome: "unverified", deterministic: false };
     }
     return { outcome: "confirmed", deterministic };
   }
@@ -64,23 +70,30 @@ export function classifyReproduction(
     if (attempts > 0 && !blockedOrError) {
       return { outcome: "passed", deterministic: attempts === 2 };
     }
-    return { outcome: "quarantined", deterministic: false };
+    return { outcome: "unverified", deterministic: false };
   }
-  return { outcome: "quarantined", deterministic: false };
+  if (attempts > 0 && !blockedOrError) {
+    return { outcome: "disproved", deterministic: attempts === 2 };
+  }
+  return { outcome: "unverified", deterministic: false };
 }
 
 export interface RefereeReport {
-  readonly version: 1;
+  readonly version: 2;
+  readonly ledgerVersion: 1;
   readonly mode: "ad-hoc" | "verified";
   readonly verdict: Verdict;
   readonly summary: string;
   readonly claims: readonly ClaimOutcome[];
   readonly candidates: readonly CandidateOutcome[];
   readonly confirmedFindings: number;
-  readonly quarantinedFindings: number;
+  readonly unverifiedFindings: number;
+  readonly disprovedCandidates: number;
+  readonly rejectedCandidates: number;
   readonly detectorIssues: number;
   readonly coverageMet: boolean;
   readonly budgetExhausted: boolean;
+  readonly deadlineReached: boolean;
   readonly runtimeBlocked: boolean;
 }
 
@@ -101,8 +114,8 @@ export function assertVerdictInput(input: VerdictInput): void {
     input.requiredRegressionsPassed <= input.requiredRegressionsTotal,
     "passed regressions cannot exceed total regressions",
   );
-  assertCount(input.confirmedFindings, "confirmed findings", 30);
-  assertCount(input.quarantinedFindings, "quarantined findings", 30);
+  assertCount(input.confirmedFindings, "confirmed findings", 120);
+  assertCount(input.unverifiedFindings, "unverified findings", 120);
   assertCount(input.detectorIssues, "detector issues", 200);
   const accounted =
     input.requiredClaimsPassed + input.requiredClaimsFailed + input.requiredClaimsBlocked;
@@ -110,8 +123,7 @@ export function assertVerdictInput(input: VerdictInput): void {
   assert(typeof input.coverageMet === "boolean", "coverage flag must be boolean");
   assert(typeof input.budgetExhausted === "boolean", "budget flag must be boolean");
   assert(typeof input.runtimeBlocked === "boolean", "runtime flag must be boolean");
-  assert(input.confirmedFindings <= 30, "confirmed findings must stay bounded");
-  assert(input.quarantinedFindings <= 30, "quarantined findings must stay bounded");
+  assert(input.unverifiedFindings >= 0, "unverified count non-negative");
 }
 
 export function deriveVerdict(input: VerdictInput): Verdict {
@@ -145,7 +157,7 @@ export function deriveVerdict(input: VerdictInput): Verdict {
     assertVerdictInput(input);
     return "inconclusive";
   }
-  if (input.quarantinedFindings > 0) {
+  if (input.unverifiedFindings > 0) {
     assertVerdictInput(input);
     return "inconclusive";
   }

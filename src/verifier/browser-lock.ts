@@ -8,6 +8,7 @@ import type {
   DriverLifecycleState,
 } from "./contracts.ts";
 import type { BrowserSnapshot } from "../server/types.ts";
+import type { DeadlineView } from "../core/time-budget.ts";
 
 export class BrowserBusyError extends Error {
   constructor(message: string) {
@@ -79,20 +80,29 @@ export class SerializedBrowser implements BrowserCapability {
     }
   }
 
-  launch(): Promise<BrowserSnapshot> {
-    return this.run(() => this.inner.launch());
+  launch(deadline?: DeadlineView): Promise<BrowserSnapshot> {
+    return this.run(() => this.inner.launch(deadline));
   }
 
   execute(
     name: string,
     args: Record<string, unknown>,
     stepSeq: number,
+    deadline?: DeadlineView,
   ): Promise<BrowserObservation> {
-    return this.run(() => this.inner.execute(name, args, stepSeq));
+    return this.run(() => this.inner.execute(name, args, stepSeq, deadline));
   }
 
   close(): Promise<BrowserToolArtifacts> {
     return this.run(() => this.inner.close());
+  }
+
+  async cancel(): Promise<void> {
+    assert(this.inner.cancel !== undefined || this.inner.lifecycleState() === "created",
+      "serialized browser cannot cancel inner driver");
+    if (this.inner.cancel !== undefined) {
+      await this.inner.cancel();
+    }
   }
 
   blockedCount(): number {

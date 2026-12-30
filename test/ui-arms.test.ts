@@ -214,7 +214,7 @@ function baseRecord(overrides: Partial<SessionRecord> & { readonly id: string })
     verdict: "inconclusive",
     summary: "No reproducible defect.",
     findings: [],
-    quarantinedFindings: [],
+    unverifiedFindings: [],
     referee: {
       version: 1,
       mode: "verified",
@@ -223,7 +223,7 @@ function baseRecord(overrides: Partial<SessionRecord> & { readonly id: string })
       claims: [],
       candidates: [],
       confirmedFindings: 0,
-      quarantinedFindings: 0,
+      unverifiedFindings: 0,
       detectorIssues: 0,
       coverageMet: true,
       budgetExhausted: false,
@@ -345,7 +345,8 @@ function whiteFinding(): SessionRecord["findings"][number] {
 
 function whiteReferee(): NonNullable<SessionRecord["referee"]> {
   return {
-    version: 1,
+    version: 2,
+    ledgerVersion: 1,
     mode: "verified",
     verdict: "failed",
     summary: "One confirmed finding.",
@@ -361,10 +362,13 @@ function whiteReferee(): NonNullable<SessionRecord["referee"]> {
       reason: "oracle matched both fresh replays",
     }],
     confirmedFindings: 1,
-    quarantinedFindings: 0,
+    unverifiedFindings: 0,
+    disprovedCandidates: 0,
+    rejectedCandidates: 0,
     detectorIssues: 0,
     coverageMet: true,
     budgetExhausted: false,
+    deadlineReached: false,
     runtimeBlocked: false,
   };
 }

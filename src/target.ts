@@ -37,6 +37,7 @@ import {
   prepareTelemetryDir,
   writeComposeOverride,
 } from "./telemetry.ts";
+import type { DeadlineView } from "./core/time-budget.ts";
 
 export { TargetError };
 
@@ -92,16 +93,177 @@ const SHELL_ARGS_MAX = 64;
 const SHELL_ARG_CHARS_MAX = 4_000;
 const SHELL_GRACE_MS = 5_000;
 const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const PLATFORM_PATTERN = /^linux\/(amd64|arm64|arm|386|ppc64le|s390x)(\/[a-z0-9._-]+)?$/;
+const MAX_INFRA_RETRIES = 2;
+const INFRA_RETRY_BASE_MS = 250;
+
+function hostPlatform(): string {
+  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : process.arch;
+  const platform = `linux/${arch}`;
+  assert(platform.length > 0, "host platform must be non-empty");
+  return platform;
+}
+
+function explicitPlatform(manifest: TargetManifest): string | null {
+  assert(manifest.platform !== null && typeof manifest.platform === "object", "platform spec");
+  if (manifest.platform.default !== null) {
+    assert(PLATFORM_PATTERN.test(manifest.platform.default), "manifest platform must be valid");
+    return manifest.platform.default;
+  }
+  return null;
+}
+
+function platformReceiptPath(paths: TargetPaths): string {
+  return resolve(paths.stateDir, "platform-failure.json");
+}
+
+function writePlatformReceipt(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  requested: readonly string[],
+  reason: string,
+): void {
+  assert(reason.length > 0, "platform receipt needs reason");
+  mkdirSync(paths.stateDir, { recursive: true });
+  const receipt = {
+    version: 1,
+    targetId: manifest.id,
+    host: hostPlatform(),
+    requested: [...requested].slice(0, 16),
+    emulation: manifest.platform.emulation,
+    reason: reason.slice(0, 500),
+    recordedAtMs: Date.now(),
+  };
+  writeFileSync(platformReceiptPath(paths), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+export function preflightTargetPlatform(
+  manifest: TargetManifest,
+  paths?: TargetPaths,
+): string | null {
+  assert(manifest.id.length > 0, "platform preflight needs target id");
+  const chosen = explicitPlatform(manifest);
+  const host = hostPlatform();
+  const requested = [
+    ...(chosen === null ? [] : [chosen]),
+    ...Object.values(manifest.platform.services),
+  ];
+  if (manifest.platform.emulation === "never") {
+    for (const platform of requested) {
+      if (!PLATFORM_PATTERN.test(platform)) {
+        throw new TargetError(`invalid target platform ${platform}`, "platform_incompatible");
+      }
+      if (platform !== host) {
+        const reason = `platform mismatch: manifest requests ${platform} on ${host} ` +
+          "with emulation=never";
+        if (paths !== undefined) writePlatformReceipt(paths, manifest, requested, reason);
+        throw new TargetError(reason, "platform_incompatible");
+      }
+    }
+  }
+  return chosen;
+}
+
+async function inspectImagePlatform(image: string): Promise<string | null> {
+  assert(image.length > 0, "image platform inspection needs image");
+  const result = await dockerCapture(
+    ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image],
+    10_000,
+  );
+  if (result.code !== 0) return null;
+  const platform = result.stdout.trim();
+  return PLATFORM_PATTERN.test(platform) ? platform : null;
+}
+
+async function preflightImagePlatform(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  image: string | null,
+): Promise<string | null> {
+  if (image === null) return explicitPlatform(manifest);
+  const detected = await inspectImagePlatform(image);
+  if (detected === null) return explicitPlatform(manifest);
+  const host = hostPlatform();
+  if (detected !== host && manifest.platform.emulation === "never") {
+    const requested = [detected, ...Object.values(manifest.platform.services)];
+    const reason = `image ${image} requires ${detected} on ${host} with emulation=never`;
+    writePlatformReceipt(paths, manifest, requested, reason);
+    throw new TargetError(reason, "platform_incompatible");
+  }
+  return explicitPlatform(manifest) ?? (detected === host ? null : detected);
+}
+
+function isTransientTargetError(error: unknown): boolean {
+  if (!(error instanceof TargetError)) return false;
+  if (error.kind === "platform_incompatible") return false;
+  const text = error.message.toLowerCase();
+  return text.includes("docker daemon is not reachable") ||
+    text.includes("timed out") ||
+    text.includes("connection refused") ||
+    text.includes("temporary failure") ||
+    text.includes("service") && text.includes("unavailable");
+}
+
+async function withTransientRetry<T>(
+  label: string,
+  paths: TargetPaths,
+  instanceName: string,
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  assert(label.length > 0 && instanceName.length > 0, "retry needs label and instance");
+  let lastError: unknown = null;
+  const startedAt = performance.now();
+  for (let attempt = 0; attempt <= MAX_INFRA_RETRIES; attempt += 1) {
+    if (signal?.aborted === true) {
+      throw new TargetError(`${label} aborted`, "target_reset_failure");
+    }
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (!isTransientTargetError(error) || attempt === MAX_INFRA_RETRIES ||
+        performance.now() - startedAt > 15_000) {
+        appendRuntimeEvent(paths, instanceName, "infra.failure", {
+          label,
+          attempts: attempt + 1,
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        });
+        throw error;
+      }
+      const jitter = (Date.now() + attempt * 53) % 150;
+      appendRuntimeEvent(paths, instanceName, "infra.retry", {
+        label,
+        attempt: attempt + 1,
+        delayMs: INFRA_RETRY_BASE_MS * (attempt + 1) + jitter,
+        reason: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      });
+      try {
+        await sleep(INFRA_RETRY_BASE_MS * (attempt + 1) + jitter, undefined, { signal });
+      } catch {
+        throw new TargetError(`${label} aborted`, "target_reset_failure");
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new TargetError(`${label} retries exhausted`);
+}
 
 function dockerArgs(args: readonly string[]): string[] {
   assert(args.length > 0, "docker args must not be empty");
   return ["docker", ...args];
 }
 
-async function dockerCapture(args: readonly string[], timeoutMs = DOCKER_QUERY_TIMEOUT_MS) {
+async function dockerCapture(
+  args: readonly string[],
+  timeoutMs = DOCKER_QUERY_TIMEOUT_MS,
+  signal?: AbortSignal,
+) {
   assert(timeoutMs > 0, "timeout must be positive");
   assert(args.length > 0, "docker query args must not be empty");
-  return runCapture(dockerArgs(args), { timeoutMs });
+  return runCapture(dockerArgs(args), {
+    timeoutMs,
+    ...(signal === undefined ? {} : { signal }),
+  });
 }
 
 export async function requireDocker(): Promise<string> {
@@ -248,16 +410,19 @@ export async function buildTarget(
   assert(manifest.id.length > 0, "target id must not be empty");
   const waitMs = manifest.limits.buildTimeoutMs + 60_000;
   const options = { waitMs, staleMs: waitMs + 60_000 };
-  return withLock(paths, buildLockKey(manifest, paths.root), options, async () => {
-    await requireDocker();
-    const rev = await gitRev(paths.root);
-    const files = buildFiles(paths.root, manifest);
-    const startedAt = performance.now();
-    if (manifest.build.kind === "dockerfile") {
-      return buildDockerfileTarget(paths, manifest, rev, files, startedAt);
-    }
-    return buildComposeTarget(paths, manifest, rev, files, startedAt);
-  });
+  return withTransientRetry("build", paths, "build", () =>
+    withLock(paths, buildLockKey(manifest, paths.root), options, async () => {
+      await requireDocker();
+      preflightTargetPlatform(manifest, paths);
+      const rev = await gitRev(paths.root);
+      const files = buildFiles(paths.root, manifest);
+      const startedAt = performance.now();
+      if (manifest.build.kind === "dockerfile") {
+        return buildDockerfileTarget(paths, manifest, rev, files, startedAt);
+      }
+      return buildComposeTarget(paths, manifest, rev, files, startedAt);
+    })
+  );
 }
 
 async function buildDockerfileTarget(
@@ -271,6 +436,10 @@ async function buildDockerfileTarget(
   assert(files.dockerfile !== null, "dockerfile path required");
   const image = imageTag(manifest, paths.root, rev);
   const args = ["build", "--progress=plain", "-f", files.dockerfile, "-t", image];
+  const platform = preflightTargetPlatform(manifest, paths);
+  if (platform !== null) {
+    args.push("--platform", platform);
+  }
   for (const [key, value] of Object.entries(manifest.build.args)) {
     args.push("--build-arg", `${key}=${value}`);
   }
@@ -289,6 +458,7 @@ async function buildDockerfileTarget(
   if (imageId === null) {
     throw new TargetError(`built image ${image} is missing`);
   }
+  await preflightImagePlatform(paths, manifest, image);
   const buildMs = performance.now() - startedAt;
   const builtAt = Date.now();
   writeBuildRecord(paths, { targetId: manifest.id, rev, image, imageId, builtAt, buildMs });
@@ -409,6 +579,7 @@ async function waitHealthy(
   entryUrl: string,
   manifest: TargetManifest,
   containerNameValue: string | null,
+  signal?: AbortSignal,
 ): Promise<void> {
   assert(entryUrl.startsWith("http://127.0.0.1:"), "entry url must be loopback");
   assert(manifest.limits.readyTimeoutMs > 0, "ready timeout must be positive");
@@ -423,6 +594,9 @@ async function waitHealthy(
   };
   let attempt = 0;
   while (performance.now() < deadline) {
+    if (signal?.aborted === true) {
+      throw new TargetError("target health wait aborted", "target_reset_failure");
+    }
     const shouldCheck = containerNameValue !== null && attempt % 4 === 0;
     if (shouldCheck && containerNameValue !== null) {
       const status = await containerStatus(containerNameValue);
@@ -507,9 +681,12 @@ function containerRunArgs(
   assert(!target.includes(","), "telemetry target path must not contain a comma");
   const container = containerName(manifest, root, name);
   const limits = manifest.limits;
+  const platform = preflightTargetPlatform(manifest);
+  const platformArgs = platform === null ? [] : ["--platform", platform];
   return [
     "run",
     "-d",
+    ...platformArgs,
     "--name",
     container,
     "--label",
@@ -599,6 +776,7 @@ interface ContainerAttempt {
   readonly fixedPort: number | null;
   readonly mode: ModeSpec;
   readonly telemetryHostDir: string;
+  readonly signal?: AbortSignal;
 }
 
 async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceState | null> {
@@ -607,7 +785,7 @@ async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceSta
   const container = containerName(ctx.manifest, ctx.paths.root, ctx.name);
   const port = ctx.fixedPort ?? (await allocatePort());
   const startedAt = performance.now();
-  await dockerCapture(["rm", "-f", "-v", container], 15_000);
+  await dockerCapture(["rm", "-f", "-v", container], 15_000, ctx.signal);
   const runArgs = containerRunArgs(
     ctx.manifest,
     ctx.paths.root,
@@ -617,7 +795,7 @@ async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceSta
     ctx.mode,
     ctx.telemetryHostDir,
   );
-  const run = await dockerCapture(runArgs, 30_000);
+  const run = await dockerCapture(runArgs, 30_000, ctx.signal);
   if (run.code !== 0) {
     const detail = (run.stderr || run.stdout).trim();
     await dockerCapture(["rm", "-f", "-v", container], 15_000);
@@ -643,10 +821,10 @@ async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceSta
     initialMs,
   );
   try {
-    await waitHealthy(state.entryUrl, ctx.manifest, container);
+    await waitHealthy(state.entryUrl, ctx.manifest, container, ctx.signal);
   } catch (error) {
     const logs = await tailContainerLogs(container);
-    await dockerCapture(["rm", "-f", "-v", container], 15_000);
+    await dockerCapture(["rm", "-f", "-v", container], 15_000, ctx.signal);
     const reason = error instanceof Error ? error.message : String(error);
     appendRuntimeEvent(ctx.paths, ctx.name, "up.error", { reason: reason.slice(0, 500) });
     throw new TargetError(`${reason}\n--- logs ---\n${logs}`);
@@ -674,6 +852,7 @@ async function startContainer(
   rev: string,
   fixedPort: number | null,
   mode: ModeSpec,
+  signal?: AbortSignal,
 ): Promise<InstanceState> {
   assert(image.length > 0, "image must not be empty");
   assert(name.length > 0, "instance name must not be empty");
@@ -694,6 +873,7 @@ async function startContainer(
     fixedPort,
     mode,
     telemetryHostDir,
+    ...(signal === undefined ? {} : { signal }),
   };
   for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
     const state = await startContainerAttempt(ctx);
@@ -790,6 +970,7 @@ function composeOverrideYaml(
   hostTelemetryDir: string,
   name: string,
   mode: ModeSpec,
+  platformDefault: string | null,
 ): string {
   assert(services.length > 0, "override needs services");
   assert(!hostTelemetryDir.includes(","), "telemetry host path must not contain a comma");
@@ -798,7 +979,12 @@ function composeOverrideYaml(
   const lines = ["services:"];
   for (const service of services) {
     const env = runtimeEnv(manifest, mode, name, service);
+    const servicePlatform = manifest.platform.services[service] ?? platformDefault;
     lines.push(`  ${service}:`);
+    if (servicePlatform !== null) {
+      assert(PLATFORM_PATTERN.test(servicePlatform), "compose service platform must be valid");
+      lines.push(`    platform: ${servicePlatform}`);
+    }
     lines.push("    environment:");
     for (const [key, value] of Object.entries(env)) {
       lines.push(`      ${key}: ${JSON.stringify(value)}`);
@@ -974,7 +1160,8 @@ async function prepareComposeRuntime(
   const project = composeProjectName(manifest, paths.root, name);
   const env = composeEnv(manifest, mode, 1, name);
   const services = await listComposeServices(paths, files, project, mode, env);
-  const yaml = composeOverrideYaml(manifest, services, hostDir, name, mode);
+  const platformDefault = preflightTargetPlatform(manifest, paths);
+  const yaml = composeOverrideYaml(manifest, services, hostDir, name, mode, platformDefault);
   return writeComposeOverride(paths, name, yaml);
 }
 
@@ -989,6 +1176,7 @@ interface ComposeAttempt {
   readonly project: string;
   readonly overrideFile: string;
   readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
 }
 
 async function startComposeAttempt(ctx: ComposeAttempt): Promise<InstanceState | null> {
@@ -997,6 +1185,7 @@ async function startComposeAttempt(ctx: ComposeAttempt): Promise<InstanceState |
   const port = ctx.fixedPort ?? (await allocatePort());
   const startedAt = performance.now();
   const env = composeEnv(ctx.manifest, ctx.mode, port, ctx.name);
+  preflightTargetPlatform(ctx.manifest, ctx.paths);
   const upArgs = composeArgsWithFiles(
     [ctx.files.composeFile, ctx.overrideFile],
     ctx.project,
@@ -1007,6 +1196,7 @@ async function startComposeAttempt(ctx: ComposeAttempt): Promise<InstanceState |
     cwd: ctx.paths.root,
     env,
     timeoutMs: ctx.timeoutMs,
+    ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
   });
   const output = `${up.stdout}${up.stderr}`;
   if (output.trim().length > 0) {
@@ -1091,13 +1281,25 @@ async function startCompose(
   rev: string,
   fixedPort: number | null,
   mode: ModeSpec,
+  signal?: AbortSignal,
 ): Promise<InstanceState> {
   assert(manifest.build.kind === "compose", "compose build required");
   assert(name.length > 0, "compose instance name required");
   const files = buildFiles(paths.root, manifest);
   assert(files.composeFile !== null, "compose file required");
   const project = composeProjectName(manifest, paths.root, name);
+  preflightTargetPlatform(manifest, paths);
   const overrideFile = await prepareComposeRuntime(paths, manifest, name, files, mode);
+  const imageList = await runCapture(dockerArgs(composeArgs(
+    files.composeFile, project, mode.profiles, ["config", "--images"],
+  )), { timeoutMs: DOCKER_QUERY_TIMEOUT_MS });
+  if (imageList.code === 0) {
+    for (const image of imageList.stdout.split("\n").map((line) => line.trim()).filter(
+      (line) => line.length > 0,
+    ).slice(0, 16)) {
+      await preflightImagePlatform(paths, manifest, image);
+    }
+  }
   appendRuntimeEvent(paths, name, "up.start", {
     targetId: manifest.id,
     mode: mode.id,
@@ -1114,6 +1316,7 @@ async function startCompose(
     project,
     overrideFile,
     timeoutMs: manifest.limits.buildTimeoutMs + manifest.limits.readyTimeoutMs,
+    ...(signal === undefined ? {} : { signal }),
   };
   for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
     const state = await startComposeAttempt(ctx);
@@ -1162,7 +1365,11 @@ async function startContainerForUp(
   mode: ModeSpec,
 ): Promise<UpResult> {
   assert(manifest.build.kind === "dockerfile", "container up requires dockerfile build");
-  const existing = readInstanceState(paths, options.name);
+  let existing = readInstanceState(paths, options.name);
+  if (existing?.resetInterrupted === true) {
+    await destroyInstance(paths, manifest, existing);
+    existing = null;
+  }
   let image: string;
   let imageId: string | null;
   let imageFingerprint: string | null;
@@ -1185,21 +1392,25 @@ async function startContainerForUp(
       throw new TargetError(`built image ${image} has no readable fingerprint`);
     }
   }
-  const sameTarget = existing !== null && existing.targetId === manifest.id;
-  const sameImage =
-    sameTarget &&
-    existing.imageFingerprint !== null &&
-    existing.imageFingerprint === imageFingerprint;
-  const sameMode = sameTarget && existing.targetMode === mode.id;
-  if (sameImage && sameMode && (await instanceHealthy(existing, manifest))) {
-    return { state: existing, created: false };
+  const detectedPlatform = await preflightImagePlatform(paths, manifest, image);
+  const runtimeManifest = detectedPlatform === null || explicitPlatform(manifest) !== null
+    ? manifest
+    : { ...manifest, platform: { ...manifest.platform, default: detectedPlatform } };
+  if (existing !== null) {
+    const sameTarget = existing.targetId === manifest.id;
+    const sameImage = sameTarget && existing.imageFingerprint !== null &&
+      existing.imageFingerprint === imageFingerprint;
+    const sameMode = sameTarget && existing.targetMode === mode.id;
+    if (sameImage && sameMode && (await instanceHealthy(existing, manifest))) {
+      return { state: existing, created: false };
+    }
   }
   if (existing !== null) {
     await destroyInstance(paths, manifest, existing);
   }
   const state = await startContainer(
     paths,
-    manifest,
+    runtimeManifest,
     options.name,
     image,
     imageId,
@@ -1223,7 +1434,11 @@ async function upTargetLocked(
   if (manifest.build.kind === "dockerfile") {
     return startContainerForUp(paths, manifest, options, rev, mode);
   }
-  const existing = readInstanceState(paths, options.name);
+  let existing = readInstanceState(paths, options.name);
+  if (existing?.resetInterrupted === true) {
+    await destroyInstance(paths, manifest, existing);
+    existing = null;
+  }
   const modeChanged = existing !== null && existing.targetMode !== mode.id;
   const targetChanged = existing !== null && existing.targetId !== manifest.id;
   let previous = existing;
@@ -1249,8 +1464,11 @@ export async function upTarget(
   const rev = options.rev ?? (await gitRev(paths.root));
   const lockKey = instanceLockKey(options.name);
   const lockOptions = instanceLockOptions(manifest);
-  return withLock(paths, lockKey, lockOptions, () =>
-    upTargetLocked(paths, manifest, options, mode, rev),
+  preflightTargetPlatform(manifest, paths);
+  return withTransientRetry("up", paths, options.name, () =>
+    withLock(paths, lockKey, lockOptions, () =>
+      upTargetLocked(paths, manifest, options, mode, rev),
+    )
   );
 }
 
@@ -1258,12 +1476,13 @@ export async function destroyInstance(
   paths: TargetPaths,
   manifest: TargetManifest,
   state: InstanceState,
+  signal?: AbortSignal,
 ): Promise<void> {
   assert(state.name.length > 0, "state name must not be empty");
   assert(paths.root.length > 0, "root must not be empty");
   if (state.mode === "container") {
     if (state.containerName !== null) {
-      const result = await dockerCapture(["rm", "-f", "-v", state.containerName], 30_000);
+      const result = await dockerCapture(["rm", "-f", "-v", state.containerName], 30_000, signal);
       const detail = `${result.stderr}${result.stdout}`;
       if (result.code !== 0 && !detail.includes("No such container")) {
         throw new TargetError(`docker rm failed: ${detail.trim()}`);
@@ -1284,7 +1503,11 @@ export async function destroyInstance(
       "--timeout",
       String(manifest.limits.stopTimeoutSec),
     ]);
-    const result = await runCapture(dockerArgs(args), { timeoutMs: 60_000, env });
+    const result = await runCapture(dockerArgs(args), {
+      timeoutMs: 60_000,
+      env,
+      ...(signal === undefined ? {} : { signal }),
+    });
     if (result.code !== 0) {
       throw new TargetError(`compose down failed: ${(result.stderr || result.stdout).trim()}`);
     }
@@ -1414,6 +1637,7 @@ async function resetTargetLocked(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
+  signal?: AbortSignal,
 ): Promise<{ state: InstanceState; resetMs: number }> {
   assert(name.length > 0, "reset needs an instance name");
   const state = readInstanceState(paths, name);
@@ -1422,47 +1646,84 @@ async function resetTargetLocked(
   }
   const mode = resolveMode(manifest, state.targetMode);
   const startedAt = performance.now();
-  await destroyInstance(paths, manifest, state);
-  let next: InstanceState;
-  if (state.mode === "container") {
-    if (state.image === null) {
-      throw new TargetError(`instance ${name} has no built image`);
+  writeInstanceState(paths, { ...state, resetInterrupted: true });
+  try {
+    if (state.resetInterrupted === true) {
+      appendRuntimeEvent(paths, name, "reset.recovering", { targetId: manifest.id });
     }
-    next = await startContainer(
-      paths,
-      manifest,
-      name,
-      state.image,
-      state.imageId,
-      state.imageFingerprint,
-      state.rev,
-      state.entryPort,
-      mode,
-    );
-  } else {
-    next = await startCompose(paths, manifest, name, state.rev, state.entryPort, mode);
+    await destroyInstance(paths, manifest, state, signal);
+    let next: InstanceState;
+    if (state.mode === "container") {
+      if (state.image === null) {
+        throw new TargetError(`instance ${name} has no built image`);
+      }
+      next = await startContainer(
+        paths, manifest, name, state.image, state.imageId, state.imageFingerprint,
+        state.rev, state.entryPort, mode, signal,
+      );
+    } else {
+      next = await startCompose(paths, manifest, name, state.rev, state.entryPort, mode, signal);
+    }
+    assert(next.entryUrl === state.entryUrl, "reset must keep the same entry url");
+    const resetMs = performance.now() - startedAt;
+    const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
+    writeInstanceState(paths, cleaned);
+    assert(resetMs >= 0, "reset duration must not be negative");
+    appendRuntimeEvent(paths, name, "target.reset", {
+      targetId: manifest.id,
+      mode: next.targetMode,
+      resetMs: Math.round(resetMs),
+    });
+    return { state: cleaned, resetMs };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    appendRuntimeEvent(paths, name, "reset.interrupted", {
+      targetId: manifest.id,
+      reason: reason.slice(0, 400),
+    });
+    throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
   }
-  assert(next.entryUrl === state.entryUrl, "reset must keep the same entry url");
-  const resetMs = performance.now() - startedAt;
-  assert(resetMs >= 0, "reset duration must not be negative");
-  appendRuntimeEvent(paths, name, "target.reset", {
-    targetId: manifest.id,
-    mode: next.targetMode,
-    resetMs: Math.round(resetMs),
-  });
-  return { state: next, resetMs };
 }
 
 export async function resetTarget(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
+  options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
 ): Promise<{ state: InstanceState; resetMs: number }> {
   assertInstanceName(name);
-  const lockOptions = instanceLockOptions(manifest);
-  return withLock(paths, instanceLockKey(name), lockOptions, () =>
-    resetTargetLocked(paths, manifest, name),
-  );
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort();
+  if (options.signal?.aborted === true) controller.abort();
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  if (options.deadline !== undefined) {
+    const remaining = options.deadline.remainingMs();
+    if (remaining <= 0) controller.abort();
+    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
+  }
+  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
+  try {
+    preflightTargetPlatform(manifest, paths);
+    return await withTransientRetry("reset", paths, name, () =>
+      withLock(paths, instanceLockKey(name), lockOptions, async () => {
+        if (controller.signal.aborted) {
+          throw new TargetError("target reset aborted before start", "target_reset_failure");
+        }
+        return resetTargetLocked(paths, manifest, name, controller.signal);
+      }), controller.signal,
+    );
+  } catch (error) {
+    if (error instanceof TargetError) {
+      throw error.kind === "platform_incompatible"
+        ? error
+        : new TargetError(error.message, "target_reset_failure");
+    }
+    throw error;
+  } finally {
+    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 export async function readLogs(
@@ -1561,6 +1822,7 @@ export interface CaptureExecOptions {
   readonly command: readonly string[];
   readonly timeoutMs: number;
   readonly outputCharsMax: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface CaptureExecResult {
@@ -1686,6 +1948,7 @@ export async function captureInTarget(
   const result = await runCapture(cmd, {
     timeoutMs: options.timeoutMs + SHELL_GRACE_MS,
     env,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   const timedOut = result.timedOut || result.code === 124 || result.code === 137;
   const bounded = boundCaptureOutput(result.stdout, result.stderr, options.outputCharsMax);
@@ -1826,9 +2089,27 @@ export async function resetTargetSnapshot(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
+  options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
 ): Promise<InstanceState> {
   assertInstanceName(name);
-  return withLock(paths, instanceLockKey(name), instanceLockOptions(manifest), async () => {
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort();
+  if (options.signal?.aborted === true) controller.abort();
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  if (options.deadline !== undefined) {
+    const remaining = options.deadline.remainingMs();
+    if (remaining <= 0) controller.abort();
+    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
+  }
+  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
+  try {
+    preflightTargetPlatform(manifest, paths);
+    return await withTransientRetry("snapshot-reset", paths, name, () =>
+      withLock(paths, instanceLockKey(name), lockOptions, async () => {
+    if (controller.signal.aborted) {
+      throw new TargetError("snapshot reset aborted before start", "target_reset_failure");
+    }
     const state = readInstanceState(paths, name);
     if (state === null) {
       throw new TargetError(`no such target instance: ${name}`);
@@ -1842,28 +2123,54 @@ export async function resetTargetSnapshot(
     }
     const mode = resolveMode(manifest, state.targetMode);
     const startedAt = performance.now();
-    await destroyInstance(paths, manifest, state);
-    const next = await startContainer(
-      paths,
-      manifest,
-      name,
-      record.image,
-      record.imageId,
-      record.imageFingerprint,
-      state.rev,
-      state.entryPort,
-      mode,
+    writeInstanceState(paths, { ...state, resetInterrupted: true });
+    try {
+      await destroyInstance(paths, manifest, state, controller.signal);
+      const next = await startContainer(
+        paths,
+        manifest,
+        name,
+        record.image,
+        record.imageId,
+        record.imageFingerprint,
+        state.rev,
+        state.entryPort,
+        mode,
+        controller.signal,
+      );
+      assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
+      const resetMs = performance.now() - startedAt;
+      const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
+      writeInstanceState(paths, cleaned);
+      appendRuntimeEvent(paths, name, "target.reset", {
+        targetId: manifest.id,
+        mode: next.targetMode,
+        resetMs: Math.round(resetMs),
+        strategy: "snapshot",
+      });
+      return cleaned;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      appendRuntimeEvent(paths, name, "reset.interrupted", {
+        targetId: manifest.id,
+        reason: reason.slice(0, 400),
+        strategy: "snapshot",
+      });
+      throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
+    }
+      }), controller.signal,
     );
-    assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
-    const resetMs = performance.now() - startedAt;
-    appendRuntimeEvent(paths, name, "target.reset", {
-      targetId: manifest.id,
-      mode: next.targetMode,
-      resetMs: Math.round(resetMs),
-      strategy: "snapshot",
-    });
-    return next;
-  });
+  } catch (error) {
+    if (error instanceof TargetError) {
+      throw error.kind === "platform_incompatible"
+        ? error
+        : new TargetError(error.message, "target_reset_failure");
+    }
+    throw error;
+  } finally {
+    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 export async function cleanupTargetSnapshot(

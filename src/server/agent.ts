@@ -8,6 +8,7 @@ import {
   type ToolSet,
 } from "ai";
 import { z } from "zod";
+import { createHash } from "node:crypto";
 import { assert } from "../manifest.ts";
 import {
   BROWSER_ACTIONS_MAX,
@@ -19,6 +20,37 @@ import {
   VIEWPORT_WIDTH_MIN,
 } from "../core/limits.ts";
 import { formatSnapshot } from "./browser.ts";
+import {
+  DEFAULT_SESSION_TIME_BUDGET_MS,
+  buildSessionSchedule,
+  createDeadlineView,
+  reanchorExploreDeadline,
+  MAX_SESSION_TIME_BUDGET_MS,
+  MIN_SESSION_TIME_BUDGET_MS,
+  type DeadlineView,
+  type SessionSchedule,
+} from "../core/time-budget.ts";
+import {
+  createCandidateLedger,
+  flushLedgerForDeadline,
+  parseCandidateLedger,
+  proposeCandidate,
+  rejectCandidate,
+  type CandidateLedger,
+} from "../core/findings/ledger.ts";
+import {
+  buildMissionPortfolio,
+  completeActiveMission,
+  discoverCapabilities,
+  missionPromptLines,
+  parseMissionPlannerState,
+  portfolioCoverage,
+  recordPlannerTurn,
+  selectNextMission,
+  updateDiscovery,
+  type MissionPlannerState,
+  type MissionOutcome,
+} from "../core/portfolio.ts";
 import { armAllowsReadFile, armPromptLines, type DiscoveryArm } from "../core/arms.ts";
 import {
   defaultInvariantProfile,
@@ -72,6 +104,8 @@ import {
   type DiscoveryPrepass,
 } from "../core/discovery.ts";
 import {
+  CANDIDATE_REPLAY_STEPS_MAX,
+  compressScenarioSteps,
   createScenarioRecorder,
   parseScenarioSteps,
   recordScenarioStep,
@@ -93,6 +127,13 @@ import type {
   SessionVerdict,
   SourceContext,
 } from "./types.ts";
+
+export class ModelTurnTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelTurnTimeoutError";
+  }
+}
 
 export class SessionStoppedError extends Error {
   constructor() {
@@ -117,10 +158,14 @@ export interface AgentResult extends AgentFinish {
   readonly discoveryPlan: DiscoveryPlan | null;
   readonly observations: readonly SymbolObservation[];
   readonly invariantEvaluations: readonly InvariantEvaluationResult[];
+  readonly ledger: CandidateLedger;
+  readonly portfolio: MissionPlannerState | null;
+  readonly deadlineReached: boolean;
+  readonly tokenBudgetExhausted: boolean;
 }
 
 export interface AgentCheckpoint {
-  readonly version: 1;
+  readonly version: 2;
   readonly messages: ModelMessage[];
   readonly actions: number;
   readonly sourceReads: number;
@@ -134,6 +179,11 @@ export interface AgentCheckpoint {
   readonly finish: AgentFinish | null;
   readonly discoveryPlan: DiscoveryPlan | null;
   readonly stuckCount: number;
+  readonly ledger: CandidateLedger;
+  readonly portfolio: MissionPlannerState | null;
+  readonly deadlineAtMs: number | null;
+  readonly remainingMs: number | null;
+  readonly timeBudgetMs: number;
 }
 
 export interface AgentStateStore {
@@ -149,6 +199,13 @@ export interface AgentContext {
   readonly targetDescription: string | null;
   readonly source: SourceContext | null;
   readonly maxSteps: number;
+  readonly timeBudgetMs?: number;
+  readonly verificationAttemptCostMs?: number;
+  readonly maxTokens?: number;
+  readonly maxCostUsd?: number;
+  readonly schedule?: SessionSchedule;
+  readonly requiredClaims?: readonly string[];
+  readonly regressionCount?: number;
   readonly model: string;
   readonly languageModel?: LanguageModel;
   readonly signal: AbortSignal;
@@ -171,19 +228,31 @@ export interface AgentContext {
 
 const MAX_CONTENT_CHARS = 4_000;
 const MAX_SUMMARY_CHARS = 2_000;
-const MAX_SYSTEM_PROMPT_CHARS = 8_000;
+const MAX_SYSTEM_PROMPT_CHARS = 10_000;
 const MAX_FINDINGS = 30;
 const MAX_TOOL_OUTPUT_CHARS = 16_000;
 const MAX_USER_PROMPT_CHARS = 48_000;
 const MAX_SOURCE_READS = 12;
-const MAX_CHECKPOINT_CHARS = 1_200_000;
+const MAX_CHECKPOINT_CHARS = 3_000_000;
 const MAX_CHECKPOINT_MESSAGES = 200;
 const MAX_MODEL_CONTEXT_CHARS = 72_000;
 const MAX_MODEL_TEXT_EXCERPT_CHARS = 1_800;
-const RUN_TIMEOUT_MS = 15 * 60_000;
-const MAX_RUN_TIMEOUT_MS = 60 * 60_000;
 const MODEL_MAX_RETRIES = 2;
+const MODEL_TURN_TIMEOUT_DEFAULT_MS = 120_000;
+const MODEL_TURN_TIMEOUT_MIN_MS = 50;
+function modelTurnTimeoutMs(): number {
+  const raw = process.env["REPLAY_MODEL_TURN_TIMEOUT_MS"];
+  if (raw === undefined || raw.length === 0) return MODEL_TURN_TIMEOUT_DEFAULT_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= MODEL_TURN_TIMEOUT_MIN_MS &&
+    value <= MODEL_TURN_TIMEOUT_DEFAULT_MS ? Math.trunc(value) : MODEL_TURN_TIMEOUT_DEFAULT_MS;
+}
 const MAX_NON_BROWSER_STEPS = 16;
+const MAX_MODEL_TOKENS_SAFETY = 50_000_000;
+const MAX_MODEL_COST_USD_SAFETY = 1_000;
+const MAX_MACRO_PRIMITIVES = 12;
+const MAX_MACRO_FIELDS = 8;
+const PORTFOLIO_REFRESH_ACTIONS = 5;
 const STUCK_WARNING_THRESHOLD = 2;
 const FINISH_RESERVE_ACTIONS = 2;
 const MAX_AGENT_TURNS = 4;
@@ -317,20 +386,6 @@ function errorText(error: unknown): string {
   return message;
 }
 
-function runTimeoutMs(): number {
-  const raw = process.env["REPLAY_WEB_RUN_TIMEOUT_MS"];
-  assert(raw === undefined || raw.length >= 0, "timeout env must be a string");
-  if (raw === undefined || raw.length === 0) {
-    return RUN_TIMEOUT_MS;
-  }
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 10_000 || value > MAX_RUN_TIMEOUT_MS) {
-    return RUN_TIMEOUT_MS;
-  }
-  assert(value <= MAX_RUN_TIMEOUT_MS, "run timeout must stay bounded");
-  return value;
-}
-
 function shellPromptLines(shellServices: readonly string[]): string[] {
   assert(SHELL_CALLS_MAX >= 1, "shell prompt needs bounded calls");
   assert(SHELL_TOTAL_MS_MAX >= 1_000, "shell prompt needs bounded time");
@@ -379,8 +434,8 @@ function discoveryModePromptLines(invariants: readonly Invariant[]): string[] {
     "- Call propose_finding immediately when you observe a defect; do not save findings for " +
       "the end. Include invariantId when the finding maps to a rendered target invariant.",
     "- Do not finish after only the happy paths when planned checks or boundary cases remain.",
-    `- Reserve the last ${FINISH_RESERVE_ACTIONS} browser actions for propose_finding and ` +
-      "finish. Do not start a new flow when the reserve is active.",
+    "- Reserve the final part of your time budget for propose_finding and finish. " +
+      "Do not start a new workflow when little time remains.",
   ];
   assert(lines.length >= 10 && lines.length <= 18, "discovery prompt lines must stay bounded");
   return lines;
@@ -454,6 +509,8 @@ function profileGuardrailLines(profile: InvariantProfile): string[] {
 
 function systemPrompt(
   maxSteps: number,
+  remainingMs: number,
+  portfolio: MissionPlannerState | null,
   hasSource: boolean,
   hasShell: boolean,
   shellServices: readonly string[],
@@ -462,6 +519,7 @@ function systemPrompt(
   profile: InvariantProfile,
   invariants: readonly Invariant[],
 ): string {
+  assert(remainingMs >= 0, "remaining time must be non-negative");
   const viewportText = formatViewportPresets(effectiveViewports(profile));
   const lines = [
     "You are Replay, an autonomous end-to-end QA agent for software applications.",
@@ -470,7 +528,9 @@ function systemPrompt(
     `Use resize with the configured viewport presets: ${viewportText}.`,
     ...profileGuardrailLines(profile),
     "Use propose_finding to record a suspected bug with a typed oracle, then finish.",
-    "Use most of your action budget: cover planned flows plus boundary, state and layout cases.",
+    "You operate under a wall-clock time budget, not a fixed action count.",
+    `- Approximately ${Math.max(0, Math.ceil(remainingMs / 1_000))} seconds remain.`,
+    "Use most of your time budget: cover planned flows plus boundary, state and layout cases.",
     "- Prioritize functional workflow and data/state defects: exercise create, edit, delete, " +
       "validation, filters, sorting, navigation, persistence and role boundaries end to end.",
     "- Re-check transient loading or empty-shell states before reporting; avoid repeating the " +
@@ -492,9 +552,11 @@ function systemPrompt(
       "detector; do not use subjective prose as the oracle.",
     "- Finish status is advisory. The referee reproduces candidates from fresh state and " +
       "derives the final verdict.",
-    "- Findings passed directly to finish are quarantined, not confirmed.",
-    "- You must call finish before the action budget is exhausted. Reserve an action for finish.",
+    "- Findings passed directly to finish are unverified candidates, not confirmed.",
+    "- Call finish before the time budget expires; finish is never blocked by action counts.",
     "- Finish by calling finish with status, summary and any advisory findings.",
+    ...(portfolio === null ? [] : missionPromptLines(portfolio)),
+    "- Prefer complete_mission to mark an active mission complete, blocked or no-yield.",
   ];
   if (arm !== undefined) {
     lines.push(...armPromptLines(arm));
@@ -580,7 +642,12 @@ function buildUserPrompt(ctx: AgentContext, discoveryPrepass: DiscoveryPrepass |
   const browserLine = budget.sourceReads > 0
     ? `You have ${ctx.maxSteps} browser actions and up to ${budget.sourceReads} source reads.`
     : `You have ${ctx.maxSteps} browser actions.`;
-  const budgetLines = [`${browserLine} Begin testing and call finish when done.`];
+  const timeBudgetMs = ctx.schedule?.totalMs ?? ctx.timeBudgetMs ??
+    DEFAULT_SESSION_TIME_BUDGET_MS;
+  const budgetLines = [
+    `Time budget: ${Math.round(timeBudgetMs / 1_000)} seconds.`,
+    `${browserLine} Begin testing and call finish when done.`,
+  ];
   if (ctx.shell !== null) {
     budgetLines.push(
       `Shell budget: ${budget.shellCalls} calls and ${SHELL_TOTAL_MS_MAX / 1_000} seconds ` +
@@ -642,7 +709,10 @@ function buildResumePrompt(
     "Current page state:",
     formatSnapshot(ctx.initialSnapshot),
     "",
-    `Budget used: ${actions}/${ctx.maxSteps}. Remaining actions: ${remaining}.`,
+    `Time budget total: ${Math.round((ctx.schedule?.totalMs ?? ctx.timeBudgetMs ??
+      DEFAULT_SESSION_TIME_BUDGET_MS) / 1_000)} seconds. ` +
+      `Action safety counter: ${actions}/${ctx.maxSteps}.`,
+    `Remaining action safety count: ${remaining}.`,
     ...shellLine,
     ...(ctx.targetProbes === undefined || ctx.targetProbes.length === 0
       ? []
@@ -828,9 +898,76 @@ function parseCheckpointCore(
   return { messages, actions };
 }
 
+function parseCheckpointLedger(
+  raw: unknown,
+  candidates: readonly CandidateFinding[],
+): CandidateLedger | null {
+  if (raw === undefined) {
+    let ledger = createCandidateLedger();
+    for (const candidate of candidates) {
+      const proposed = proposeCandidate(ledger, {
+        id: candidate.id,
+        area: candidate.invariantId ?? "exploration",
+        title: candidate.title,
+        severity: candidate.severity,
+        expected: candidate.expected.length > 0 ? candidate.expected : "(unspecified expected)",
+        actual: candidate.actual.length > 0 ? candidate.actual : "(unspecified actual)",
+        invariantId: candidate.invariantId ?? null,
+        oracleKind: candidate.oracle.kind,
+        oracleSignature: JSON.stringify(candidate.oracle),
+        replayAnchor: {
+          checkpointHash: "legacy",
+          startStep: candidate.replayStart ?? 0,
+          endStep: candidate.replayEnd ?? candidate.stepCount,
+        },
+        evidencePaths: [],
+        dedupeKey: `candidate:${candidate.id}`,
+        createdAtMs: Date.now(),
+      });
+      ledger = proposed.ledger;
+    }
+    return ledger;
+  }
+  return parseCandidateLedger(raw);
+}
+
+function parseCheckpointDeadline(raw: Record<string, unknown>): {
+  readonly deadlineAtMs: number | null;
+  readonly remainingMs: number | null;
+  readonly timeBudgetMs: number;
+} | null {
+  const deadlineRaw = raw["deadlineAtMs"];
+  const remainingRaw = raw["remainingMs"];
+  const budgetRaw = raw["timeBudgetMs"];
+  let deadlineAtMs: number | null = null;
+  if (deadlineRaw !== undefined && deadlineRaw !== null) {
+    if (typeof deadlineRaw !== "number" || !Number.isFinite(deadlineRaw) || deadlineRaw <= 0) {
+      return null;
+    }
+    deadlineAtMs = deadlineRaw;
+  }
+  let remainingMs: number | null = null;
+  if (remainingRaw !== undefined && remainingRaw !== null) {
+    if (typeof remainingRaw !== "number" || !Number.isFinite(remainingRaw) || remainingRaw < 0) {
+      return null;
+    }
+    remainingMs = remainingRaw;
+  }
+  let timeBudgetMs = DEFAULT_SESSION_TIME_BUDGET_MS;
+  if (budgetRaw !== undefined) {
+    if (typeof budgetRaw !== "number" || !Number.isInteger(budgetRaw) ||
+      budgetRaw < MIN_SESSION_TIME_BUDGET_MS || budgetRaw > MAX_SESSION_TIME_BUDGET_MS) {
+      return null;
+    }
+    timeBudgetMs = budgetRaw;
+  }
+  return { deadlineAtMs, remainingMs, timeBudgetMs };
+}
+
 export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(MAX_CHECKPOINT_MESSAGES > 0, "checkpoint message limit must be positive");
-  if (!isRecord(raw) || raw["version"] !== 1) return null;
+  if (!isRecord(raw)) return null;
+  if (raw["version"] !== 1 && raw["version"] !== 2) return null;
   const core = parseCheckpointCore(raw);
   if (core === null) return null;
   const { messages, actions } = core;
@@ -860,6 +997,15 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   if (discovery === null) return null;
   const discoveryPlan = discovery.plan;
   const stuckCount = discovery.stuckCount;
+  const ledger = parseCheckpointLedger(raw["ledger"], candidates);
+  if (ledger === null) return null;
+  let portfolio: MissionPlannerState | null = null;
+  if (raw["portfolio"] !== undefined && raw["portfolio"] !== null) {
+    portfolio = parseMissionPlannerState(raw["portfolio"]);
+    if (portfolio === null) return null;
+  }
+  const deadline = parseCheckpointDeadline(raw);
+  if (deadline === null) return null;
   assert(messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint messages must stay bounded");
   assert(actions >= 0, "checkpoint actions must be non-negative");
   assert(finish === null || finish.summary.length > 0, "checkpoint finish must have summary");
@@ -869,7 +1015,7 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
   assert(scenario.length <= SCENARIO_STEPS_MAX, "checkpoint scenario steps bounded");
   assert(candidates.length <= MAX_CANDIDATE_FINDINGS, "checkpoint candidates bounded");
   return {
-    version: 1,
+    version: 2,
     messages: messages as ModelMessage[],
     actions,
     sourceReads,
@@ -883,6 +1029,11 @@ export function parseAgentCheckpoint(raw: unknown): AgentCheckpoint | null {
     finish,
     discoveryPlan,
     stuckCount,
+    ledger,
+    portfolio,
+    deadlineAtMs: deadline.deadlineAtMs,
+    remainingMs: deadline.remainingMs,
+    timeBudgetMs: deadline.timeBudgetMs,
   };
 }
 
@@ -893,6 +1044,33 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
     messages = messages.slice(2);
     candidate = { ...state, messages };
   }
+  while (JSON.stringify(candidate).length > MAX_CHECKPOINT_CHARS) {
+    const hasReplaySteps = candidate.candidates.some((item) =>
+      item.replaySteps !== undefined && item.replaySteps.length > 1
+    );
+    if (hasReplaySteps) {
+      candidate = {
+        ...candidate,
+        candidates: candidate.candidates.map((item) => {
+          if (item.replaySteps === undefined || item.replaySteps.length <= 1) return item;
+          const keep = Math.max(1, Math.floor(item.replaySteps.length / 2));
+          return {
+            ...item,
+            replaySteps: item.replaySteps.slice(0, keep),
+            scenarioOverflow: true,
+          };
+        }),
+      };
+      continue;
+    }
+    if (candidate.scenario.length <= 1) break;
+    const keep = Math.max(1, Math.floor(candidate.scenario.length / 2));
+    candidate = {
+      ...candidate,
+      scenario: candidate.scenario.slice(-keep),
+      scenarioOverflow: true,
+    };
+  }
   const serialized = JSON.stringify(candidate);
   assert(candidate.messages.length <= MAX_CHECKPOINT_MESSAGES, "checkpoint message count");
   assert(candidate.sourceReads >= 0 && candidate.sourceReads <= MAX_SOURCE_READS, "reads");
@@ -900,6 +1078,8 @@ function boundCheckpoint(state: AgentCheckpoint): AgentCheckpoint {
   assert(candidate.shellMs >= 0 && candidate.shellMs <= SHELL_TOTAL_MS_MAX, "shell ms");
   assert(candidate.scenario.length <= SCENARIO_STEPS_MAX, "scenario steps");
   assert(candidate.candidates.length <= MAX_CANDIDATE_FINDINGS, "candidate findings");
+  assert(candidate.version === 2, "checkpoint version must be 2");
+  assert(candidate.ledger.version === 1, "checkpoint ledger version must be 1");
   if (candidate.stateGraph !== null) {
     const graph = StateGraph.fromSnapshot(candidate.stateGraph);
     assert(graph !== null, "checkpoint state graph must be valid");
@@ -1083,6 +1263,17 @@ interface RunState {
   finish: AgentFinish | null;
   readonly messages: ModelMessage[];
   readonly ctx: AgentContext;
+  readonly schedule: SessionSchedule;
+  exploreDeadline: DeadlineView;
+  rescheduleDeadline: (() => void) | null;
+  readonly deadlineReached: { value: boolean };
+  readonly tokenBudgetExhausted: { value: boolean };
+  readonly tokenUsage: { inputTokens: number; outputTokens: number; totalTokens: number;
+    costUsd: number };
+  readonly ledger: { value: CandidateLedger };
+  portfolio: MissionPlannerState | null;
+  missionActiveId: string | null;
+  portfolioRefreshAction: number;
   readonly discoveryPrepass: DiscoveryPrepass | null;
   readonly targetInvariants: readonly Invariant[];
   readonly targetProbes: readonly ProbeTask[];
@@ -1110,12 +1301,12 @@ function finishReserveNotice(state: RunState): string {
   if (state.discoveryPrepass === null) {
     return "";
   }
-  const remaining = Math.max(0, state.ctx.maxSteps - state.actions.value);
-  if (remaining > FINISH_RESERVE_ACTIONS) {
+  const remainingSec = Math.ceil(state.exploreDeadline.remainingMs() / 1_000);
+  if (remainingSec > 30) {
     return "";
   }
   return (
-    `\n\nFINISH RESERVE ACTIVE: ${remaining} browser action(s) left. ` +
+    `\n\nTIME RESERVE ACTIVE: ~${Math.max(0, remainingSec)}s left. ` +
     "Call propose_finding for any observed bug and then finish instead of starting a new flow."
   );
 }
@@ -1340,13 +1531,15 @@ function detectorKindsFor(browser: BrowserCapability): string[] {
   if (detectors.httpErrors.length > 0) kinds.push("http_5xx");
   if ((detectors.http4xxErrors?.length ?? 0) > 0) kinds.push("http_4xx");
   if (detectors.requestFailures.length > 0) kinds.push("request_failure");
-  assert(kinds.length <= 5, "detector kind list must stay bounded");
+  if ((detectors.stuckLoading?.length ?? 0) > 0) kinds.push("stuck_loading");
+  assert(kinds.length <= 6, "detector kind list must stay bounded");
   return kinds;
 }
 
 function observationForSnapshot(
   state: RunState,
   snapshot: BrowserSnapshot,
+  stability?: string,
 ): SymbolObservation {
   assert(snapshot.url.length > 0, "observed snapshot needs URL");
   const symbols = { ...(snapshot.symbols ?? {}) };
@@ -1358,7 +1551,7 @@ function observationForSnapshot(
     stateId: state.graph.currentStateId,
     roleId: null,
     symbols,
-    layoutWarnings: [...(snapshot.layout ?? [])].slice(0, 24),
+    layoutWarnings: stability === "loading" ? [] : [...(snapshot.layout ?? [])].slice(0, 24),
     detectorKinds: detectorKindsFor(state.ctx.browser),
   };
   return observation;
@@ -1377,11 +1570,12 @@ function evaluatedProbeCount(state: RunState): number {
 function evaluateOnlineInvariants(
   state: RunState,
   snapshot: BrowserSnapshot | null,
+  stability?: string,
 ): readonly InvariantEvaluationResult[] {
   if (state.targetInvariants.length === 0) return [];
   const source = snapshot ?? state.lastSnapshot;
   if (source === null) return [];
-  state.observations.push(observationForSnapshot(state, source));
+  state.observations.push(observationForSnapshot(state, source, stability));
   if (state.observations.length > MAX_ONLINE_OBSERVATIONS) state.observations.shift();
   const evaluations = evaluateInvariants(state.targetInvariants, {
     observations: state.observations,
@@ -1472,6 +1666,95 @@ function stopAtActionLimit(state: RunState): string {
   return "Action limit reached. Session finished.";
 }
 
+interface PrimitiveResult {
+  readonly ok: boolean;
+  readonly message: string;
+}
+
+async function runBrowserPrimitive(
+  state: RunState,
+  name: (typeof BROWSER_TOOLS)[number],
+  input: unknown,
+): Promise<PrimitiveResult> {
+  assert(BROWSER_TOOLS.includes(name), "browser primitive must be declared");
+  assert(state.ctx.maxSteps >= 1, "browser tool needs a positive max steps");
+  if (state.ctx.signal.aborted) throw new SessionStoppedError();
+  if (state.finish !== null) return { ok: false, message: "Session already finished." };
+  await awaitHumanControl(state);
+  const planGate = discoveryPlanGate(state);
+  if (planGate !== null) return { ok: false, message: planGate };
+  if (state.exploreDeadline.expired()) {
+    state.deadlineReached.value = true;
+    return { ok: false, message: "Time budget reached. Finalizing recorded findings." };
+  }
+  if (state.actions.value >= state.ctx.maxSteps) {
+    return { ok: false, message: stopAtActionLimit(state) };
+  }
+  const args = isRecord(input) ? input : {};
+  const ignored = ignoredNavigation(state, name, args);
+  if (ignored !== null) {
+    state.ctx.onEvent("navigation_blocked", { url: ignored, reason: "ignored route" });
+    return {
+      ok: false,
+      message: `Navigation blocked: ${ignored} is listed in profile scope.ignoredRoutes.`,
+    };
+  }
+  const guardrail = destructiveGuardrailViolation(state, name, args);
+  if (guardrail !== null) {
+    state.ctx.onEvent("action_blocked", { guardrail, reason: "destructive guardrail" });
+    return { ok: false, message: `Action blocked by profile destructive guardrail: ${guardrail}.` };
+  }
+  const seq = state.actions.value + 1;
+  state.actions.value = seq;
+  const beforeState = state.graph.currentStateId;
+  const priorSnapshot = state.lastSnapshot;
+  const outcome = await state.ctx.browser.execute(
+    name,
+    args,
+    seq,
+    state.exploreDeadline,
+  );
+  emitStep(state.ctx, seq, name, args, outcome);
+  recordStateTransition(state, name, args, outcome);
+  updateBrowserProgress(state, name, beforeState, outcome);
+  const stateChanged = state.graph.currentStateId !== beforeState;
+  recordMissionTurn(state, outcome.ok && stateChanged);
+  recordScenario(
+    state,
+    "browser",
+    name,
+    scenarioArgs(priorSnapshot, name, args),
+    outcome.screenshot === null ? [] : [outcome.screenshot],
+    outcome.ok,
+  );
+  const onlineEvaluations = evaluateOnlineInvariants(
+    state, state.lastSnapshot, outcome.stability,
+  );
+  syncPortfolio(state, state.lastSnapshot, false);
+  saveCheckpoint(state);
+  const remainingSec = Math.ceil(state.exploreDeadline.remainingMs() / 1_000);
+  const used = `${state.actions.value}/${state.ctx.maxSteps}`;
+  const onlineNotice = renderOnlineEvaluationNotice(onlineEvaluations).join("\n");
+  const onlineText = onlineNotice.length === 0 ? "" : `\n\n${onlineNotice}`;
+  const stability = browserObservationStability(outcome);
+  const stabilityText = stability === "never_settled"
+    ? "\n\nSTABILITY: page never settled within the stability deadline; verify before reporting."
+    : stability === "loading"
+      ? "\n\nSTABILITY: page was still loading at observation time."
+      : "";
+  const tail = onlineText + stabilityText +
+    `\n\n[Budget: ${used} actions used; ~${remainingSec}s exploration time left. ` +
+    "Call finish when done or blocked.]" +
+    finishReserveNotice(state) + loopNotice(state);
+  assert(tail.length <= 3_600, "browser tool notices must stay bounded");
+  const body = truncate(
+    formatCompactObservation(outcome, state),
+    MAX_TOOL_OUTPUT_CHARS - tail.length,
+  );
+  assert(body.length + tail.length <= MAX_TOOL_OUTPUT_CHARS + 3, "browser output bounded");
+  return { ok: outcome.ok, message: `${body}${tail}` };
+}
+
 function createBrowserTool(
   state: RunState,
   name: (typeof BROWSER_TOOLS)[number],
@@ -1484,61 +1767,181 @@ function createBrowserTool(
     description,
     inputSchema,
     execute: async (input: unknown): Promise<string> => {
-      if (state.ctx.signal.aborted) {
-        throw new SessionStoppedError();
+      const result = await runBrowserPrimitive(state, name, input);
+      return result.message;
+    },
+  });
+}
+
+interface MacroFieldInput {
+  readonly ref: string;
+  readonly text: string;
+}
+
+const macroFieldSchema = z.object({
+  ref: z.string().min(1).max(16),
+  text: z.string().max(4_000),
+});
+
+const macroSchema = z.object({
+  name: z.enum([
+    "snapshot_and_settle",
+    "reload_and_observe",
+    "fill_form_and_submit",
+    "login_and_settle",
+    "filter_sort_paginate",
+    "create_and_verify",
+  ]),
+  fields: z.array(macroFieldSchema).max(MAX_MACRO_FIELDS).optional(),
+  submitRef: z.string().min(1).max(16).optional(),
+  usernameRef: z.string().min(1).max(16).optional(),
+  passwordRef: z.string().min(1).max(16).optional(),
+  username: z.string().max(500).optional(),
+  password: z.string().max(500).optional(),
+  searchRef: z.string().min(1).max(16).optional(),
+  searchText: z.string().max(1_000).optional(),
+  sortRef: z.string().min(1).max(16).optional(),
+  nextRef: z.string().min(1).max(16).optional(),
+}).strict();
+
+type MacroInput = z.infer<typeof macroSchema>;
+
+function fieldActions(fields: readonly MacroFieldInput[] | undefined): Array<{
+  readonly action: "type";
+  readonly args: Record<string, unknown>;
+}> {
+  const actions: Array<{ readonly action: "type"; readonly args: Record<string, unknown> }> = [];
+  for (const field of (fields ?? []).slice(0, MAX_MACRO_FIELDS)) {
+    actions.push({ action: "type", args: { ref: field.ref, text: field.text } });
+  }
+  return actions;
+}
+
+function expandMacro(input: MacroInput): Array<{
+  readonly action: (typeof BROWSER_TOOLS)[number];
+  readonly args: Record<string, unknown>;
+}> {
+  assert(input.name.length > 0, "macro needs name");
+  if (input.name === "snapshot_and_settle") {
+    return [{ action: "snapshot", args: {} }];
+  }
+  if (input.name === "reload_and_observe") {
+    return [{ action: "reload", args: {} }, { action: "snapshot", args: {} }];
+  }
+  if (input.name === "fill_form_and_submit" || input.name === "create_and_verify") {
+    assert(input.submitRef !== undefined, "form macro needs submitRef");
+    const actions: Array<{
+      readonly action: (typeof BROWSER_TOOLS)[number];
+      readonly args: Record<string, unknown>;
+    }> = fieldActions(input.fields).map((item) => ({ action: item.action, args: item.args }));
+    actions.push({ action: "click", args: { ref: input.submitRef } });
+    actions.push({ action: "snapshot", args: {} });
+    assert(actions.length <= MAX_MACRO_PRIMITIVES, "macro primitive count bounded");
+    return actions;
+  }
+  if (input.name === "login_and_settle") {
+    assert(
+      input.usernameRef !== undefined && input.passwordRef !== undefined &&
+        input.username !== undefined && input.password !== undefined &&
+        input.submitRef !== undefined,
+      "login macro needs usernameRef, passwordRef, credentials and submitRef",
+    );
+    return [
+      { action: "type", args: { ref: input.usernameRef, text: input.username } },
+      { action: "type", args: { ref: input.passwordRef, text: input.password } },
+      { action: "click", args: { ref: input.submitRef } },
+      { action: "snapshot", args: {} },
+    ];
+  }
+  assert(input.name === "filter_sort_paginate", "unknown macro name");
+  const actions: Array<{
+    readonly action: (typeof BROWSER_TOOLS)[number];
+    readonly args: Record<string, unknown>;
+  }> = [];
+  if (input.searchRef !== undefined && input.searchText !== undefined) {
+    actions.push({ action: "type", args: { ref: input.searchRef, text: input.searchText } });
+  }
+  if (input.sortRef !== undefined) {
+    actions.push({ action: "click", args: { ref: input.sortRef } });
+  }
+  if (input.nextRef !== undefined) {
+    actions.push({ action: "click", args: { ref: input.nextRef } });
+  }
+  actions.push({ action: "snapshot", args: {} });
+  assert(actions.length <= MAX_MACRO_PRIMITIVES, "filter macro primitive count bounded");
+  return actions;
+}
+
+function createMacroTool(state: RunState) {
+  assert(state !== null, "macro tool needs state");
+  return tool({
+    description:
+      "Execute a bounded deterministic macro (snapshot_and_settle, reload_and_observe, " +
+      "fill_form_and_submit, login_and_settle, filter_sort_paginate, create_and_verify). " +
+      "Primitives are recorded individually for replay; partial failures stop without retry.",
+    inputSchema: macroSchema,
+    execute: async (input: unknown): Promise<string> => {
+      if (state.ctx.signal.aborted) throw new SessionStoppedError();
+      if (state.finish !== null) return "Session already finished.";
+      const parsed = macroSchema.safeParse(input);
+      if (!parsed.success) return "Invalid macro arguments.";
+      let actions: ReturnType<typeof expandMacro>;
+      try {
+        actions = expandMacro(parsed.data);
+      } catch (error) {
+        return `Invalid macro: ${errorText(error)}`;
       }
-      if (state.finish !== null) {
-        return "Session already finished.";
+      const outputs: string[] = [];
+      for (const primitive of actions) {
+        if (state.finish !== null || state.exploreDeadline.expired()) break;
+        const result = await runBrowserPrimitive(state, primitive.action, primitive.args);
+        outputs.push(truncate(`${primitive.action}: ${result.message}`, 2_000));
+        if (!result.ok) {
+          outputs.push(`Macro stopped after failed ${primitive.action}; no automatic retry.`);
+          break;
+        }
       }
-      await awaitHumanControl(state);
-      const planGate = discoveryPlanGate(state);
-      if (planGate !== null) {
-        return planGate;
+      const combined = `Macro ${parsed.data.name} (${outputs.length}/${actions.length} steps):\n` +
+        outputs.join("\n");
+      return truncate(combined, MAX_TOOL_OUTPUT_CHARS);
+    },
+  });
+}
+
+function createCompleteMissionTool(state: RunState) {
+  const schema = z.object({
+    outcome: z.enum(["completed", "blocked", "no_yield", "skipped"]),
+    summary: z.string().min(1).max(500),
+    candidateIds: z.array(z.string().max(64)).max(32).optional(),
+  });
+  return tool({
+    description: "Complete or release the active exploration mission and receive the next mission.",
+    inputSchema: schema,
+    execute: async (input: unknown): Promise<string> => {
+      if (state.ctx.signal.aborted) throw new SessionStoppedError();
+      if (state.finish !== null) return "Session already finished.";
+      const parsed = schema.safeParse(input);
+      if (!parsed.success) return "Invalid mission completion arguments.";
+      if (state.portfolio === null || state.portfolio.activeMissionId === null) {
+        return "No active mission to complete.";
       }
-      if (state.actions.value >= state.ctx.maxSteps) {
-        return stopAtActionLimit(state);
-      }
-      const args = isRecord(input) ? input : {};
-      const ignored = ignoredNavigation(state, name, args);
-      if (ignored !== null) {
-        state.ctx.onEvent("navigation_blocked", { url: ignored, reason: "ignored route" });
-        return `Navigation blocked: ${ignored} is listed in profile scope.ignoredRoutes.`;
-      }
-      const guardrail = destructiveGuardrailViolation(state, name, args);
-      if (guardrail !== null) {
-        state.ctx.onEvent("action_blocked", { guardrail, reason: "destructive guardrail" });
-        return `Action blocked by profile destructive guardrail: ${guardrail}.`;
-      }
-      const seq = state.actions.value + 1;
-      state.actions.value = seq;
-      const beforeState = state.graph.currentStateId;
-      const priorSnapshot = state.lastSnapshot;
-      const outcome = await state.ctx.browser.execute(name, args, seq);
-      emitStep(state.ctx, seq, name, args, outcome);
-      recordStateTransition(state, name, args, outcome);
-      updateBrowserProgress(state, name, beforeState, outcome);
-      recordScenario(
-        state,
-        "browser",
-        name,
-        scenarioArgs(priorSnapshot, name, args),
-        outcome.screenshot === null ? [] : [outcome.screenshot],
-        outcome.ok,
-      );
-      const onlineEvaluations = evaluateOnlineInvariants(state, state.lastSnapshot);
+      const activeId = state.portfolio.activeMissionId;
+      const outcome = parsed.data.outcome as MissionOutcome;
+      state.portfolio = completeActiveMission(state.portfolio, outcome, {
+        candidateIds: parsed.data.candidateIds ?? [],
+        yieldScore: outcome === "completed" ? 1 : 0,
+        nowMs: Date.now(),
+      });
+      state.portfolio = selectNextMission(state.portfolio, Date.now());
+      state.ctx.onEvent("mission", {
+        completedMissionId: activeId,
+        outcome,
+        summary: parsed.data.summary,
+        activeMissionId: state.portfolio.activeMissionId,
+        coverage: portfolioCoverage(state.portfolio),
+      });
       saveCheckpoint(state);
-      const used = `${state.actions.value}/${state.ctx.maxSteps}`;
-      const onlineNotice = renderOnlineEvaluationNotice(onlineEvaluations).join("\n");
-      const onlineText = onlineNotice.length === 0 ? "" : `\n\n${onlineNotice}`;
-      const tail = onlineText +
-        `\n\n[Budget: ${used} actions used. Call finish when done or blocked.]` +
-        finishReserveNotice(state) + loopNotice(state);
-      assert(tail.length <= 3_600, "browser tool notices must stay bounded");
-      const body = truncate(
-        formatCompactObservation(outcome, state),
-        MAX_TOOL_OUTPUT_CHARS - tail.length,
-      );
-      return `${body}${tail}`;
+      return missionPromptLines(state.portfolio).join("\n");
     },
   });
 }
@@ -1618,6 +2021,10 @@ function createShellTool(state: RunState) {
       if (planGate !== null) {
         return planGate;
       }
+      if (state.exploreDeadline.expired()) {
+        state.deadlineReached.value = true;
+        return "Time budget reached. Finalizing recorded findings.";
+      }
       if (state.ctx.shell === null) {
         return "Shell is not available for this target.";
       }
@@ -1634,7 +2041,12 @@ function createShellTool(state: RunState) {
         return "Shell time limit reached. Continue with browser verification.";
       }
       const requested = parsed.data.timeoutMs ?? SHELL_TIMEOUT_DEFAULT_MS;
-      const effectiveTimeout = Math.max(1_000, Math.min(requested, remainingMs));
+      const deadlineSlice = state.exploreDeadline.sliceMs(requested, 1_000);
+      if (deadlineSlice <= 0) {
+        state.deadlineReached.value = true;
+        return "Time budget reached. Finalizing recorded findings.";
+      }
+      const effectiveTimeout = Math.max(1_000, Math.min(requested, remainingMs, deadlineSlice));
       const args: Record<string, unknown> = {
         command: parsed.data.command,
         timeoutMs: effectiveTimeout,
@@ -1645,7 +2057,9 @@ function createShellTool(state: RunState) {
       const seq = state.shellCalls.value + 1;
       state.shellCalls.value = seq;
       saveCheckpoint(state);
-      const observation = await state.ctx.shell.execute("exec", args, seq);
+      const observation = await state.ctx.shell.execute(
+        "exec", args, seq, state.exploreDeadline, state.ctx.signal,
+      );
       state.shellMs.value = Math.min(
         SHELL_TOTAL_MS_MAX,
         state.shellMs.value + Math.max(0, Math.round(observation.durationMs)),
@@ -1774,6 +2188,76 @@ function createSubmitPlanTool(state: RunState) {
   });
 }
 
+function boundedDedupeKey(prefix: string, raw: string, maxChars = 400): string {
+  assert(prefix.length > 0 && raw.length >= 0, "dedupe key inputs required");
+  if (raw.length <= maxChars) return `${prefix}${raw}`;
+  const digest = createHash("sha256").update(raw).digest("hex");
+  const key = `${prefix}sha256:${digest}`;
+  assert(key.length <= 500, "dedupe key must stay bounded");
+  return key;
+}
+
+function scenarioEvidencePaths(steps: readonly ScenarioStep[]): string[] {
+  const paths: string[] = [];
+  for (let index = steps.length - 1; index >= 0 && paths.length < 32; index -= 1) {
+    const step = steps[index];
+    if (step === undefined) continue;
+    for (const evidence of step.evidence) {
+      if (paths.length >= 32) break;
+      if (evidence.length > 0 && !paths.includes(evidence)) paths.push(evidence);
+    }
+  }
+  return paths;
+}
+
+function recordAgentRejectedCandidate(
+  state: RunState,
+  input: { readonly title: string; readonly severity: "blocker" | "major" | "minor" | "note";
+    readonly expected: string; readonly actual: string; readonly oracle: OracleSpec;
+    readonly invariantId?: string },
+  reason: string,
+): void {
+  const rejectedCount = state.ledger.value.events.filter((event) =>
+    event.type === "rejected"
+  ).length;
+  const id = `cand-rej-${String(rejectedCount + 1).padStart(3, "0")}`;
+  let ledger = proposeCandidate(state.ledger.value, {
+    id,
+    area: input.invariantId ?? "exploration",
+    title: input.title,
+    severity: input.severity,
+    expected: input.expected.length > 0 ? input.expected : "(unspecified expected)",
+    actual: input.actual.length > 0 ? input.actual : "(unspecified actual)",
+    invariantId: input.invariantId ?? null,
+    oracleKind: input.oracle.kind,
+    oracleSignature: JSON.stringify(input.oracle),
+    replayAnchor: {
+      checkpointHash: scenarioTraceHash(state.scenario.steps),
+      startStep: 0,
+      endStep: scenarioStepSeq(state.scenario),
+    },
+    evidencePaths: scenarioEvidencePaths(state.scenario.steps),
+    dedupeKey: `rejected:${id}`,
+    createdAtMs: Date.now(),
+  }).ledger;
+  ledger = rejectCandidate(ledger, id, reason, Date.now());
+  state.ledger.value = ledger;
+  recordMissionTurn(state, true);
+  saveCheckpoint(state);
+}
+
+function deriveLedgerCandidate(
+  ledger: CandidateLedger,
+  id: string,
+) {
+  for (const event of ledger.events) {
+    if (event.type === "proposed" && event.candidate.id === id) {
+      return event.candidate;
+    }
+  }
+  return null;
+}
+
 function normalizeCandidateTitle(value: string): string {
   assert(value.length <= 200, "candidate title bounded before normalization");
   return value.trim().toLowerCase().replace(/\s+/g, " ");
@@ -1811,6 +2295,10 @@ function createProposeFindingTool(state: RunState) {
         return "Session already finished.";
       }
       await awaitHumanControl(state);
+      if (state.exploreDeadline.expired()) {
+        state.deadlineReached.value = true;
+        return "Time budget reached. Finalizing recorded findings.";
+      }
       const parsed = candidateSchema.safeParse(input);
       if (!parsed.success) {
         return "Invalid finding candidate. Provide title, severity, expected, actual and oracle.";
@@ -1821,15 +2309,47 @@ function createProposeFindingTool(state: RunState) {
       const duplicate = duplicateCandidate(state, parsed.data);
       if (duplicate !== null) {
         const reason = `duplicate of ${duplicate.id}`;
+        const existingLedger = deriveLedgerCandidate(state.ledger.value, duplicate.id);
+        const dedupeKey = existingLedger?.dedupeKey ?? `candidate:${duplicate.id}`;
+        const recorded = proposeCandidate(state.ledger.value, {
+          id: duplicate.id,
+          area: duplicate.invariantId ?? "exploration",
+          title: duplicate.title,
+          severity: duplicate.severity,
+          expected: duplicate.expected.length > 0 ? duplicate.expected : "(unspecified expected)",
+          actual: duplicate.actual.length > 0 ? duplicate.actual : "(unspecified actual)",
+          invariantId: duplicate.invariantId ?? null,
+          oracleKind: duplicate.oracle.kind,
+          oracleSignature: JSON.stringify(duplicate.oracle),
+          replayAnchor: {
+            checkpointHash: scenarioTraceHash(state.scenario.steps),
+            startStep: duplicate.replayStart ?? 0,
+            endStep: duplicate.replayEnd ?? duplicate.stepCount,
+          },
+          evidencePaths: [],
+          dedupeKey,
+          createdAtMs: Date.now(),
+        });
+        state.ledger.value = recorded.ledger;
         state.ctx.onEvent("finding_candidate_rejected", {
           title: parsed.data.title,
           oracle: parsed.data.oracle,
           reason,
         });
-        return `Candidate not recorded: ${reason}. Continue testing other behavior.`;
+        state.ctx.onEvent("finding_candidate_duplicate", {
+          candidateId: duplicate.id,
+          occurrences: recorded.candidate.occurrenceCount,
+        });
+        recordMissionTurn(state, true);
+        saveCheckpoint(state);
+        return (
+          `Candidate duplicate of ${duplicate.id} recorded as occurrence ` +
+          `${recorded.candidate.occurrenceCount}. Continue testing other behavior.`
+        );
       }
       const rejection = await immediateOracleRejection(state, parsed.data.oracle);
       if (rejection !== null) {
+        recordAgentRejectedCandidate(state, parsed.data, rejection);
         state.ctx.onEvent("finding_candidate_rejected", {
           title: parsed.data.title,
           oracle: parsed.data.oracle,
@@ -1841,13 +2361,81 @@ function createProposeFindingTool(state: RunState) {
           "actually observed, or take the missing action, then call propose_finding again."
         );
       }
+      const stepCount = scenarioStepSeq(state.scenario);
+      const compressed = compressScenarioSteps(state.scenario.steps);
+      const replaySteps = compressed.slice(0, CANDIDATE_REPLAY_STEPS_MAX);
+      const replayOverflow = state.scenario.overflow ||
+        compressed.length > CANDIDATE_REPLAY_STEPS_MAX;
+      const traceHash = scenarioTraceHash(replaySteps);
       const candidate = makeCandidateInput(
         state.candidates.length + 1,
-        parsed.data,
-        scenarioStepSeq(state.scenario),
+        {
+          ...parsed.data,
+          replayStart: 0,
+          replayEnd: stepCount,
+          traceHash,
+          stateHash: state.graph.currentStateId ?? "root",
+          scenarioOverflow: replayOverflow,
+          replaySteps,
+        },
+        stepCount,
       );
+      const grouping = state.ctx.invariantProfile?.reviewPolicy.duplicateGrouping ?? "oracle";
+      const oracleSignature = JSON.stringify(candidate.oracle);
+      const dedupeKey = grouping === "title"
+        ? boundedDedupeKey("title:", normalizeCandidateTitle(candidate.title))
+        : grouping === "root-cause"
+          ? boundedDedupeKey(
+            "root:", `${normalizeCandidateTitle(candidate.title)}|${oracleSignature}`,
+          )
+          : boundedDedupeKey("oracle:", oracleSignature);
+      const proposed = proposeCandidate(state.ledger.value, {
+        id: candidate.id,
+        area: candidate.invariantId ?? "exploration",
+        title: candidate.title,
+        severity: candidate.severity,
+        expected: candidate.expected.length > 0 ? candidate.expected : "(unspecified expected)",
+        actual: candidate.actual.length > 0 ? candidate.actual : "(unspecified actual)",
+        invariantId: candidate.invariantId ?? null,
+        oracleKind: candidate.oracle.kind,
+        oracleSignature: JSON.stringify(candidate.oracle),
+        replayAnchor: { checkpointHash: traceHash, startStep: 0, endStep: stepCount },
+        evidencePaths: scenarioEvidencePaths(state.scenario.steps),
+        dedupeKey,
+        createdAtMs: Date.now(),
+      });
+      if (proposed.duplicate) {
+        state.ledger.value = proposed.ledger;
+        state.ctx.onEvent("finding_candidate_duplicate", {
+          candidateId: proposed.candidate.id,
+          occurrences: proposed.candidate.occurrenceCount,
+        });
+        recordMissionTurn(state, true);
+        saveCheckpoint(state);
+        return (
+          `Candidate duplicate of ${proposed.candidate.id} recorded as occurrence ` +
+          `${proposed.candidate.occurrenceCount}.`
+        );
+      }
+      state.ledger.value = proposed.ledger;
       state.candidates.push(candidate);
+      const reanchored = reanchorExploreDeadline(
+        state.schedule,
+        state.candidates.length,
+        state.ctx.verificationAttemptCostMs ?? 30_000,
+      );
+      state.exploreDeadline = createDeadlineView(
+        { nowMs: () => Date.now() },
+        reanchored.exploreDeadlineAtMs,
+      );
+      state.rescheduleDeadline?.();
+      state.ctx.onEvent("time_reserve_updated", {
+        pendingCandidates: state.candidates.length,
+        verifyReserveMs: reanchored.verifyReserveMs,
+        exploreDeadlineAtMs: reanchored.exploreDeadlineAtMs,
+      });
       state.ctx.onEvent("finding_candidate", { candidate });
+      recordMissionTurn(state, true);
       saveCheckpoint(state);
       return (
         `Candidate ${candidate.id} recorded. It is not confirmed until the referee reproduces ` +
@@ -1875,6 +2463,7 @@ function createFinishTool(state: RunState) {
         : result;
       state.finish = cleaned;
       state.ctx.onEvent("finish", { ...cleaned, findings: cleaned.findings });
+      saveCheckpoint(state);
       return "Session finished";
     },
   });
@@ -1891,6 +2480,10 @@ function createReadFileTool(state: RunState) {
       }
       if (state.finish !== null) {
         return "Session already finished.";
+      }
+      if (state.exploreDeadline.expired()) {
+        state.deadlineReached.value = true;
+        return "Time budget reached. Finalizing recorded findings.";
       }
       const parsed = readFileSchema.safeParse(input);
       if (!parsed.success) {
@@ -2001,6 +2594,8 @@ function createTools(state: RunState): ToolSet {
   assert(state.ctx.maxSteps >= 1, "tool creation needs a positive budget");
   const baseTools = {
     ...createBrowserActionTools(state),
+    macro: createMacroTool(state),
+    complete_mission: createCompleteMissionTool(state),
     propose_finding: createProposeFindingTool(state),
     finish: createFinishTool(state),
     ...(sourceReadsEnabled(state.ctx) ? { read_file: createReadFileTool(state) } : {}),
@@ -2021,6 +2616,142 @@ function createTools(state: RunState): ToolSet {
   };
 }
 
+function resolveSessionSchedule(
+  ctx: AgentContext,
+  checkpoint: AgentCheckpoint | null,
+  nowMs: number,
+): SessionSchedule {
+  assert(Number.isFinite(nowMs) && nowMs > 0, "agent schedule needs current time");
+  if (ctx.schedule !== undefined) {
+    assert(ctx.schedule.deadlineAtMs > ctx.schedule.startedAtMs, "agent schedule must be ordered");
+    return ctx.schedule;
+  }
+  const configured = ctx.timeBudgetMs ??
+    checkpoint?.timeBudgetMs ?? DEFAULT_SESSION_TIME_BUDGET_MS;
+  assert(
+    Number.isInteger(configured) &&
+      configured >= MIN_SESSION_TIME_BUDGET_MS &&
+      configured <= MAX_SESSION_TIME_BUDGET_MS,
+    "agent time budget out of range",
+  );
+  let totalMs = configured;
+  if (checkpoint?.deadlineAtMs !== null && checkpoint?.deadlineAtMs !== undefined) {
+    const paused = process.env["REPLAY_PAUSE_SESSION_CLOCK"] === "1";
+    if (paused) {
+      totalMs = Math.max(
+        MIN_SESSION_TIME_BUDGET_MS,
+        Math.min(configured, checkpoint.remainingMs ?? configured),
+      );
+    } else {
+      const remaining = Math.floor(checkpoint.deadlineAtMs - nowMs);
+      if (remaining <= 0) {
+        return buildSessionSchedule({
+          startedAtMs: nowMs - configured,
+          totalMs: configured,
+        });
+      }
+      totalMs = Math.min(configured, Math.max(MIN_SESSION_TIME_BUDGET_MS, remaining));
+    }
+  }
+  return buildSessionSchedule({ startedAtMs: nowMs, totalMs });
+}
+
+function portfolioFor(
+  ctx: AgentContext,
+  snapshot: BrowserSnapshot,
+  routeHistory: readonly string[],
+  nowMs: number,
+  existing: MissionPlannerState | null,
+): MissionPlannerState {
+  const profile = ctx.invariantProfile ?? defaultInvariantProfile();
+  const discovery = discoverCapabilities({
+    snapshot,
+    model: ctx.targetModel,
+    networkPaths: ctx.browser.networkPaths?.() ?? [],
+    routes: routeHistory,
+    roles: profile.roles.map((role) => role.id),
+    profile,
+    hasShell: ctx.shell !== null,
+    requiredClaims: ctx.requiredClaims ?? [],
+  });
+  const options = {
+    requiredClaims: ctx.requiredClaims ?? [],
+    regressionCount: ctx.regressionCount ?? 0,
+    nowMs,
+  };
+  const next = existing === null
+    ? buildMissionPortfolio(discovery, options)
+    : updateDiscovery(existing, discovery, options);
+  return selectNextMission(next, nowMs);
+}
+
+function snapshotRoute(snapshot: BrowserSnapshot): string | null {
+  assert(snapshot.url.length > 0, "snapshot route needs URL");
+  try {
+    const parsed = new URL(snapshot.url);
+    return `${parsed.pathname}${parsed.search}`.slice(0, 300);
+  } catch {
+    return null;
+  }
+}
+
+function syncPortfolio(
+  state: RunState,
+  snapshot: BrowserSnapshot | null,
+  force: boolean,
+): void {
+  if (snapshot === null) return;
+  assert(snapshot.url.length > 0, "portfolio sync needs snapshot URL");
+  const nowMs = Date.now();
+  const route = snapshotRoute(snapshot);
+  const knownRoute = route !== null && state.portfolio !== null &&
+    state.portfolio.discovery.routes.includes(route);
+  const elapsedActions = state.actions.value - state.portfolioRefreshAction;
+  if (!force && knownRoute && elapsedActions < PORTFOLIO_REFRESH_ACTIONS) {
+    return;
+  }
+  const routes = [
+    ...(state.portfolio?.discovery.routes ?? []),
+    ...(route === null ? [] : [route]),
+  ];
+  const priorActive = state.portfolio?.activeMissionId ?? null;
+  state.portfolio = portfolioFor(state.ctx, snapshot, routes, nowMs, state.portfolio);
+  state.portfolioRefreshAction = state.actions.value;
+  if (state.portfolio.activeMissionId !== priorActive) {
+    state.ctx.onEvent("mission", {
+      activeMissionId: state.portfolio.activeMissionId,
+      coverage: portfolioCoverage(state.portfolio),
+      prompt: missionPromptLines(state.portfolio),
+    });
+  }
+  saveCheckpoint(state);
+}
+
+function recordMissionTurn(state: RunState, yielded: boolean): void {
+  if (state.portfolio === null) return;
+  const nowMs = Date.now();
+  const priorActive = state.portfolio.activeMissionId;
+  state.portfolio = recordPlannerTurn(state.portfolio, yielded, nowMs);
+  state.portfolio = selectNextMission(state.portfolio, nowMs);
+  if (state.portfolio.activeMissionId !== priorActive) {
+    state.ctx.onEvent("mission", {
+      activeMissionId: state.portfolio.activeMissionId,
+      coverage: portfolioCoverage(state.portfolio),
+      prompt: missionPromptLines(state.portfolio),
+    });
+  }
+}
+
+function scenarioTraceHash(steps: readonly ScenarioStep[]): string {
+  assert(Array.isArray(steps), "trace hash needs scenario steps");
+  return createHash("sha256").update(JSON.stringify(steps)).digest("hex").slice(0, 32);
+}
+
+function browserObservationStability(outcome: BrowserObservation): string {
+  assert(outcome.summary.length > 0, "browser observation needs summary");
+  return outcome.stability ?? "settled";
+}
+
 function saveCheckpoint(state: RunState): void {
   assert(state.messages.length > 0, "checkpoint needs messages");
   assert(state.actions.value >= 0, "checkpoint actions must be non-negative");
@@ -2036,8 +2767,10 @@ function saveCheckpoint(state: RunState): void {
     state.messages.splice(0, state.messages.length, ...compacted);
   }
   const stateGraph = state.graph.toSnapshot();
+  assert(state.schedule.deadlineAtMs > state.schedule.startedAtMs, "checkpoint schedule valid");
+  assert(state.ledger.value.version === 1, "checkpoint ledger version valid");
   const checkpoint = boundCheckpoint({
-    version: 1,
+    version: 2,
     messages: state.messages,
     actions: state.actions.value,
     sourceReads: state.sourceReads.value,
@@ -2051,6 +2784,11 @@ function saveCheckpoint(state: RunState): void {
     finish: state.finish,
     discoveryPlan: state.discoveryPlan,
     stuckCount: state.stuckCount,
+    ledger: state.ledger.value,
+    portfolio: state.portfolio,
+    deadlineAtMs: state.schedule.deadlineAtMs,
+    remainingMs: Math.max(0, state.schedule.deadlineAtMs - Date.now()),
+    timeBudgetMs: state.schedule.totalMs,
   });
   state.ctx.state.save(checkpoint);
 }
@@ -2091,6 +2829,14 @@ export function agentStepLimit(maxSteps: number): number {
   return limit;
 }
 
+function tokenBudgetExceeded(state: RunState): boolean {
+  const maxTokens = state.ctx.maxTokens ?? MAX_MODEL_TOKENS_SAFETY;
+  const maxCost = state.ctx.maxCostUsd ?? MAX_MODEL_COST_USD_SAFETY;
+  assert(Number.isInteger(maxTokens) && maxTokens >= 1, "maxTokens must be positive");
+  assert(Number.isFinite(maxCost) && maxCost > 0, "maxCostUsd must be positive");
+  return state.tokenUsage.totalTokens >= maxTokens || state.tokenUsage.costUsd >= maxCost;
+}
+
 async function runModelTurn(
   ctx: AgentContext,
   state: RunState,
@@ -2102,10 +2848,27 @@ async function runModelTurn(
 ): Promise<string> {
   assert(messages.length > 0, "agent turn messages must not be empty");
   let turnText = "";
-  const result = await generateText({
+  const turnLimitMs = Math.max(1, Math.min(modelTurnTimeoutMs(), state.exploreDeadline.remainingMs()));
+  let turnTimer: ReturnType<typeof setTimeout> | null = null;
+  let rejectTurn: ((error: Error) => void) | null = null;
+  const armTurnTimer = (): void => {
+    if (turnTimer !== null) clearTimeout(turnTimer);
+    turnTimer = setTimeout(() => {
+      ctx.onEvent("model_turn_timeout", { limitMs: turnLimitMs });
+      controller.abort();
+      rejectTurn?.(new ModelTurnTimeoutError(`model turn timed out after ${turnLimitMs} ms`));
+    }, turnLimitMs);
+  };
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTurn = reject;
+    armTurnTimer();
+  });
+  const result = await Promise.race([generateText({
     model,
     system: systemPrompt(
       ctx.maxSteps,
+      state.exploreDeadline.remainingMs(),
+      state.portfolio,
       visibleSource(ctx) !== null,
       ctx.shell !== null,
       ctx.shellServices ?? [],
@@ -2124,17 +2887,29 @@ async function runModelTurn(
     }),
     stopWhen: [
       stepCountIs(agentStepLimit(ctx.maxSteps)),
-      () => state.finish !== null,
+      () => state.finish !== null || state.deadlineReached.value ||
+        state.tokenBudgetExhausted.value,
     ],
     onStepFinish: (step) => {
       if (step.text.trim().length > 0) {
         turnText = truncate(step.text, MAX_CONTENT_CHARS);
         ctx.onEvent("assistant", { text: turnText });
       }
-      ctx.onEvent("usage", usageFromStep(usage, step));
+      const usageSnapshot = usageFromStep(usage, step);
+      state.tokenUsage.inputTokens = usageSnapshot.inputTokens;
+      state.tokenUsage.outputTokens = usageSnapshot.outputTokens;
+      state.tokenUsage.totalTokens = usageSnapshot.totalTokens;
+      state.tokenUsage.costUsd = usageSnapshot.costUsd ?? state.tokenUsage.costUsd;
+      ctx.onEvent("usage", usageSnapshot);
+      if (tokenBudgetExceeded(state)) {
+        state.tokenBudgetExhausted.value = true;
+      }
+      armTurnTimer();
       appendStep(state.messages, step);
       saveCheckpoint(state);
     },
+  }), timeoutPromise]).finally(() => {
+    if (turnTimer !== null) clearTimeout(turnTimer);
   });
   assert(result !== null, "model generation must return a result");
   return result.text || turnText;
@@ -2164,7 +2939,9 @@ async function generateWithAgent(
     if (controller.signal.aborted) {
       break;
     }
-    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps ||
+      state.deadlineReached.value || state.tokenBudgetExhausted.value ||
+      state.exploreDeadline.expired()) {
       break;
     }
     const turnMessages = turn === 0
@@ -2182,7 +2959,9 @@ async function generateWithAgent(
     if (text.trim().length > 0) {
       finalText = truncate(text, MAX_CONTENT_CHARS);
     }
-    if (state.finish !== null || state.actions.value >= ctx.maxSteps) {
+    if (state.finish !== null || state.actions.value >= ctx.maxSteps ||
+      state.deadlineReached.value || state.tokenBudgetExhausted.value ||
+      state.exploreDeadline.expired()) {
       break;
     }
     if (turn + 1 < MAX_AGENT_TURNS) {
@@ -2219,7 +2998,51 @@ function assembleAgentResult(state: RunState, finish: AgentFinish): AgentResult 
     })),
     invariantEvaluations: [...state.onlineEvaluations.values()]
       .sort((left, right) => left.invariantId.localeCompare(right.invariantId)),
+    ledger: state.ledger.value,
+    portfolio: state.portfolio,
+    deadlineReached: state.deadlineReached.value,
+    tokenBudgetExhausted: state.tokenBudgetExhausted.value,
   };
+}
+
+function deadlineFinish(state: RunState, reason: string): AgentResult {
+  assert(reason.length > 0, "deadline finish needs a reason");
+  state.deadlineReached.value = true;
+  state.budgetExhausted.value = true;
+  state.ledger.value = flushLedgerForDeadline(state.ledger.value, reason, Date.now());
+  const summary = truncate(
+    `Time budget reached before finish: ${reason}. ` +
+      `Recorded ${state.candidates.length} candidate finding(s) are preserved for verification.`,
+    MAX_SUMMARY_CHARS,
+  );
+  state.ctx.onEvent("deadline_reached", {
+    reason,
+    actions: state.actions.value,
+    candidates: state.candidates.length,
+  });
+  saveCheckpoint(state);
+  return assembleAgentResult(state, { verdict: "inconclusive", summary, findings: [] });
+}
+
+function tokenBudgetFinish(state: RunState): AgentResult {
+  state.tokenBudgetExhausted.value = true;
+  state.budgetExhausted.value = true;
+  state.ledger.value = flushLedgerForDeadline(
+    state.ledger.value,
+    "token or cost safety budget exhausted",
+    Date.now(),
+  );
+  const summary = truncate(
+    "Token or cost safety budget exhausted before finish; candidate findings are preserved.",
+    MAX_SUMMARY_CHARS,
+  );
+  state.ctx.onEvent("token_budget_exhausted", {
+    inputTokens: state.tokenUsage.inputTokens,
+    outputTokens: state.tokenUsage.outputTokens,
+    costUsd: state.tokenUsage.costUsd,
+  });
+  saveCheckpoint(state);
+  return assembleAgentResult(state, { verdict: "inconclusive", summary, findings: [] });
 }
 
 function resumedAgentResult(
@@ -2249,6 +3072,10 @@ function resumedAgentResult(
     discoveryPlan: checkpoint.discoveryPlan,
     observations: [],
     invariantEvaluations: [],
+    ledger: checkpoint.ledger,
+    portfolio: checkpoint.portfolio,
+    deadlineReached: false,
+    tokenBudgetExhausted: false,
   };
 }
 
@@ -2273,6 +3100,17 @@ function buildRunState(
     }
   }
   assert(graph.currentStateId !== null, "run state graph needs a current state");
+  const nowMs = Date.now();
+  const schedule = resolveSessionSchedule(ctx, checkpoint, nowMs);
+  const initialReserve = reanchorExploreDeadline(
+    schedule,
+    checkpoint?.candidates.length ?? 0,
+    ctx.verificationAttemptCostMs ?? 30_000,
+  );
+  const exploreDeadline = createDeadlineView({ nowMs: () => Date.now() },
+    initialReserve.exploreDeadlineAtMs);
+  const initialPortfolio = checkpoint?.portfolio ??
+    portfolioFor(ctx, ctx.initialSnapshot, [], nowMs, null);
   const runState: RunState = {
     actions: { value: checkpoint?.actions ?? 0 },
     sourceReads: { value: checkpoint?.sourceReads ?? 0 },
@@ -2288,6 +3126,16 @@ function buildRunState(
     finish: null,
     messages,
     ctx,
+    schedule,
+    exploreDeadline,
+    rescheduleDeadline: null,
+    deadlineReached: { value: false },
+    tokenBudgetExhausted: { value: false },
+    tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+    ledger: { value: checkpoint?.ledger ?? createCandidateLedger() },
+    portfolio: initialPortfolio,
+    missionActiveId: initialPortfolio?.activeMissionId ?? null,
+    portfolioRefreshAction: checkpoint?.actions ?? 0,
     discoveryPrepass,
     targetInvariants: ctx.targetInvariants ?? discoveryPrepass?.invariants ?? [],
     targetProbes: ctx.targetProbes ?? [],
@@ -2310,6 +3158,9 @@ function buildRunState(
   assert(runState.scenario.steps.length <= SCENARIO_STEPS_MAX, "resumed scenario bounded");
   assert(runState.candidates.length <= MAX_CANDIDATE_FINDINGS, "resumed candidates bounded");
   assert(runState.stuckCount >= 0 && runState.stuckCount <= 60, "resumed stuck bounded");
+  assert(runState.schedule.deadlineAtMs > 0, "run state schedule deadline valid");
+  assert(runState.exploreDeadline.deadlineAtMs > 0, "run state explore deadline valid");
+  assert(runState.ledger.value.version === 1, "run state ledger version valid");
   return runState;
 }
 
@@ -2355,6 +3206,10 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   const messages = initialMessages(checkpoint, ctx, discoveryPrepass);
   const runState = buildRunState(checkpoint, messages, ctx, discoveryPrepass);
   evaluateOnlineInvariants(runState, runState.lastSnapshot);
+  syncPortfolio(runState, runState.lastSnapshot, true);
+  if (runState.exploreDeadline.expired()) {
+    return deadlineFinish(runState, "exploration time budget expired before start");
+  }
   const tools = createTools(runState);
   const model = ctx.languageModel ?? createLanguageModel(ctx.model, ctx.sessionId);
   const controller = new AbortController();
@@ -2364,12 +3219,27 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
   } else {
     ctx.signal.addEventListener("abort", onAbort, { once: true });
   }
-  const timeout = runTimeoutMs();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const armTimer = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    const remaining = runState.exploreDeadline.remainingMs();
+    timer = setTimeout(() => {
+      if (!runState.tokenBudgetExhausted.value) runState.deadlineReached.value = true;
+      controller.abort();
+    }, Math.max(1, remaining));
+  };
+  runState.rescheduleDeadline = armTimer;
+  armTimer();
   try {
     const text = await generateWithAgent(ctx, runState, tools, model, controller, messages);
     if (runState.finish !== null) {
       return assembleAgentResult(runState, runState.finish);
+    }
+    if (runState.tokenBudgetExhausted.value) {
+      return tokenBudgetFinish(runState);
+    }
+    if (runState.deadlineReached.value || runState.exploreDeadline.expired()) {
+      return deadlineFinish(runState, "exploration time budget reached");
     }
     const summary = truncate(
       text.trim() || "Agent returned no final message.",
@@ -2381,15 +3251,23 @@ export async function runAgent(ctx: AgentContext): Promise<AgentResult> {
     if (ctx.signal.aborted) {
       throw new SessionStoppedError();
     }
-    if (controller.signal.aborted) {
-      throw new Error(`agent timed out after ${timeout} ms`);
+    if (runState.tokenBudgetExhausted.value) {
+      return tokenBudgetFinish(runState);
+    }
+    if (error instanceof ModelTurnTimeoutError) {
+      return deadlineFinish(runState, "model turn timeout");
+    }
+    if (runState.deadlineReached.value || runState.exploreDeadline.expired() ||
+      controller.signal.aborted) {
+      return deadlineFinish(runState, "exploration time budget reached");
     }
     if (error instanceof SessionStoppedError) {
       throw error;
     }
     throw new Error(errorText(error));
   } finally {
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
+    runState.rescheduleDeadline = null;
     ctx.signal.removeEventListener("abort", onAbort);
     assert(controller.signal.aborted || !ctx.signal.aborted, "abort state must be consistent");
   }

@@ -26,7 +26,7 @@ const MAX_SESSIONS_LISTED = 100;
 const EVENTS_FILE = "events.jsonl";
 const META_FILE = "session.json";
 const AGENT_STATE_FILE = "agent-state.json";
-const MAX_AGENT_STATE_CHARS = 1_500_000;
+const MAX_AGENT_STATE_CHARS = 4_500_000;
 
 export function repoRoot(): string {
   const root = packageRoot();
@@ -97,6 +97,37 @@ export class SessionStore {
     writeFileSync(tmp, `${serialized}\n`);
     renameSync(tmp, file);
     assert(existsSync(file), "agent state file must exist after write");
+  }
+
+  ledgerFile(id: string): string {
+    return join(this.sessionDir(id), "ledger.jsonl");
+  }
+
+  writeLedger(id: string, events: readonly unknown[]): void {
+    assert(SESSION_ID_PATTERN.test(id), "ledger write needs a valid session id");
+    assert(Array.isArray(events), "ledger events must be an array");
+    assert(events.length <= 4_000, "ledger event count must stay bounded");
+    const lines = events.map((event) => JSON.stringify(event));
+    for (const line of lines) {
+      assert(line.length > 0 && line.length <= 512_000, "ledger line must stay bounded");
+    }
+    const file = this.ledgerFile(id);
+    mkdirSync(this.sessionDir(id), { recursive: true });
+    if (!existsSync(file)) {
+      writeFileSync(file, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+    } else {
+      const existing = readFileSync(file, "utf8");
+      assert(existing.length <= 8_000_000, "existing ledger jsonl must stay bounded");
+      const existingCount = existing.split("\n").filter((line) => line.trim().length > 0).length;
+      if (existingCount > lines.length) {
+        const tmp = `${file}.tmp`;
+        writeFileSync(tmp, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+        renameSync(tmp, file);
+      } else if (existingCount < lines.length) {
+        appendFileSync(file, `${lines.slice(existingCount).join("\n")}\n`);
+      }
+    }
+    assert(existsSync(file), "ledger jsonl must exist after write");
   }
 
   readAgentState(id: string): unknown {

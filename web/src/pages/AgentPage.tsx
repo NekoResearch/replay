@@ -281,6 +281,13 @@ function VerificationOptionsFields({ form }: { readonly form: RunFormState }) {
         options={DIRECTION_SELECT_OPTIONS}
         value={form.directions}
       />
+      <LabeledInput
+        id="run-time-budget"
+        label="Time budget (seconds)"
+        onChange={form.setTimeBudgetSeconds}
+        placeholder="900"
+        value={form.timeBudgetSeconds}
+      />
       <OptionsSelect
         id="run-arms"
         label="Discovery arms"
@@ -347,6 +354,8 @@ interface RunFormState {
   readonly setVerificationKind: (value: "explore" | "bootstrap" | "commit" | "pr") => void;
   readonly directions: string;
   readonly setDirections: (value: string) => void;
+  readonly timeBudgetSeconds: string;
+  readonly setTimeBudgetSeconds: (value: string) => void;
   readonly discoveryArms: string;
   readonly setDiscoveryArms: (value: string) => void;
   readonly browserEngine: string;
@@ -503,6 +512,7 @@ function useRunForm(
     "explore" | "bootstrap" | "commit" | "pr"
   >("explore");
   const [directions, setDirections] = useState("auto");
+  const [timeBudgetSeconds, setTimeBudgetSeconds] = useState("900");
   const [discoveryArms, setDiscoveryArms] = useState("auto");
   const [browserEngine, setBrowserEngine] = useState("chromium");
   const [shellChoice, setShellChoice] = useState("default");
@@ -526,6 +536,7 @@ function useRunForm(
       targetId: selectedTargetId,
       model,
       directions: directions === "auto" ? "auto" : Number(directions),
+      timeBudgetMs: Number(timeBudgetSeconds) * 1_000,
       recording: fast ? "fast" : "full",
       targetRoot: targetRoot.trim() || null,
       targetInstance: verification === undefined ? targetInstance.trim() || null : null,
@@ -536,7 +547,8 @@ function useRunForm(
   return {
     instruction, setInstruction, fast, setFast, targetRoot, setTargetRoot,
     targetInstance, setTargetInstance, verificationKind, setVerificationKind,
-    directions, setDirections, discoveryArms, setDiscoveryArms,
+    directions, setDirections, timeBudgetSeconds, setTimeBudgetSeconds,
+    discoveryArms, setDiscoveryArms,
     browserEngine, setBrowserEngine,
     shellChoice, setShellChoice, mode, setMode, revision, setRevision,
     base, setBase, faultPlan, setFaultPlan,

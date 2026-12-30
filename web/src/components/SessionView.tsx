@@ -401,8 +401,12 @@ function RefereeStats({
     <div className="flex flex-wrap gap-3 text-muted-foreground">
       <span>Coverage met: {referee.coverageMet ? "yes" : "no"}</span>
       <span>Detector issues: {referee.detectorIssues}</span>
-      <span>Quarantined: {referee.quarantinedFindings}</span>
+      <span>Unverified: {referee.unverifiedFindings}</span>
+      <span>Deadline reached: {referee.deadlineReached === true ? "yes" : "no"}</span>
       <span>Budget exhausted: {referee.budgetExhausted ? "yes" : "no"}</span>
+      {session.timeBudgetMs ? (
+        <span>Time budget: {Math.round(session.timeBudgetMs / 1_000)}s</span>
+      ) : null}
       <span>Runtime blocked: {referee.runtimeBlocked ? "yes" : "no"}</span>
       {session.artifacts.scenario ? (
         <a
@@ -410,6 +414,30 @@ function RefereeStats({
           href={artifactUrl(session.id, session.artifacts.scenario) ?? undefined}
         >
           scenario.json
+        </a>
+      ) : null}
+      {session.artifacts.timeline ? (
+        <a
+          className="underline decoration-border underline-offset-4 hover:text-foreground"
+          href={artifactUrl(session.id, session.artifacts.timeline) ?? undefined}
+        >
+          timeline.json
+        </a>
+      ) : null}
+      {session.artifacts.ledger ? (
+        <a
+          className="underline decoration-border underline-offset-4 hover:text-foreground"
+          href={artifactUrl(session.id, session.artifacts.ledger) ?? undefined}
+        >
+          ledger.json
+        </a>
+      ) : null}
+      {session.artifacts.missions ? (
+        <a
+          className="underline decoration-border underline-offset-4 hover:text-foreground"
+          href={artifactUrl(session.id, session.artifacts.missions) ?? undefined}
+        >
+          missions.json
         </a>
       ) : null}
     </div>
@@ -973,9 +1001,9 @@ function SummaryCard({ session }: { readonly session: SessionRecord }) {
         ) : null}
         <FindingsList findings={session.findings} sessionId={session.id} />
         <FindingsList
-          findings={session.quarantinedFindings ?? []}
+          findings={session.unverifiedFindings ?? []}
           sessionId={session.id}
-          title="Quarantined candidates"
+          title="Unverified candidates"
         />
       </CardContent>
     </Card>

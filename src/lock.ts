@@ -8,6 +8,7 @@ import type { TargetPaths } from "./state.ts";
 export interface LockOptions {
   readonly waitMs: number;
   readonly staleMs: number;
+  readonly signal?: AbortSignal;
 }
 
 const LOCK_POLL_MS = 100;
@@ -48,6 +49,9 @@ export async function withLock<T>(
   const deadline = performance.now() + options.waitMs;
   let acquired = false;
   while (!acquired) {
+    if (options.signal?.aborted === true) {
+      throw new TargetError(`target operation aborted while waiting for ${key}`);
+    }
     if (tryCreateLock(lockDir)) {
       acquired = true;
       break;

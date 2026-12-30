@@ -67,6 +67,14 @@ export interface ObservabilitySpec {
   readonly proxyAccessFile: string;
 }
 
+export type PlatformEmulation = "auto" | "always" | "never";
+
+export interface PlatformSpec {
+  readonly default: string | null;
+  readonly services: Readonly<Record<string, string>>;
+  readonly emulation: PlatformEmulation;
+}
+
 export interface TargetManifest {
   readonly version: 1;
   readonly id: string;
@@ -80,6 +88,7 @@ export interface TargetManifest {
   readonly services: readonly ServiceSpec[];
   readonly gaps: readonly string[];
   readonly observability: ObservabilitySpec;
+  readonly platform: PlatformSpec;
 }
 
 export class ManifestError extends Error {
@@ -104,6 +113,7 @@ const MANIFEST_KEYS = new Set([
   "services",
   "gaps",
   "observability",
+  "platform",
 ]);
 const BUILD_KEYS = new Set(["kind", "dockerfile", "context", "args", "target", "file"]);
 const HEALTH_KEYS = new Set(["path", "expectStatus"]);
@@ -118,6 +128,8 @@ const LIMIT_KEYS = new Set([
 const MODE_KEYS = new Set(["id", "default", "profiles", "env", "description"]);
 const SERVICE_KEYS = new Set(["id", "role", "kind"]);
 const OBSERVABILITY_KEYS = new Set(["telemetryDir", "eventsFile", "proxyAccessFile"]);
+const PLATFORM_KEYS = new Set(["default", "services", "emulation"]);
+const PLATFORM_PATTERN = /^linux\/(amd64|arm64|arm|386|ppc64le|s390x)(\/[a-z0-9._-]+)?$/;
 
 const RUNTIME_EVENTS_FILE = "runtime.jsonl";
 const TELEMETRY_DIR_PATTERN = /^\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
@@ -127,6 +139,11 @@ const DEFAULT_OBSERVABILITY: ObservabilitySpec = {
   telemetryDir: "/replay/telemetry",
   eventsFile: "events.jsonl",
   proxyAccessFile: "proxy-access.log",
+};
+const DEFAULT_PLATFORM: PlatformSpec = {
+  default: null,
+  services: {},
+  emulation: "auto",
 };
 
 const DEFAULT_LIMITS: Limits = {
@@ -571,6 +588,63 @@ function parseObservability(raw: unknown, issues: string[]): ObservabilitySpec {
   return spec;
 }
 
+
+function parsePlatformValue(
+  value: unknown,
+  label: string,
+  issues: string[],
+): string | null {
+  if (typeof value !== "string" || !PLATFORM_PATTERN.test(value)) {
+    issues.push(`${label}: must be a linux platform like linux/amd64 or linux/arm64`);
+    return null;
+  }
+  return value;
+}
+
+function parsePlatform(raw: unknown, issues: string[]): PlatformSpec {
+  if (raw === undefined) {
+    return DEFAULT_PLATFORM;
+  }
+  if (!isRecord(raw)) {
+    issues.push("platform: must be an object");
+    return DEFAULT_PLATFORM;
+  }
+  checkUnknownKeys(raw, PLATFORM_KEYS, "platform", issues);
+  let defaultPlatform: string | null = null;
+  if (raw["default"] !== undefined && raw["default"] !== null) {
+    defaultPlatform = parsePlatformValue(raw["default"], "platform.default", issues);
+  }
+  const services: Record<string, string> = {};
+  const servicesRaw = raw["services"];
+  if (servicesRaw !== undefined) {
+    if (!isRecord(servicesRaw)) {
+      issues.push("platform.services: must be an object");
+    } else {
+      for (const [service, value] of Object.entries(servicesRaw)) {
+        if (!NAME_PATTERN.test(service)) {
+          issues.push(`platform.services.${service}: invalid service name`);
+          continue;
+        }
+        const parsed = parsePlatformValue(value, `platform.services.${service}`, issues);
+        if (parsed !== null) services[service] = parsed;
+      }
+    }
+  }
+  const emulationRaw = raw["emulation"] ?? "auto";
+  const emulation = emulationRaw === "auto" || emulationRaw === "always" ||
+      emulationRaw === "never"
+    ? emulationRaw
+    : null;
+  if (emulation === null) {
+    issues.push('platform.emulation: must be "auto", "always" or "never"');
+  }
+  return {
+    default: defaultPlatform,
+    services,
+    emulation: emulation ?? "auto",
+  };
+}
+
 export function parseManifest(raw: unknown): TargetManifest {
   const issues: string[] = [];
   if (!isRecord(raw)) {
@@ -603,6 +677,7 @@ export function parseManifest(raw: unknown): TargetManifest {
   const services = parseServices(raw["services"], issues);
   const gaps = parseGaps(raw["gaps"], issues);
   const observability = parseObservability(raw["observability"], issues);
+  const platform = parsePlatform(raw["platform"], issues);
   if (
     id === null ||
     name === null ||
@@ -629,6 +704,7 @@ export function parseManifest(raw: unknown): TargetManifest {
     services,
     gaps,
     observability,
+    platform,
   };
 }
 

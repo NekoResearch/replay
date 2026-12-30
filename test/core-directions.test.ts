@@ -170,7 +170,7 @@ describe("discovery arms and code-aware directions", () => {
     expect(direction?.suggestedChecks).toEqual(["created_record_appears", "reload_persists"]);
     expect(direction?.riskHypotheses.length).toBe(2);
     expect(direction?.riskHypotheses[0]?.id).toBe("hyp-1");
-    expect(direction?.budget.browserActions).toBe(18);
+    expect(direction?.budget.browserActions).toBe(20);
     expect(direction?.budget.sourceReads).toBe(5);
     expect(parsed.dropped.some((item) => item.reason.includes("scope"))).toBe(true);
     expect(parsed.dropped.some((item) => item.reason === "duplicate")).toBe(true);

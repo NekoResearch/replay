@@ -2,6 +2,10 @@ import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
 import { BROWSER_ACTIONS_MAX } from "./core/limits.ts";
+import {
+  MAX_SESSION_TIME_BUDGET_MS,
+  MIN_SESSION_TIME_BUDGET_MS,
+} from "./core/time-budget.ts";
 import { ArmPolicyError, parseDiscoveryArms } from "./core/arms.ts";
 
 export { CliError } from "./errors.ts";
@@ -12,7 +16,7 @@ const POLL_INTERVAL_MS = 1_000;
 const WAIT_TIMEOUT_DEFAULT_SEC = 300;
 const WAIT_TIMEOUT_MAX_SEC = 900;
 const CHROMIUM_INSTALL_TIMEOUT_MS = 10 * 60_000;
-const TERMINAL_STATUSES = new Set(["completed", "failed", "stopped"]);
+const TERMINAL_STATUSES = new Set(["completed", "completed_deadline", "failed", "stopped"]);
 
 type Json = Record<string, unknown>;
 
@@ -329,7 +333,9 @@ export function runExitCode(sessions: readonly SessionRow[]): number {
   if (sessions.length === 0) {
     return 5;
   }
-  if (sessions.every((session) => session.status === "completed" && session.verdict === "passed")) {
+  const terminalValid = (status: string): boolean =>
+    status === "completed" || status === "completed_deadline";
+  if (sessions.every((session) => terminalValid(session.status) && session.verdict === "passed")) {
     return 0;
   }
   if (sessions.some((session) => session.verdict === "failed")) {
@@ -338,7 +344,7 @@ export function runExitCode(sessions: readonly SessionRow[]): number {
   if (sessions.some((session) => session.verdict === "blocked")) {
     return 3;
   }
-  if (sessions.some((session) => session.status !== "completed")) {
+  if (sessions.some((session) => !terminalValid(session.status))) {
     return 5;
   }
   return 4;
@@ -474,6 +480,27 @@ async function commandRun(args: readonly string[]): Promise<number> {
     1,
     BROWSER_ACTIONS_MAX,
   );
+  const timeBudgetMs = parsePositiveInt(
+    flagValue(args, "--time-budget-ms"),
+    "--time-budget-ms",
+    MIN_SESSION_TIME_BUDGET_MS,
+    MAX_SESSION_TIME_BUDGET_MS,
+  );
+  const maxTokens = parsePositiveInt(
+    flagValue(args, "--max-tokens"),
+    "--max-tokens",
+    1_000,
+    50_000_000,
+  );
+  const maxCostRaw = flagValue(args, "--max-cost-usd");
+  let maxCostUsd: number | null = null;
+  if (maxCostRaw !== null) {
+    const parsedCost = Number(maxCostRaw);
+    if (!Number.isFinite(parsedCost) || parsedCost <= 0 || parsedCost > 1_000) {
+      throw new CliError("--max-cost-usd must be a number in (0, 1000]", 2);
+    }
+    maxCostUsd = parsedCost;
+  }
   const timeoutSec =
     parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
     WAIT_TIMEOUT_DEFAULT_SEC;
@@ -483,6 +510,9 @@ async function commandRun(args: readonly string[]): Promise<number> {
     directions: directions ?? undefined,
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     maxSteps: maxSteps ?? undefined,
+    timeBudgetMs: timeBudgetMs ?? undefined,
+    maxTokens: maxTokens ?? undefined,
+    maxCostUsd: maxCostUsd ?? undefined,
     targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
     verification: verification ?? undefined,
@@ -614,7 +644,8 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions auto|1..12] [--max-steps 1..120] [--fast]
+      [--directions auto|1..12] [--time-budget-ms N] [--max-steps N] [--fast]
+      [--max-tokens N] [--max-cost-usd N]
       [--target-root DIR] [--target-instance NAME]
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
       [--revision REF] [--base REF] [--mode ID]

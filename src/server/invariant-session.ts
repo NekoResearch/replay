@@ -391,7 +391,7 @@ export function finalizeInvariants(
     const invariantId = candidate?.invariantId;
     if (invariantId === undefined) continue;
     if (outcome.outcome === "confirmed") confirmedInvariantIds.add(invariantId);
-    if (outcome.outcome === "quarantined") quarantinedInvariantIds.add(invariantId);
+    if (outcome.outcome === "unverified") quarantinedInvariantIds.add(invariantId);
   }
   return invariants.map((invariant) => {
     if (confirmedInvariantIds.has(invariant.id)) {

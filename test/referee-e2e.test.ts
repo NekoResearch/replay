@@ -261,8 +261,8 @@ describe("referee fresh-state reproduction e2e", () => {
         signal,
       });
       expect(retryZero.report.confirmedFindings).toBe(0);
-      expect(retryZero.report.quarantinedFindings).toBe(1);
-      expect(retryZero.quarantinedFindings[0]?.reproduction?.reason)
+      expect(retryZero.report.unverifiedFindings).toBe(1);
+      expect(retryZero.unverifiedFindings[0]?.reproduction?.reason)
         .toContain("fresh deterministic confirmation");
 
       const mixed = await runReferee({
@@ -323,13 +323,14 @@ describe("referee fresh-state reproduction e2e", () => {
         budgetExhausted: false,
         signal,
       });
-      expect(rejected.verdict).toBe("inconclusive");
+      expect(rejected.verdict).toBe("passed");
       expect(rejected.report.confirmedFindings).toBe(0);
-      expect(rejected.report.quarantinedFindings).toBe(1);
+      expect(rejected.report.unverifiedFindings).toBe(0);
+      expect(rejected.report.disprovedCandidates).toBe(1);
       expect(rejected.findings.length).toBe(0);
-      expect(rejected.quarantinedFindings.length).toBe(1);
-      expect(rejected.quarantinedFindings[0]?.reproduction?.outcome).toBe("quarantined");
-      expect(rejected.quarantinedFindings[0]?.reproduction?.attempts).toBe(2);
+      expect(rejected.unverifiedFindings.length).toBe(0);
+      expect(rejected.report.candidates[0]?.outcome).toBe("disproved");
+      expect(rejected.report.candidates[0]?.attempts).toBe(2);
 
       const failingClaim = parseVerificationProfile({
         version: 1,
@@ -503,7 +504,7 @@ describe("referee fresh-state reproduction e2e", () => {
         signal,
       });
       expect(endpointFailed.verdict).toBe("inconclusive");
-      expect(endpointFailed.report.candidates[0]?.outcome).toBe("quarantined");
+      expect(endpointFailed.report.candidates[0]?.outcome).toBe("unverified");
       expect(endpointFailed.report.candidates[0]?.reason).toContain("endpoint reset");
 
       const mutated = await captureInTarget(paths, manifest, up.state.name, {
