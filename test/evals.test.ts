@@ -26,6 +26,9 @@ import { materializeRealCase } from "../evals/real/fixtures.ts";
 import { collectSourceContext } from "../src/server/source.ts";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "replay-evals-test-"));
+const realReposRoot =
+  process.env["REPLAY_REAL_REPOS_DIR"] ?? join(import.meta.dir, "../../examples");
+const realReposAvailable = existsSync(realReposRoot);
 
 afterAll(() => {
   rmSync(tempRoot, { recursive: true, force: true });
@@ -252,17 +255,20 @@ describe("real eval shared checks", () => {
     expect(artifactManifestProblems(null)).toEqual(["manifest:invalid"]);
   });
 
-  test("real fixtures expose a feature branch diff for both clean and bug variants", async () => {
-    const item = REAL_CASES.find((entry) => entry.id === "real-linkding-create-bookmark");
-    expect(item).toBeDefined();
-    const clean = materializeRealCase(item!, "clean", join(tempRoot, "real-fixture"));
-    const bug = materializeRealCase(item!, "bug", join(tempRoot, "real-fixture"));
-    const cleanSource = await collectSourceContext(clean);
-    const bugSource = await collectSourceContext(bug);
-    expect(cleanSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
-    expect(bugSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
-    expect(cleanSource.branch).toBe("feature/replay-eval");
-    expect(bugSource.diff).toContain("form.save()");
-    expect(cleanSource.diff).not.toContain("form.save()");
-  });
+  test.skipIf(!realReposAvailable)(
+    "real fixtures expose a feature branch diff for both clean and bug variants",
+    async () => {
+      const item = REAL_CASES.find((entry) => entry.id === "real-linkding-create-bookmark");
+      expect(item).toBeDefined();
+      const clean = materializeRealCase(item!, "clean", join(tempRoot, "real-fixture"));
+      const bug = materializeRealCase(item!, "bug", join(tempRoot, "real-fixture"));
+      const cleanSource = await collectSourceContext(clean);
+      const bugSource = await collectSourceContext(bug);
+      expect(cleanSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
+      expect(bugSource.changedFiles).toEqual(["bookmarks/views/bookmarks.py"]);
+      expect(cleanSource.branch).toBe("feature/replay-eval");
+      expect(bugSource.diff).toContain("form.save()");
+      expect(cleanSource.diff).not.toContain("form.save()");
+    },
+  );
 });
