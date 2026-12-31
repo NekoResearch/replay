@@ -219,12 +219,13 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     assert(this.origin.length > 0, "routes need a target origin");
     await context.route((url) => url.origin !== this.origin, (route) =>
       this.guardRequest(route).catch(() => undefined));
-    if (this.engine !== "webkit") return;
-    const targetHost = new URL(this.origin).host;
-    await context.routeWebSocket(
-      (url) => url.host !== targetHost && isLocalHost(url.hostname),
-      (socket) => void socket.close(),
-    );
+    if (this.engine === "webkit") {
+      const targetHost = new URL(this.origin).host;
+      await context.routeWebSocket(
+        (url) => url.host !== targetHost && isLocalHost(url.hostname),
+        (socket) => void socket.close(),
+      );
+    }
     if (this.faultsLeft.size > 0) {
       await context.route((url) => url.origin === this.origin, (route) => this.applyFault(route));
     }
