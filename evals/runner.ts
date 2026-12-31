@@ -135,9 +135,11 @@ function sessionRequest(
   if (item.base !== undefined && item.base.length > 0) {
     verification["base"] = item.base;
   }
-  if (item.faultPlan !== undefined && item.faultPlan.length > 0) {
-    verification["driverConfig"] = { faults: { plan: item.faultPlan } };
-  }
+  const faulty = item.faultPlan !== undefined && item.faultPlan.length > 0;
+  verification["driverConfig"] = {
+    ...(faulty ? { faults: { plan: item.faultPlan } } : {}),
+    ...(item.shell === true ? { shell: { enabled: true } } : {}),
+  };
   const request: Record<string, unknown> = {
     targetId,
     instruction: instructionFor(item, mode, arms),

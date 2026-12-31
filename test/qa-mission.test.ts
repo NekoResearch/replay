@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { APICallError } from "ai";
 import { createNotebook, type Notebook } from "../src/qa/notebook.ts";
 import { Mission, missionSchedule, type MissionOptions } from "../src/qa/mission.ts";
+import { SecretMask } from "../src/qa/secrets.ts";
 import { UsageMeter } from "../src/qa/usage.ts";
+import { acquireBrowser } from "../src/server/browser-pool.ts";
 import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
@@ -90,7 +92,7 @@ function setup(script: Script, extra: Partial<MissionOptions> = {}) {
       instruction: "Test the items page", targetUrl: app.url,
       arm: "black-box", source: null,
     },
-    state: { notebook: createNotebook(), login: null },
+    state: { notebook: createNotebook(), login: null, secrets: [] },
     session: { model, usage, acceptsImages: true },
     artifactsDir, parallel: 3, schedule: missionSchedule(600_000, Date.now() + 600_000),
     signal: AbortSignal.timeout(60_000), recording: "fast", engine: "chromium", faults: [],
@@ -137,9 +139,8 @@ describe.concurrent("mission", () => {
     const reproduction = state.notebook.suspicions[0]?.reproduction;
     expect(reproduction?.outcome).toBe("confirmed");
     expect(reproduction?.oracle).toEqual({ kind: "text_present", text: "Total 1" });
-    expect(reproduction?.scenario.map((step) => step.args)).toEqual(
-      Array(2).fill({ targetRole: "button", targetLabel: "Add item", targetIndex: 0 }),
-    );
+    const add = { targetRole: "button", targetLabel: "Add item", targetIndex: 0 };
+    expect(reproduction?.scenario.map((step) => step.args)).toEqual([{ url: "/" }, add, add]);
     for (const file of reproduction?.evidence ?? []) {
       expect(existsSync(join(artifactsDir, file))).toBe(true);
     }
@@ -199,6 +200,66 @@ describe.concurrent("mission", () => {
     });
     expect(observed.events.some((event) => event.data["action"] === "type")).toBe(true);
     expect(JSON.stringify(observed.events)).not.toContain("hunter2");
+  }, 60_000);
+
+  test("a secret typed by one tester is hidden everywhere, also after a restart", async () => {
+    const { mission, observed } = setup((turn) => {
+      if (turn.role === "investigator" && turn.text.includes("YOUR CHARTER C1")) {
+        if (turn.turn === 0) {
+          return [call("type", { ref: refOf(turn.text, "Password"), text: "p@ss word" })];
+        }
+        if (turn.turn === 1) {
+          return [call("file_suspicion", { ...claim, title: "Login fails for p@ss word" })];
+        }
+      }
+      return happyPath(turn);
+    });
+    const { state } = await mission.run();
+    expect(state.secrets).toEqual(["p@ss word"]);
+    expect(JSON.stringify(observed.events)).not.toContain("p@ss");
+    const shown = new SecretMask(state.secrets).hideNotebook(state.notebook);
+    expect(shown.suspicions[0]?.title).toBe("Login fails for ***");
+    expect(shown.suspicions[0]?.severity).toBe("major");
+  }, 60_000);
+
+  test("a crashed browser interrupts the charter, which then runs again", async () => {
+    let crashes = 0;
+    const { mission, observed, app } = setup(async (turn) => {
+      if (turn.role === "surveyor") return survey("One");
+      if (turn.role !== "investigator") return [call("finish_planning", { reason: "Done" })];
+      if (crashes > 0) return finish;
+      crashes += 1;
+      const contexts = (await acquireBrowser("chromium")).contexts();
+      await Promise.all(contexts.filter((context) =>
+        context.pages().some((page) => page.url().startsWith(app.url)))
+        .map((context) => context.close()));
+      return [call("navigate", { url: "/" })];
+    }, { parallel: 1 });
+    const { state, end } = await mission.run();
+    expect(end).toBe("completed");
+    expect(observed.events.filter((event) => event.data["state"] === "failed").length).toBe(1);
+    expect(state.notebook.charters[0]?.status).toBe("done");
+  }, 60_000);
+
+  test("odd groupings of findings cannot fail a finished session", async () => {
+    const { mission } = setup((turn) => {
+      if (turn.role === "investigator" && turn.text.includes("YOUR CHARTER C1")) {
+        return turn.turn === 0 ? [
+          call("file_suspicion", claim), call("file_suspicion", { ...claim, title: "Name lost" }),
+        ] : finish;
+      }
+      if (turn.role !== "editor") {
+        return turn.role === "reproducer" ? [call("submit_verdict", {
+          outcome: "confirmed", reason: "seen", steps: ["Look"], check: null,
+        })] : happyPath(turn);
+      }
+      const pair = ["S1", "S2"];
+      return [call("submit_groups", { groups: [["S1"], ["S9"], pair, pair, pair] })];
+    });
+    const { end, groups, state } = await mission.run();
+    expect(end).toBe("completed");
+    expect(state.notebook.suspicions.length).toBe(2);
+    expect(groups.length).toBeLessThanOrEqual(2);
   }, 60_000);
 
   test("asks the surveyor again, then reports a failed survey", async () => {

@@ -1,9 +1,5 @@
 import { assert } from "../manifest.ts";
 
-export interface AgentControl {
-  waitIfPaused(signal: AbortSignal): Promise<void>;
-}
-
 interface PauseWaiter {
   readonly resolve: () => void;
   readonly reject: (error: Error) => void;
@@ -13,7 +9,7 @@ interface PauseWaiter {
 
 const PAUSE_WAITERS_MAX = 64;
 
-export class PauseGate implements AgentControl {
+export class PauseGate {
   private pausedState = false;
   private readonly waiters: PauseWaiter[] = [];
 

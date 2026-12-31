@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   readFileSync,
@@ -302,13 +303,23 @@ function sourceSegments(rawPath: string): string[] {
     if (segment.length === 0 || segment === "." || segment === "..") {
       throw new SourceContextError("source path must not contain empty or dot segments");
     }
-    if (segment === ".git") {
+    if (segment.toLowerCase() === ".git") {
       throw new SourceContextError("source path must not access .git");
     }
   }
   assert(segments.length > 0, "source path must have segments");
   assert(segments.every((segment) => segment.length > 0), "source segments must be non-empty");
   return segments;
+}
+
+function isTracked(root: string, relative: string): boolean {
+  assert(root.length > 0, "a tracked file needs a repository");
+  assert(relative.length > 0 && !relative.startsWith("/"), "a tracked file needs a relative path");
+  const args = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative];
+  const found = spawnSync("git", ["-C", root, ...args], {
+    timeout: GIT_TIMEOUT_MS, stdio: "ignore",
+  });
+  return found.status === 0;
 }
 
 function resolveSourceFile(context: SourceContext, rawPath: string): {
@@ -333,6 +344,9 @@ function resolveSourceFile(context: SourceContext, rawPath: string): {
   }
   if (!realFile.startsWith(root + sep)) {
     throw new SourceContextError("source symlink must stay inside the repository root");
+  }
+  if (!isTracked(root, realFile.slice(root.length + 1))) {
+    throw new SourceContextError(`source file is not tracked by Git: ${segments.join("/")}`);
   }
   if (!statSync(realFile).isFile()) {
     throw new SourceContextError(`source path is not a file: ${segments.join("/")}`);

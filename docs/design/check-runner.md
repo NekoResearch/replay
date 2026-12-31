@@ -56,8 +56,10 @@ Exit codes: `0` passed, `1` failed or cleanup failure, `2` usage/input error,
   typed input error before Docker starts.
 - A reset, a step or an oracle that cannot run makes that check `blocked`. It is
   never counted as passed.
-- When the check runs out of time, the remaining checks are `inconclusive`.
-- A missing base ref makes a `differential_json` oracle blocked, never passed.
+- When the check runs out of time, the current and the remaining checks are
+  `inconclusive`.
+- A `differential_json` check without `--base` is refused before Docker starts.
+- A check instance left over from a crashed session is removed before reuse.
 - Cleanup runs in `finally` for the instance, mode probe, base probe, fault
   proxy and browser drivers; cleanup failure is reported and exits non-zero.
 - The runner never saves new regressions. Only a finished session does.

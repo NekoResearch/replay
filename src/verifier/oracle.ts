@@ -24,6 +24,7 @@ const SERVICE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const PATH_PATTERN = /^\/[^\u0000-\u001f\u007f]{0,499}$/;
 const MAX_TEXT_CHARS = 500;
 const MAX_COMMAND_CHARS = 2_000;
+const ORACLE_CHARS_MAX = 3_000;
 
 const serviceSchema = z
   .string()
@@ -146,7 +147,7 @@ export function parseOracle(raw: unknown): OracleSpec {
   }
   const oracle = parsed.data;
   assert(oracle.kind.length > 0, "parsed oracle must have a kind");
-  assert(JSON.stringify(oracle).length <= 3_000, "parsed oracle must stay bounded");
+  if (JSON.stringify(oracle).length > ORACLE_CHARS_MAX) throw new OracleError("oracle is too long");
   return oracle;
 }
 

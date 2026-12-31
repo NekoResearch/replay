@@ -66,6 +66,13 @@ export interface BrowserToolArtifacts {
   readonly trace: string | null;
 }
 
+export class BrowserLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserLostError";
+  }
+}
+
 export interface BrowserObservation {
   readonly ok: boolean;
   readonly summary: string;
@@ -74,6 +81,7 @@ export interface BrowserObservation {
   readonly screenshot: string | null;
   readonly snapshot: BrowserSnapshot | null;
   readonly target: ElementTarget | null;
+  readonly secret: boolean;
   readonly signals: readonly string[];
 }
 

@@ -9,6 +9,7 @@ import {
 } from "ai";
 import type { z } from "zod";
 import { assert } from "../manifest.ts";
+import { BrowserLostError } from "../verifier/contracts.ts";
 import type { UsageMeter, UsageTotals } from "./usage.ts";
 
 export interface ToolOutput {
@@ -38,7 +39,7 @@ export interface TurnLoopOptions {
   readonly turnsMax: number;
   readonly signal: AbortSignal;
   readonly windDown?: AbortSignal;
-  readonly beforeTurn?: () => Promise<void>;
+  readonly beforeTurn?: (signal: AbortSignal) => Promise<void>;
   readonly onText?: (text: string) => void;
   readonly onUsage?: (usage: UsageTotals) => void;
   readonly retryDelayMs?: number;
@@ -202,7 +203,7 @@ class TurnLoop {
     const waitMs = (session.resumeAtMs ?? 0) - Date.now();
     assert(waitMs <= RATE_DELAY_MAX_MS, "a rate limit wait must stay bounded");
     if (waitMs > 0) await this.sleep(waitMs);
-    assert(!this.options.signal.aborted, "a call may start only while the job runs");
+    this.options.signal.throwIfAborted();
   }
 
   private async recover(error: unknown, failures: number): Promise<number> {
@@ -254,7 +255,7 @@ class TurnLoop {
     try {
       return await spec.run(parsed.data as never);
     } catch (error) {
-      if (error instanceof FatalModelError) throw error;
+      if (error instanceof FatalModelError || error instanceof BrowserLostError) throw error;
       this.options.signal.throwIfAborted();
       return { text: `Error: ${errorText(error)}` };
     }
@@ -270,7 +271,6 @@ class TurnLoop {
       raw: reply.usage.raw,
     });
     onUsage?.(usage);
-    if (reply.text.trim().length > 0) onText?.(reply.text.trim().slice(0, 4_000));
     this.messages.push(...reply.response.messages.filter((item) => item.role === "assistant"));
     const results: Extract<ModelMessage, { role: "tool" }>["content"] = [];
     let screenshot: Uint8Array | null = null;
@@ -288,6 +288,7 @@ class TurnLoop {
         output: { type: "text", value: output.text },
       });
     }
+    if (reply.text.trim().length > 0) onText?.(reply.text.trim().slice(0, 4_000));
     assert(results.length === reply.toolCalls.length, "every tool call needs a result");
     if (results.length > 0) this.messages.push({ role: "tool", content: results });
     if (screenshot !== null && session.acceptsImages && !ended) {
@@ -309,7 +310,8 @@ class TurnLoop {
     let silent = 0;
     for (let turn = 0; turn < turnsMax && turnsLeft > 0; turn += 1) {
       signal.throwIfAborted();
-      await beforeTurn?.();
+      await beforeTurn?.(signal);
+      signal.throwIfAborted();
       if (session.usage.exhausted()) {
         throw new FatalModelError("token or cost limit reached", "budget");
       }

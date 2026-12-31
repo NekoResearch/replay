@@ -8,8 +8,11 @@ import type { ModelCatalog } from "../src/server/providers.ts";
 import { SessionStore } from "../src/server/store.ts";
 import { TargetStore } from "../src/server/targets.ts";
 import type { SessionRecord, StartSessionRequest } from "../src/server/types.ts";
-import { loadRegressions } from "../src/verifier/regressions.ts";
+import {
+  createRegressionScenario, loadRegressions, saveRegressions,
+} from "../src/verifier/regressions.ts";
 import { scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
+import { OracleError, parseOracle } from "../src/verifier/oracle.ts";
 import { sessionRecord } from "./support/session-record.ts";
 
 const root = mkdtempSync(join(tmpdir(), "replay-manager-"));
@@ -223,6 +226,21 @@ describe.concurrent("session lifecycle", () => {
     expect((await finished(store, id)).verdict).toBe("failed");
   }, 60_000);
 
+  test("stop also ends a session that is paused in the middle of a job", async () => {
+    let pause = (): void => undefined;
+    const { manager, store, start } = setup("paused-stop", (turn) => {
+      if (turn.role === "investigator") pause();
+      return findOneDefect(turn);
+    });
+    const id = (await start()).sessions[0]?.id ?? "";
+    pause = () => void manager.pause(id);
+    for (let wait = 0; wait < 100 && !manager.notebook(id)?.suspicions.length; wait += 1) {
+      await Bun.sleep(100);
+    }
+    expect(manager.stop(id)).toBe(true);
+    expect((await finished(store, id)).status).toBe("stopped");
+  }, 60_000);
+
   test("an unreachable app fails with the reason", async () => {
     const { store, start } = setup("unreachable");
     const { sessions } = await start({ targetUrl: "http://127.0.0.1:9/" });
@@ -230,6 +248,31 @@ describe.concurrent("session lifecycle", () => {
     expect(record).toMatchObject({ status: "failed", failureKind: "survey_failed" });
     expect(record.error).toContain("ERR_");
   }, 60_000);
+});
+
+describe("saved regressions", () => {
+  test("a full store drops the oldest entries and keeps the newest", () => {
+    const dir = join(root, "full-store");
+    const scenarios = Array.from({ length: 200 }, (_, index) => createRegressionScenario({
+      title: `Bug ${index}`, severity: "minor", expected: "e".repeat(450), actual: "a",
+      steps: Array.from({ length: 20 }, () => ({
+        driver: "browser" as const, action: "click" as const, evidence: [],
+        args: { targetRole: "button", targetLabel: `${index} ${"x".repeat(380)}` },
+      })),
+      oracle: { kind: "text_present", text: `Bug ${index}` },
+      sourceSessionId: "s-test-12345678", lastRevision: null,
+    }));
+    saveRegressions(dir, scenarios);
+    const titles = loadRegressions(dir).map((item) => item.title);
+    expect(titles.length).toBeGreaterThan(20);
+    expect(titles.length).toBeLessThan(200);
+    expect(titles.at(-1)).toBe("Bug 199");
+  });
+
+  test("an oversized check is refused as bad input", () => {
+    const headers = "\u0001".repeat(500);
+    expect(() => parseOracle({ kind: "text_present", text: headers })).toThrow(OracleError);
+  });
 });
 
 describe("arms", () => {

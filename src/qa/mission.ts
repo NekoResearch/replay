@@ -2,10 +2,10 @@ import { join } from "node:path";
 import type { BrowserSnapshot } from "../core/browser-snapshot.ts";
 import { assert } from "../manifest.ts";
 import { BrowserDriver, type StorageState } from "../server/browser.ts";
-import { probeHttp } from "../target.ts";
 import type { BrowserEngine, ShellCapability } from "../verifier/contracts.ts";
 import { emptyDetectors, evaluateOracle, type OracleSpec } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
+import type { ScenarioStep } from "../verifier/scenario.ts";
 import {
   addCharters,
   addSuspicion,
@@ -45,6 +45,7 @@ import {
   type RoleName,
   type RolePrompt,
 } from "./roles.ts";
+import { SecretMask } from "./secrets.ts";
 import { renderPage, sourceTools, Toolbox, type StepEvent } from "./tools.ts";
 import {
   FatalModelError,
@@ -57,6 +58,7 @@ import {
 export interface MissionState {
   readonly notebook: Notebook;
   readonly login: StorageState | null;
+  readonly secrets: readonly string[];
 }
 
 export interface MissionOptions {
@@ -71,7 +73,7 @@ export interface MissionOptions {
   readonly engine: BrowserEngine;
   readonly faults: readonly FaultRule[];
   readonly shell: ((artifactsDir: string) => ShellCapability) | null;
-  readonly beforeTurn: () => Promise<void>;
+  readonly beforeTurn: (signal: AbortSignal) => Promise<void>;
   readonly onState: (state: MissionState) => void;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
   readonly retryDelayMs?: number;
@@ -114,6 +116,7 @@ const UNHEALTHY_PROBES_MAX = 3;
 const FOLLOW_UPS_PER_CHARTER = 2;
 const CHARTERS_PER_WORKER = 4;
 const FINALIZE_MARGIN_MS = 3_000;
+const PROBE_TIMEOUT_MS = 4_000;
 
 function clamp(value: number, min: number, max: number): number {
   assert(min <= max, "clamp bounds must be ordered");
@@ -144,8 +147,22 @@ function errorText(error: unknown): string {
   return text.length > 0 ? text : "unknown error";
 }
 
+async function isAnswering(url: string): Promise<boolean> {
+  assert(url.startsWith("http"), "a health probe needs an HTTP URL");
+  try {
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), redirect: "manual",
+    });
+    await response.body?.cancel();
+    return ![502, 503, 504].includes(response.status);
+  } catch {
+    return false;
+  }
+}
+
 export class Mission {
   private state: MissionState;
+  private readonly secrets: SecretMask;
   private readonly work: AbortSignal;
   private readonly windDown: AbortSignal;
   private readonly halt = new AbortController();
@@ -164,6 +181,7 @@ export class Mission {
     assert(parallel >= 1 && parallel <= 8, "parallel workers must be in [1, 8]");
     assert(schedule.finalizeAtMs <= schedule.deadlineAtMs, "finalising fits the deadline");
     this.state = options.state;
+    this.secrets = new SecretMask(options.state.secrets);
     this.windDown = signalAt(schedule.charterStopAtMs);
     this.work = AbortSignal.any([
       signal, this.halt.signal, signalAt(schedule.finalizeAtMs),
@@ -179,9 +197,23 @@ export class Mission {
     assert(reason.length > 0, "a state change needs a reason");
     this.state = { ...this.state, ...change };
     this.options.onState(this.state);
-    this.options.onEvent("notebook", { reason });
+    this.emit("notebook", { reason });
     this.wake();
     assert(this.state.notebook.version === 1, "saved notebook version must be 1");
+  }
+
+  private emit(type: string, data: Record<string, unknown>): void {
+    assert(type.length > 0, "an event needs a type");
+    this.options.onEvent(type, this.secrets.hideEvent(data));
+  }
+
+  private rememberSecret(secret: string): void {
+    assert(secret.length > 0, "a remembered secret must not be empty");
+    if (this.secrets.values.includes(secret)) return;
+    this.secrets.add(secret);
+    this.state = { ...this.state, secrets: this.secrets.values };
+    this.options.onState(this.state);
+    assert(this.state.secrets.length > 0, "a remembered secret must be saved");
   }
 
   private stop(end: MissionEnd, detail: string): void {
@@ -232,14 +264,13 @@ export class Mission {
   private async runJob(job: Job): Promise<void> {
     assert(this.busy.has(job.id), "a running job must be marked busy");
     assert(this.busy.size <= this.options.parallel, "running jobs must fit the worker pool");
-    const { onEvent } = this.options;
-    onEvent("job", { id: job.id, role: job.role, state: "started" });
+    this.emit("job", { id: job.id, role: job.role, state: "started" });
     try {
       await job.run(job);
-      onEvent("job", { id: job.id, role: job.role, state: "finished" });
+      this.emit("job", { id: job.id, role: job.role, state: "finished" });
     } catch (error) {
       this.lastError = errorText(error);
-      onEvent("job", { id: job.id, role: job.role, state: "failed", error: this.lastError });
+      this.emit("job", { id: job.id, role: job.role, state: "failed", error: this.lastError });
       if (error instanceof FatalModelError) this.stop(error.kind, error.message);
       if (!this.work.aborted) await this.checkTarget();
     } finally {
@@ -250,9 +281,7 @@ export class Mission {
   }
 
   private async checkTarget(): Promise<void> {
-    const probe = await probeHttp(this.options.brief.targetUrl);
-    const healthy = probe.status !== null && ![502, 503, 504].includes(probe.status);
-    assert(!healthy || probe.status !== null, "a healthy probe has a status");
+    const healthy = await isAnswering(this.options.brief.targetUrl);
     this.unhealthyProbes = healthy ? 0 : this.unhealthyProbes + 1;
     assert(this.unhealthyProbes <= UNHEALTHY_PROBES_MAX + this.options.parallel, "probes bounded");
     if (this.unhealthyProbes >= UNHEALTHY_PROBES_MAX) {
@@ -309,7 +338,7 @@ export class Mission {
     const browser = new BrowserDriver({
       targetUrl, artifactsDir, recording: options.recording, engine: options.engine,
       faults: options.faults, signal, ...(login === null ? {} : { storageState: login }),
-      onLog: (entry) => options.onEvent("log", { ...entry, job: job.id }),
+      onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
     });
     const shell = options.shell;
     const toolbox = new Toolbox({
@@ -317,17 +346,18 @@ export class Mission {
       shell: shell === null ? null : () => shell(artifactsDir),
       source: job.role === "reproducer" ? null : options.brief.source,
       onStep: (step) => this.emitStep(job, step),
+      onSecret: (secret) => this.rememberSecret(secret),
     });
     try {
       const first: BrowserSnapshot = await browser.launch();
       await body(browser, toolbox, `CURRENT PAGE\n${renderPage(first, null)}`);
       this.unhealthyProbes = 0;
     } finally {
-      await toolbox.close();
+      await Promise.allSettled([toolbox.close()]);
       const { video, trace } = await browser.close();
       const inJob = (file: string | null): string | null =>
         file === null ? null : `${jobDir}/${file}`;
-      options.onEvent("recording", {
+      this.emit("recording", {
         job: job.id, role: job.role, video: inJob(video), trace: inJob(trace),
       });
     }
@@ -336,7 +366,7 @@ export class Mission {
   private emitStep(job: Job, step: StepEvent): void {
     assert(step.action.length > 0, "a step needs an action");
     assert(step.durationMs >= 0, "a step needs a duration");
-    this.options.onEvent("step", { job: job.id, role: job.role, ...step });
+    this.emit("step", { job: job.id, role: job.role, ...step });
   }
 
   private loop(
@@ -346,14 +376,14 @@ export class Mission {
     signal: AbortSignal,
     windDown?: AbortSignal,
   ): Promise<TurnLoopEnd> {
-    const { session, beforeTurn, onEvent, retryDelayMs } = this.options;
+    const { session, beforeTurn, retryDelayMs } = this.options;
     assert(prompt.system.length > 0, "a role needs a system prompt");
     assert(Object.keys(tools).length > 0, "a role needs tools");
     return runTurnLoop({
       ...prompt, session, tools, signal, beforeTurn,
       turnsMax: ROLE_LIMITS[job.role].turnsMax,
-      onText: (text) => onEvent("assistant", { job: job.id, role: job.role, text }),
-      onUsage: (usage) => onEvent("usage", { ...usage }),
+      onText: (text) => this.emit("assistant", { job: job.id, role: job.role, text }),
+      onUsage: (usage) => this.emit("usage", { ...usage }),
       ...(windDown === undefined ? {} : { windDown }),
       ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
     });
@@ -453,12 +483,13 @@ export class Mission {
   }
 
   private async investigate(job: Job, charter: Charter): Promise<void> {
-    this.save({ notebook: startCharter(this.notebook, charter.id) }, `${charter.id} started`);
+    this.state = { ...this.state, notebook: startCharter(this.notebook, charter.id) };
     const signal = this.jobSignal("investigator");
     const warnAt = AbortSignal.timeout(ROLE_LIMITS.investigator.timeoutMs - 60_000);
     const windDown = AbortSignal.any([this.windDown, warnAt]);
     let outcome: string | null = null;
     try {
+      this.save({}, `${charter.id} started`);
       const { login } = this.state;
       await this.withBrowser(job, login, charter.startPath, signal, async (_, toolbox, page) => {
         const prompt = investigatorPrompt(this.options.brief, this.notebook, charter, page);
@@ -533,7 +564,11 @@ export class Mission {
                 ? await this.confirmedOracle(browser, toolbox, check)
                 : null;
               const evidence = toolbox.screenshots.slice(-3);
-              const scenario = oracle === null ? [] : toolbox.steps;
+              const { pathname, search, hash } = new URL(browser.targetUrl);
+              const scenario: ScenarioStep[] = oracle === null ? [] : [{
+                driver: "browser", action: "navigate",
+                args: { url: `${pathname}${search}${hash}` }, evidence: [],
+              }, ...toolbox.steps];
               this.judge(claim, { outcome, reason, steps, evidence, scenario, oracle });
               return { text: "Verdict saved.", end: true };
             },
@@ -565,7 +600,6 @@ export class Mission {
   private async plan(job: Job): Promise<void> {
     const before = this.notebook.charters.length;
     this.save({ notebook: countReplan(this.notebook) }, "replanning");
-    this.plannerDry = true;
     const wanted = Math.min(this.options.parallel * 2, Math.max(1, charterRoom(this.notebook)));
     const prompt = plannerPrompt(this.options.brief, this.notebook, wanted);
     const source = this.options.brief.source;
@@ -578,7 +612,13 @@ export class Mission {
         run: async () => ({ text: "Done.", end: true }),
       },
     };
-    await this.loop(job, prompt, tools, this.jobSignal("planner"));
+    this.plannerDry = true;
+    try {
+      await this.loop(job, prompt, tools, this.jobSignal("planner"));
+    } catch (error) {
+      this.plannerDry = false;
+      throw error;
+    }
     if (this.notebook.charters.length > before) this.plannerDry = false;
     assert(this.notebook.replans <= REPLANS_MAX, "replans must stay bounded");
   }
@@ -600,15 +640,16 @@ export class Mission {
           description: "Submit groups of duplicate reports. Use an empty list if there are none.",
           schema: groupsSchema,
           run: async (input: { groups: string[][] }) => {
-            groups = input.groups.map((group) => group.filter((id) => known.has(id)));
+            groups = input.groups.map((group) => group.filter((id) => known.has(id)))
+              .filter((group) => group.length > 1).slice(0, known.size);
             return { text: "Saved.", end: true };
           },
         },
       }, limit);
     } catch (error) {
-      this.options.onEvent("log", { channel: "report", data: { error: errorText(error) } });
+      this.emit("log", { channel: "report", data: { error: errorText(error) } });
     }
     assert(groups.length <= known.size, "groups must stay bounded");
-    return groups.filter((group) => group.length > 1);
+    return groups;
   }
 }

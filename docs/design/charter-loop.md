@@ -74,7 +74,11 @@ are the survey input and two extra tools.
 | May report | runtime behaviour | runtime behaviour only |
 
 Saved regressions and claims never replace exploration. `commit` and `pr` runs execute them
-through the check lane beside the exploration, on a separate target instance.
+through the check lane beside the exploration, on a separate target instance. Checks have their own
+time limit, equal to the session budget, and stop when the exploration fails.
+
+The black-box arm gets the target shell only when the request sets `shell.enabled`, because a shell
+can read the code.
 
 ### Deterministic lane
 
@@ -133,11 +137,18 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 - Dialogs are accepted by default and reported in the observation. The agent can ask to dismiss
   the next one.
 - New tabs become the current tab and are reported.
-- Requests to other public origins are allowed. Requests to private, local or unresolvable hosts
-  are blocked, except the target. Top-level navigation away from the target is blocked, and a
-  redirect away from it is undone and reported.
+- Requests to other public origins are allowed. Connections to private, local or unresolvable
+  hosts are blocked, except the target. A small SOCKS proxy inside the driver resolves each name
+  and connects to the address it checked, so redirects, WebSockets and changing DNS answers are
+  covered. WebKit on macOS never proxies loopback, so there only a redirect to another loopback
+  port still gets through.
+- Top-level navigation away from the target is blocked, and a redirect to a public site is undone
+  and reported. After 50 of those in one job the page is left where it is.
 - A ref that is no longer on the page fails at once instead of waiting for the action timeout.
-- Text typed into password-like fields never appears in events, summaries or errors.
+- Text typed into a password field, or a field labelled like one, is hidden in every later event,
+  in the notebook view and in the report, for all jobs and after a restart. It is kept in
+  `agent-state.json` (mode 0600). Two places are not covered: text the model wrote in a turn
+  before the value was typed, and the Playwright trace of a full recording.
 - Console errors, page errors and failed requests appear as signals on the action that caused
   them. They are hints. Nothing is filed automatically.
 - Each state change returns a screenshot to models that accept images. If the provider rejects
@@ -183,10 +194,10 @@ until the replan limit, so time is not left unused.
 | Model turn fails or hangs | retried twice with backoff, then that job ends; the session continues |
 | Provider states a rate limit | all jobs wait for the stated time, then continue |
 | Authentication or quota failure | session stops at once, keeps its notebook, status `failed` with the cause |
-| Browser context crashes | that job ends as interrupted; the charter is retried once |
+| Browser or page crashes | that job ends as interrupted; the charter is retried once |
 | Target stops responding | reproductions become `blocked` with the reason; three in a row stop the session as blocked |
 | Deadline | jobs are aborted, open suspicions are reported as unverified with the reason |
-| Server restart | the notebook is reloaded; running charters return to the queue |
+| Server restart | the notebook is reloaded; running charters return to the queue; beyond 20 interrupted sessions the rest are closed as failed |
 | Reset fails or is cancelled | instance state is kept with `resetInterrupted`, so the next reset repairs it |
 | Prompt injection from the page | page text is data; tools can only reach the target, its shell and the repository |
 

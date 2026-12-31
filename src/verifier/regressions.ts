@@ -122,15 +122,18 @@ export function loadRegressions(root: string): RegressionScenario[] {
 
 export function saveRegressions(root: string, scenarios: readonly RegressionScenario[]): void {
   const unique = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
-  const kept = [...unique.values()].slice(-REGRESSIONS_MAX);
-  const text = `${JSON.stringify({ version: 1, scenarios: kept }, null, 2)}\n`;
-  if (Buffer.byteLength(text, "utf8") > REGRESSIONS_FILE_BYTES_MAX) {
-    throw new RegressionError("saved regressions exceed the store limit");
-  }
+  let room = REGRESSIONS_FILE_BYTES_MAX - 100;
+  const newestFirst = [...unique.values()].toReversed().slice(0, REGRESSIONS_MAX);
+  const kept = newestFirst.filter((scenario) => {
+    room -= Buffer.byteLength(JSON.stringify(scenario), "utf8") + 2;
+    return room > 0;
+  }).toReversed();
+  const text = `${JSON.stringify({ version: 1, scenarios: kept })}\n`;
+  assert(Buffer.byteLength(text) <= REGRESSIONS_FILE_BYTES_MAX, "saved regressions must fit");
   const file = regressionStorePath(root);
   mkdirSync(dirname(file), { recursive: true });
   const partial = `${file}.tmp`;
-  writeFileSync(partial, text);
+  writeFileSync(partial, text, { mode: 0o600 });
   renameSync(partial, file);
   assert(existsSync(file), "regression store must exist after save");
   assert(kept.length <= REGRESSIONS_MAX, "saved regressions must stay bounded");

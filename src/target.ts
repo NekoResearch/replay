@@ -80,6 +80,8 @@ export interface ProbeResult {
   readonly error: string | null;
 }
 
+const REMOVE_ATTEMPTS_MAX = 60;
+const REMOVE_WAIT_MS = 500;
 const DOCKER_QUERY_TIMEOUT_MS = 30_000;
 const MAX_PORT_ATTEMPTS = 5;
 const HEALTH_POLL_MS = 250;
@@ -778,13 +780,26 @@ interface ContainerAttempt {
   readonly signal?: AbortSignal;
 }
 
+async function removeContainer(container: string, signal?: AbortSignal): Promise<void> {
+  assert(container.length > 0, "a removed container needs a name");
+  let detail = "";
+  for (let attempt = 1; attempt <= REMOVE_ATTEMPTS_MAX; attempt += 1) {
+    const result = await dockerCapture(["rm", "-f", "-v", container], 30_000, signal);
+    detail = `${result.stderr}${result.stdout}`.trim();
+    if (result.code === 0 || detail.includes("No such container")) return;
+    if (!detail.includes("already in progress")) break;
+    await sleep(REMOVE_WAIT_MS, undefined, { signal });
+  }
+  throw new TargetError(`docker rm failed: ${detail}`);
+}
+
 async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceState | null> {
   assert(ctx.image.length > 0, "image must not be empty");
   assert(ctx.name.length > 0, "instance name must not be empty");
   const container = containerName(ctx.manifest, ctx.paths.root, ctx.name);
   const port = ctx.fixedPort ?? (await allocatePort());
   const startedAt = performance.now();
-  await dockerCapture(["rm", "-f", "-v", container], 15_000, ctx.signal);
+  await removeContainer(container, ctx.signal);
   const runArgs = containerRunArgs(
     ctx.manifest,
     ctx.paths.root,
@@ -1481,11 +1496,7 @@ export async function destroyInstance(
   assert(paths.root.length > 0, "root must not be empty");
   if (state.mode === "container") {
     if (state.containerName !== null) {
-      const result = await dockerCapture(["rm", "-f", "-v", state.containerName], 30_000, signal);
-      const detail = `${result.stderr}${result.stdout}`;
-      if (result.code !== 0 && !detail.includes("No such container")) {
-        throw new TargetError(`docker rm failed: ${detail.trim()}`);
-      }
+      await removeContainer(state.containerName, signal);
     }
   } else if (state.composeFile !== null && state.projectName !== null) {
     const mode = manifest.modes.find((candidate) => candidate.id === state.targetMode);

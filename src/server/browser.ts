@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BrowserContext, BrowserContextOptions, Dialog, Page, Route } from "playwright-core";
+import type {
+  BrowserContext, BrowserContextOptions, Dialog, Page, Request, Route,
+} from "playwright-core";
 import {
   assertBrowserSnapshot,
   SNAPSHOT_TEXT_CHARS_MAX,
@@ -12,6 +14,7 @@ import { assert } from "../manifest.ts";
 import {
   assertBrowserAction,
   assertBrowserEngine,
+  BrowserLostError,
   createBrowserDescriptor,
   DriverLifecycle,
   type AuthObservation,
@@ -27,8 +30,8 @@ import {
 import type { BrowserDetectors } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import { performAction, type ActionHost } from "./browser-actions.ts";
-import { EgressGuard, isLocalHost } from "./browser-egress.ts";
-import { describeRef, type ElementTarget } from "./browser-elements.ts";
+import { EgressProxy, isLocalHost } from "./browser-egress.ts";
+import { describeRef, resolveElement, type ElementTarget } from "./browser-elements.ts";
 import { CURSOR_OVERLAY_SCRIPT } from "./browser-overlay.ts";
 import { acquireBrowser } from "./browser-pool.ts";
 import { BrowserSignals, type BrowserLogEntry } from "./browser-signals.ts";
@@ -62,6 +65,9 @@ const CLOSE_TIMEOUT_MS = 10_000;
 const TABS_MAX = 6;
 const ERROR_CHARS_MAX = 500;
 const FAULTS_MAX = 16;
+const RETURNS_MAX = 50;
+const COOKIES_MAX = 200;
+const STORAGE_CHARS_MAX = 1_000_000;
 
 function errorText(error: unknown, secrets: readonly string[] = []): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -70,6 +76,15 @@ function errorText(error: unknown, secrets: readonly string[] = []): string {
   const plain = raw.replace(/\u001b\[[0-9;]*m/g, "").trim().slice(0, ERROR_CHARS_MAX);
   assert(plain.length <= ERROR_CHARS_MAX, "browser error text must stay bounded");
   return plain.length > 0 ? plain : "unknown browser error";
+}
+
+function isInnerFrame(request: Request): boolean {
+  assert(request.isNavigationRequest(), "only navigations have a frame to check");
+  try {
+    return request.frame().parentFrame() !== null;
+  } catch {
+    return false;
+  }
 }
 
 function parseTargetUrl(raw: string): URL {
@@ -91,12 +106,15 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private readonly options: BrowserOptions;
   private readonly engine: BrowserEngine;
   private readonly lifecycle = new DriverLifecycle();
-  private readonly egress = new EgressGuard();
+  private readonly egress: EgressProxy;
   private readonly faultsLeft = new Map<string, number>();
   private readonly onAbort = (): void => void this.cancel();
   private context: BrowserContext | null = null;
   private current: Page | null = null;
   private videoDir: string | null = null;
+  private lost: string | null = null;
+  private returns = 0;
+  private closing: Promise<BrowserToolArtifacts> | null = null;
   private lastTree = "";
   private dialogReply: { readonly accept: boolean; readonly text: string | null } = {
     accept: true,
@@ -114,6 +132,8 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     this.refMode = options.refMode ?? "snapshot";
     this.engine = assertBrowserEngine(options.engine ?? "chromium");
     this.signals = new BrowserSignals(this.origin, options.onLog ?? (() => {}));
+    this.egress = new EgressProxy(this.origin, (address) =>
+      this.noteBlocked(address, "a connection went to a private or unknown host"));
     for (const rule of faults) {
       assert(!this.faultsLeft.has(rule.id), "browser fault rule ids must be unique");
       this.faultsLeft.set(rule.id, rule.count);
@@ -155,7 +175,8 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     mkdirSync(join(this.options.artifactsDir, "steps"), { recursive: true });
     const browser = await acquireBrowser(this.engine);
     this.options.signal?.throwIfAborted();
-    this.context = await browser.newContext(this.contextOptions());
+    const server = await this.egress.start();
+    this.context = await browser.newContext({ ...this.contextOptions(), proxy: { server } });
     if (this.options.signal?.aborted === true) await this.context.close();
     this.options.signal?.throwIfAborted();
     this.lifecycle.activate();
@@ -166,6 +187,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     }
     await this.installRoutes(this.context);
     this.context.on("page", (page) => this.adoptPage(page));
+    this.context.on("close", () => { this.lost ??= "the browser closed"; });
     const page = await this.context.newPage();
     await page.goto(this.targetUrl, {
       waitUntil: "domcontentloaded",
@@ -193,7 +215,9 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
 
   private async installRoutes(context: BrowserContext): Promise<void> {
     assert(this.origin.length > 0, "routes need a target origin");
-    await context.route((url) => url.origin !== this.origin, (route) => this.guardOrigin(route));
+    await context.route((url) => url.origin !== this.origin, (route) =>
+      this.guardRequest(route).catch(() => undefined));
+    if (this.engine !== "webkit") return;
     const targetHost = new URL(this.origin).host;
     await context.routeWebSocket(
       (url) => url.host !== targetHost && isLocalHost(url.hostname),
@@ -205,15 +229,21 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     assert(this.faultsLeft.size <= FAULTS_MAX, "browser fault rules must stay bounded");
   }
 
-  private async guardOrigin(route: Route): Promise<void> {
-    const request = route.request();
-    const url = request.url();
-    assert(url.length > 0, "guarded request needs a URL");
-    const isPage = request.isNavigationRequest() && request.frame().parentFrame() === null;
-    if (!isPage && await this.egress.allows(new URL(url))) return route.continue();
-    const reason = isPage ? "navigation left the target" : "request to a private or unknown host";
+  private noteBlocked(url: string, reason: string): void {
+    assert(url.length > 0, "a blocked request needs a URL");
+    assert(reason.length > 0, "a blocked request needs a reason");
     this.signals.note(`${reason} and was blocked: ${url}`);
     this.signals.log("blocked", { url: url.slice(0, 400), reason });
+  }
+
+  private async guardRequest(route: Route): Promise<void> {
+    const request = route.request();
+    const url = new URL(request.url());
+    const isPage = request.isNavigationRequest() && !isInnerFrame(request);
+    const isLocal = url.protocol.startsWith("http") && isLocalHost(url.hostname);
+    if (!isPage && !isLocal) return route.continue();
+    this.noteBlocked(url.href, isPage ? "navigation left the target" : "request to a private host");
+    assert(url.origin !== this.origin, "the target itself is never blocked");
     return route.abort(isPage ? "aborted" : "blockedbyclient");
   }
 
@@ -249,6 +279,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     page.on("framenavigated", (frame) => {
       if (frame === page.mainFrame()) this.returnToTarget(page);
     });
+    page.on("crash", () => { this.lost ??= "the page crashed"; });
     page.on("dialog", (dialog) => void this.answerDialog(dialog));
     page.on("download", (download) =>
       this.signals.note(`download started: ${download.suggestedFilename()}`));
@@ -269,11 +300,12 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private isOnTarget(page: Page): boolean {
     const url = new URL(page.url());
     assert(url.protocol.length > 0, "page URL needs a protocol");
-    return url.origin === this.origin || url.protocol === "about:";
+    return url.origin === this.origin || ["about:", "chrome-error:"].includes(url.protocol);
   }
 
   private returnToTarget(page: Page): void {
-    if (this.isOnTarget(page)) return;
+    if (this.isOnTarget(page) || this.returns >= RETURNS_MAX) return;
+    this.returns += 1;
     assert(this.targetUrl.startsWith(this.origin), "target URL must be on the target origin");
     this.signals.note(`a redirect left the target and was undone: ${page.url()}`);
     this.signals.log("blocked", { url: page.url().slice(0, 400), reason: "redirect" });
@@ -311,7 +343,8 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
 
   page(): Page {
     const page = this.current;
-    if (page === null || page.isClosed()) throw new Error("the browser page is closed");
+    if (this.lost !== null) throw new BrowserLostError(this.lost);
+    if (page === null || page.isClosed()) throw new BrowserLostError("every page was closed");
     assert(this.lifecycle.current === "active", "browser page needs an active driver");
     return page;
   }
@@ -372,6 +405,15 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     return existsSync(path) ? relative : null;
   }
 
+  private async isPasswordField(args: Record<string, unknown>): Promise<boolean> {
+    const element = await resolveElement(this.page(), args, this.refMode).catch(() => null);
+    if (element === null) return false;
+    const kind = await element.getAttribute("type", { timeout: SETTLE_TIMEOUT_MS })
+      .catch(() => null);
+    assert(kind === null || typeof kind === "string", "a field type is text");
+    return kind?.toLowerCase() === "password";
+  }
+
   private async perform(
     name: string,
     args: Record<string, unknown>,
@@ -384,6 +426,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     let target: ElementTarget | null = null;
     let error: string | null = null;
     let summary = `${action} failed`;
+    const secret = action === "type" && await this.isPasswordField(args);
     try {
       if (typeof ref === "string" && this.refMode === "snapshot") {
         target = describeRef(this.lastTree, ref);
@@ -391,9 +434,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       summary = await performAction(this, action, args, target);
       await this.settle();
     } catch (caught) {
+      if (caught instanceof BrowserLostError) throw caught;
       error = errorText(caught);
     }
     const snapshot = await this.snapshot().catch(() => null);
+    if (this.lost !== null) throw new BrowserLostError(this.lost);
     const screenshot = await this.screenshot(stepSeq).catch(() => null);
     const durationMs = Math.round(performance.now() - startedAtMs);
     assert(durationMs >= 0, "browser action duration must be non-negative");
@@ -405,6 +450,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       screenshot,
       snapshot,
       target,
+      secret,
       signals: this.signals.takeFresh(),
     };
   }
@@ -445,7 +491,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   async storageState(): Promise<StorageState> {
     assert(this.context !== null, "storage state needs an open context");
     this.lifecycle.assertActive();
-    return this.context.storageState({ indexedDB: true });
+    const full = await this.context.storageState({ indexedDB: true });
+    if (JSON.stringify(full).length <= STORAGE_CHARS_MAX) return full;
+    const { cookies, origins } = await this.context.storageState();
+    const fits = JSON.stringify({ cookies, origins }).length <= STORAGE_CHARS_MAX;
+    return fits ? { cookies, origins } : { cookies: cookies.slice(0, COOKIES_MAX), origins: [] };
   }
 
   detectors(): BrowserDetectors {
@@ -456,7 +506,12 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     await this.close();
   }
 
-  async close(): Promise<BrowserToolArtifacts> {
+  close(): Promise<BrowserToolArtifacts> {
+    this.closing ??= this.finish().finally(() => this.egress.close());
+    return this.closing;
+  }
+
+  private async finish(): Promise<BrowserToolArtifacts> {
     this.options.signal?.removeEventListener("abort", this.onAbort);
     if (!this.lifecycle.close()) return { video: null, trace: null };
     const context = this.context;

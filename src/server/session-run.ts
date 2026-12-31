@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { assert } from "../manifest.ts";
+import { SecretMask } from "../qa/secrets.ts";
 import { createNotebook, recoverNotebook, viewNotebook, type Notebook } from "../qa/notebook.ts";
 import { Mission, missionSchedule, type MissionResult, type MissionState } from "../qa/mission.ts";
 import { buildReport, regressionsFrom, type QaReport } from "../qa/report.ts";
@@ -58,7 +59,8 @@ export function readMissionState(store: SessionStore, id: string): MissionState 
   if (notebook?.version !== 1 || !Array.isArray(notebook.charters)) return null;
   assert(Array.isArray(notebook.suspicions), "a stored notebook needs suspicions");
   assert(id.length > 0, "a stored notebook belongs to a session");
-  return { notebook, login: raw?.login ?? null };
+  const secrets = Array.isArray(raw?.secrets) ? raw.secrets : [];
+  return { notebook, login: raw?.login ?? null, secrets };
 }
 
 export function candidateReport(report: QaReport): SessionCandidateReport {
@@ -140,6 +142,7 @@ class SessionRun {
     if (type === "usage") this.update({ usage: data as unknown as UsageTotals });
     if (type === "recording" && this.recordings.length < RECORDINGS_MAX) {
       this.recordings.push(data as unknown as SessionRecording);
+      this.update({ artifacts: { ...this.record.artifacts, recordings: [...this.recordings] } });
     }
     if (type === "step") {
       const seq = this.record.stepCount + 1;
@@ -181,7 +184,8 @@ class SessionRun {
 
   private shell(profile: VerificationProfile | null) {
     const { targetRoot, targetInstance, verification } = this.record;
-    const wanted = verification?.driverConfig.shell.enabled ?? null;
+    const wanted = verification?.driverConfig.shell.enabled ??
+      (this.record.arm === "black-box" ? false : null);
     const available = profile?.shell.enabled === true && targetRoot !== null &&
       targetInstance !== null;
     if (wanted === true && !available) {
@@ -218,6 +222,7 @@ class SessionRun {
       state: {
         notebook: saved === null ? createNotebook() : recoverNotebook(saved.notebook),
         login: this.lease === null ? saved?.login ?? null : null,
+        secrets: saved?.secrets ?? [],
       },
       session: { model: createModel(this.record.model, id), usage, acceptsImages: true },
       artifactsDir: store.artifactsDir(id),
@@ -228,7 +233,7 @@ class SessionRun {
       engine: verification?.driverConfig.browser.engine ?? "chromium",
       faults: faultRulesFor(profile, verification?.driverConfig.faults.plan ?? null),
       shell: this.shell(profile),
-      beforeTurn: () => gate.waitIfPaused(signal),
+      beforeTurn: (jobSignal) => gate.waitIfPaused(jobSignal),
       onState: (state) => store.writeAgentState(id, state),
       onEvent: (type, data) => this.onMissionEvent(type, data),
     });
@@ -236,7 +241,7 @@ class SessionRun {
     return mission.run();
   }
 
-  private async runChecks(): Promise<CheckResult | null> {
+  private async runChecks(signal: AbortSignal): Promise<CheckResult | null> {
     const { targetRoot, verification, runsChecks, timeBudgetMs } = this.record;
     if (!runsChecks || targetRoot === null || verification === null) return null;
     const claims = readVerificationProfile(targetRoot)?.claims ?? [];
@@ -251,8 +256,9 @@ class SessionRun {
       shellBackend: verification.driverConfig.shell.driver,
       faultPlan: verification.driverConfig.faults.plan,
       artifactsDir: this.options.store.artifactPath(this.record.id, "checks"),
+      instance: `ck-${this.record.id}`,
       timeoutMs,
-      signal: this.options.signal,
+      signal,
     });
     this.options.emit("checks", { verdict: result.verdict, summary: result.summary });
     assert(result.verdict.length > 0, "checks need a verdict");
@@ -281,11 +287,15 @@ class SessionRun {
     if (targetRoot === null) return;
     const found = regressionsFrom(notebook, id, verification?.revision ?? null);
     assert(found.length <= notebook.suspicions.length, "regressions come from suspicions");
-    if (found.length > 0) upsertRegressions(targetRoot, found);
+    try {
+      if (found.length > 0) upsertRegressions(targetRoot, found);
+    } catch (error) {
+      this.options.emit("log", { channel: "regressions", data: { error: errorText(error) } });
+    }
   }
 
   private conclude(result: MissionResult, checks: CheckResult | null): void {
-    const { notebook } = result.state;
+    const notebook = new SecretMask(result.state.secrets).hideNotebook(result.state.notebook);
     const report = buildReport(notebook, result.groups);
     const { id } = this.record;
     const listed = (findings: readonly Finding[]): readonly Finding[] => findings.slice(0, 96);
@@ -310,12 +320,18 @@ class SessionRun {
 
   private async work(): Promise<void> {
     const { signal } = this.options;
-    const checks = this.runChecks().catch((error: unknown) => ({ error: errorText(error) }));
+    const halt = new AbortController();
+    const checks = this.runChecks(AbortSignal.any([signal, halt.signal]))
+      .catch((error: unknown) => ({ error: errorText(error) }));
     let result: MissionResult;
     try {
       signal.throwIfAborted();
       await this.provision();
       result = await this.explore();
+    } catch (error) {
+      halt.abort();
+      await checks;
+      throw error;
     } finally {
       await this.release();
     }
@@ -341,7 +357,7 @@ class SessionRun {
     const telemetry = this.saveTelemetry();
     this.record = {
       ...this.record,
-      artifacts: { ...this.record.artifacts, recordings: this.recordings, telemetry },
+      artifacts: { ...this.record.artifacts, telemetry },
     };
     const releases = await Promise.allSettled([this.proxy?.close(), this.lease?.release()]);
     for (const item of releases) {

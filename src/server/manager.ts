@@ -1,6 +1,7 @@
 import { resolveDiscoveryArms, ArmPolicyError, type DiscoveryArm } from "../core/arms.ts";
 import { assert } from "../manifest.ts";
 import { viewNotebook, type NotebookView } from "../qa/notebook.ts";
+import { SecretMask } from "../qa/secrets.ts";
 import { PauseGate } from "../verifier/human-control.ts";
 import {
   FreshTargetOrchestrator,
@@ -283,7 +284,8 @@ export class SessionManager {
   notebook(id: string): NotebookView | null {
     assert(id.length > 0, "a notebook needs a session id");
     const state = readMissionState(this.store, id);
-    return state === null ? null : viewNotebook(state.notebook);
+    if (state === null) return null;
+    return viewNotebook(new SecretMask(state.secrets).hideNotebook(state.notebook));
   }
 
   async start(raw: unknown): Promise<StartSessionsResponse> {
@@ -402,6 +404,12 @@ export class SessionManager {
   recover(): number {
     const interrupted = this.store.list().filter((session) =>
       session.finishedAt === null && ["queued", "running"].includes(session.status));
+    for (const session of interrupted.slice(RECOVERED_MAX)) {
+      this.store.writeMeta({
+        ...session, status: "failed", finishedAt: Date.now(),
+        error: "Too many sessions were interrupted by the restart. Start this one again.",
+      });
+    }
     let recovered = 0;
     for (const session of interrupted.slice(0, RECOVERED_MAX)) {
       if (this.active.has(session.id) || this.queued.has(session.id)) continue;

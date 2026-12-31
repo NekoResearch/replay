@@ -6,6 +6,7 @@ import type { BrowserSnapshot } from "../src/core/browser-snapshot.ts";
 import { isLocalHost } from "../src/server/browser-egress.ts";
 import { describeRef } from "../src/server/browser-elements.ts";
 import { BrowserDriver, closeSharedBrowsers } from "../src/server/browser.ts";
+import { BrowserLostError } from "../src/verifier/contracts.ts";
 
 const links = Array.from({ length: 120 }, (_, index) => `<a href="#${index}">L${index}</a>`);
 const PAGES: Readonly<Record<string, string>> = {
@@ -30,6 +31,7 @@ const PAGES: Readonly<Record<string, string>> = {
   "/errors": `<button onclick="fetch('/fail')">Fail</button>
     <button onclick="console.error('broken widget')">Log</button>
     <button onclick="setTimeout(()=>{throw new Error('boom')})">Throw</button>`,
+  "/pin": "<input type=password aria-label=Pin><input aria-label=Name>",
   "/drag": `<div id="a" draggable="true" role="button" aria-label="Card">Card</div>
     <div role="region" aria-label="Done" style="height:80px;border:1px solid"
     ondragover="event.preventDefault()" ondrop="this.textContent='dropped'">Lane</div>`,
@@ -44,6 +46,7 @@ beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "replay-browser-"));
   other = Bun.serve({
     port: 0,
+    websocket: { message: () => undefined },
     fetch: async (request) => {
       otherRequests.push(`${request.method} ${new URL(request.url).pathname}`);
       return new Response("<input name=user><input name=pass><button>Go</button>", {
@@ -54,8 +57,10 @@ beforeAll(() => {
   server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
+    websocket: { message: (socket, message) => void socket.send(message) },
     fetch: (request) => {
       const path = new URL(request.url).pathname;
+      if (path === "/echo" && server.upgrade(request, { data: undefined })) return undefined;
       if (path === "/leave") return Response.redirect(`http://localhost:${other.port}/login`);
       const body = PAGES[path];
       if (body === undefined) return new Response("nope", { status: 503 });
@@ -172,8 +177,8 @@ describe("egress", () => {
   test("a redirect off the target is undone and never receives credentials", () =>
     withBrowser("/twins", async (browser) => {
       const outcome = await browser.execute("navigate", { url: "/leave" }, 1);
-      expect(outcome.signals.join()).toContain("redirect left the target");
-      const after = await browser.execute("wait", { ms: 500 }, 2);
+      expect(outcome.signals.join()).toContain("went to a private or unknown host");
+      const after = await browser.execute("navigate", { url: "/twins" }, 2);
       expect(after.snapshot?.title).toBe("/twins");
       const login = await browser.login({
         path: "/leave", usernameSelector: "[name=user]", passwordSelector: "[name=pass]",
@@ -181,7 +186,7 @@ describe("egress", () => {
       }, { username: "admin", password: "hunter2" });
       expect(login.ok).toBe(false);
       expect(login.error).not.toContain("hunter2");
-      expect(otherRequests.every((request) => request === "GET /login")).toBe(true);
+      expect(otherRequests).toEqual([]);
     }), 60_000);
 
   test("page scripts cannot reach other local services", () =>
@@ -195,12 +200,38 @@ describe("egress", () => {
       expect(otherRequests.length).toBe(before);
     }), 30_000);
 
+  test("redirected requests and sockets cannot reach other local services", () =>
+    withBrowser("/twins", async (browser) => {
+      const results = await browser.page().evaluate(async (host) => Promise.all([
+        fetch("/leave", { mode: "no-cors" }).then(() => "reached", () => "blocked"),
+        new Promise<string>((done) => {
+          const socket = new WebSocket(`ws://${host}/socket`);
+          socket.onopen = () => done("reached");
+          socket.onerror = () => done("blocked");
+        }),
+      ]), `127.0.0.1:${other.port}`);
+      expect(results).toEqual(["blocked", "blocked"]);
+      expect(otherRequests).toEqual([]);
+    }), 30_000);
+
+  test("the page keeps its own sockets", () => withBrowser("/twins", async (browser) => {
+    const reply = await browser.page().evaluate(() => new Promise<string>((done) => {
+      const socket = new WebSocket(`ws://${location.host}/echo`);
+      socket.onopen = () => socket.send("hello");
+      socket.onmessage = (message) => done(String(message.data));
+      socket.onerror = () => done("failed");
+    }));
+    expect(reply).toBe("hello");
+  }), 30_000);
+
   test("private and local hosts are recognised", () => {
     const local = ["localhost", "app.localhost", "127.0.0.1", "[::1]", "10.1.2.3",
       "169.254.169.254", "192.168.1.1", "metadata.google.internal",
-      "printer", "[::ffff:127.0.0.1]"];
+      "printer", "[::ffff:127.0.0.1]", "172.31.0.1", "100.64.0.1", "0.0.0.0", "240.0.0.1", "[::]",
+      "[fe80::1]", "[fd00::1]", "[ff02::1]", "[2002:7f00:1::]", "[2001::1]", "[64:ff9b::7f00:1]"];
     expect(local.filter((host) => !isLocalHost(host))).toEqual([]);
-    expect(["example.com", "1.1.1.1", "fonts.gstatic.com"].filter(isLocalHost)).toEqual([]);
+    const open = ["example.com", "1.1.1.1", "172.32.0.1", "[2606:4700::1111]", "[2001:4860::8]"];
+    expect(open.filter(isLocalHost)).toEqual([]);
   });
 });
 
@@ -259,6 +290,31 @@ describe("signals and recording", () => {
     expect(existsSync(join(artifactsDir, "steps/0000.jpg"))).toBe(true);
     expect(readFileSync(join(artifactsDir, "trace.zip")).byteLength).toBeGreaterThan(1_000);
   }, 30_000);
+
+  test("a crashed page or a closed browser is reported as lost", async () => {
+    await withBrowser("/twins", async (browser) => {
+      await browser.page().context().close();
+      await expect(browser.execute("snapshot", {}, 1)).rejects.toThrow(BrowserLostError);
+    });
+    await withBrowser("/twins", async (browser) => {
+      await browser.page().goto("chrome://crash").catch(() => undefined);
+      await expect(browser.execute("snapshot", {}, 1)).rejects.toThrow(BrowserLostError);
+    });
+  }, 60_000);
+
+  test("two callers closing together both receive the recording", () =>
+    withBrowser("/twins", async (browser) => {
+      const [first, second] = await Promise.all([browser.close(), browser.close()]);
+      expect(first.video).not.toBeNull();
+      expect(second).toEqual(first);
+    }, { recording: "full" }), 60_000);
+
+  test("a password field is reported whatever its label says", () =>
+    withBrowser("/pin", async (browser, first) => {
+      const pin = await browser.execute("type", { ref: refOf(first, "Pin"), text: "2468" }, 1);
+      const name = await browser.execute("type", { ref: refOf(first, "Name"), text: "Ada" }, 2);
+      expect([pin.secret, name.secret]).toEqual([true, false]);
+    }), 30_000);
 
   test("abort closes the browser and later actions fail cleanly", async () => {
     const controller = new AbortController();

@@ -97,7 +97,7 @@ Both arms run the same loop as separate sessions with separate notebooks. The wh
 
 The server owns one Playwright browser process per engine. Every job gets its own context. Investigators start from the survey's cookies and storage. Reproducers start with no login and use their own data. Jobs in one session share the application's data, so charters name what they modify.
 
-Top-level navigation stays on the target origin, and redirects away from it are undone. Requests to other public origins are allowed because real apps need them. Requests to private, local or unresolvable hosts are blocked, except the target itself. Text typed into password-like fields is removed from events, and a run that typed one is never saved as a regression.
+Top-level navigation stays on the target origin, and redirects away from it are undone. Requests to other public origins are allowed because real apps need them. Connections to private, local or unresolvable hosts are blocked by a proxy inside the driver, except the target itself. Text typed into password fields is hidden in events, the notebook view and the report, and a run that typed one is never saved as a regression. The [design](design/charter-loop.md) lists the known gaps.
 
 Console errors, page errors and failed requests are shown to the agent on the action that caused them. They are hints, not findings. Shell commands run only inside an allow-listed target service, never on the host.
 

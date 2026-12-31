@@ -3,7 +3,7 @@ import { assert } from "../manifest.ts";
 import type { BrowserDetectors } from "../verifier/oracle.ts";
 
 export type BrowserLogChannel =
-  | "console" | "network" | "pageerror" | "blocked" | "fault" | "dialog" | "tab";
+  | "console" | "network" | "pageerror" | "blocked" | "fault" | "dialog";
 
 export interface BrowserLogEntry {
   readonly channel: BrowserLogChannel;

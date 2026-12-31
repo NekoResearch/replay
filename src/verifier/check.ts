@@ -44,6 +44,7 @@ export interface CheckRunOptions {
   readonly artifactsDir?: string | null;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly instance?: string;
 }
 
 export interface CheckCleanup {
@@ -373,7 +374,7 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
     timeoutMs: normalizeTimeout(options.timeoutMs),
     signal: options.signal,
     checkId,
-    instanceName: checkInstanceName(checkId),
+    instanceName: options.instance ?? checkInstanceName(checkId),
   };
   const artifactsDir = prepareArtifactsDir(paths.root, options.artifactsDir, checkId);
   assert(artifactsDir.length > 0, "check needs an artifacts directory");
@@ -402,6 +403,9 @@ class CheckRuntime {
     const { paths, manifest, instanceName, modeId } = this.input;
     this.revision = (await buildTarget(paths, manifest)).rev;
     this.started = true;
+    if (readInstanceState(paths, instanceName) !== null) {
+      await downTarget(paths, manifest, { name: instanceName, all: false });
+    }
     const up = await upTarget(paths, manifest, {
       name: instanceName, port: null, skipBuild: true, mode: modeId, rev: this.revision,
     });

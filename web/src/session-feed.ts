@@ -6,6 +6,7 @@ import { applyEvent, isActive } from "./session";
 import type { Notebook, SessionDetail, SessionEvent } from "./types";
 
 const NOTEBOOK_DELAY_MS = 300;
+const RECONNECT_DELAY_MS = 3_000;
 
 interface FeedHandlers {
   readonly onDetail: (detail: SessionDetail) => void;
@@ -25,6 +26,7 @@ function parseEvent(raw: string): SessionEvent | null {
 function startFeed(sessionId: string, handlers: FeedHandlers): () => void {
   let cancelled = false;
   let source: EventSource | null = null;
+  let timer: number | undefined;
   let lastSeq = 0;
   const refresh = async (): Promise<SessionDetail | null> => {
     try {
@@ -51,14 +53,21 @@ function startFeed(sessionId: string, handlers: FeedHandlers): () => void {
       void refresh();
     };
     source.onerror = () => {
-      if (!cancelled && source?.readyState === EventSource.CLOSED) void refresh();
+      if (cancelled || source?.readyState !== EventSource.CLOSED) return;
+      timer = window.setTimeout(connect, RECONNECT_DELAY_MS);
     };
   };
-  void refresh().then((detail) => {
-    if (!cancelled && detail !== null && isActive(detail.session)) open();
-  });
+  const connect = (): void => {
+    void refresh().then((detail) => {
+      if (cancelled) return;
+      if (detail === null) timer = window.setTimeout(connect, RECONNECT_DELAY_MS);
+      else if (isActive(detail.session)) open();
+    });
+  };
+  connect();
   return () => {
     cancelled = true;
+    window.clearTimeout(timer);
     source?.close();
   };
 }

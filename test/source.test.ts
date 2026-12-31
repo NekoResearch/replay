@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -68,6 +68,11 @@ describe("branch source context", () => {
     expect(slice.content).toContain("broken feature behavior");
     expect(() => readSourceFile(context, "../outside.txt")).toThrow(SourceContextError);
     expect(() => readSourceFile(context, ".git/config")).toThrow(SourceContextError);
+    expect(() => readSourceFile(context, ".GIT/config")).toThrow(SourceContextError);
+    writeFileSync(join(dir, ".env"), "KEY=secret\n");
+    symlinkSync(".env", join(dir, "settings.txt"));
+    expect(() => readSourceFile(context, ".env")).toThrow("not tracked");
+    expect(() => readSourceFile(context, "settings.txt")).toThrow("not tracked");
     expect(() => readSourceFile(context, "/etc/passwd")).toThrow(SourceContextError);
     expect(() => normalizeRepoRootPath("relative/path")).toThrow(SourceContextError);
   });

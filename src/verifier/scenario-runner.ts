@@ -47,6 +47,8 @@ export interface CheckLaneOptions {
   readonly probeBase?: (path: string) => Promise<HttpOracleResponse | null>;
 }
 
+const OUT_OF_TIME = { outcome: "inconclusive", reason: "check time ran out" } as const;
+
 interface Scenario {
   readonly label: string;
   readonly roleId: string | null;
@@ -55,7 +57,7 @@ interface Scenario {
 }
 
 interface ScenarioRun {
-  readonly outcome: "passed" | "failed" | "blocked";
+  readonly outcome: "passed" | "failed" | "blocked" | "inconclusive";
   readonly reason: string;
   readonly evidence: readonly string[];
 }
@@ -294,10 +296,13 @@ async function runScenario(
     session = new ScenarioSession(
       lane, lane.proxyUrl ?? entryUrl, `repro/${scenario.label}`, signal,
     );
-    return await replay(session, scenario);
+    const run = await replay(session, scenario);
+    return parent.aborted && run.outcome === "blocked" ? { ...run, ...OUT_OF_TIME } : run;
   } catch (error) {
+    const evidence = session?.evidence() ?? [];
+    if (parent.aborted) return { ...OUT_OF_TIME, evidence };
     const reason = signal.aborted ? "scenario stopped or timed out" : errorText(error);
-    return { outcome: "blocked", reason, evidence: session?.evidence() ?? [] };
+    return { outcome: "blocked", reason, evidence };
   } finally {
     await session?.close();
   }
@@ -310,7 +315,7 @@ async function checkClaim(
 ): Promise<ClaimOutcome> {
   assert(claim.id.length > 0, "claim needs an id");
   const run = signal.aborted
-    ? { outcome: "inconclusive" as const, reason: "check time ran out", evidence: [] }
+    ? { ...OUT_OF_TIME, evidence: [] }
     : await runScenario(lane, { ...claim, label: `claim-${claim.id}`, roleId: claim.role }, signal);
   assert(run.reason.length > 0, "claim outcome needs a reason");
   return { claimId: claim.id, title: claim.title, required: claim.required, ...run };
@@ -335,7 +340,9 @@ async function checkRegression(
     }
     const label = `${id}-${attempt}`;
     last = await runScenario(lane, { label, roleId: null, steps, oracle }, signal);
-    if (last.outcome === "blocked") return { ...base, ...last, reproduced, attempts: attempt };
+    if (last.outcome === "blocked" || last.outcome === "inconclusive") {
+      return { ...base, ...last, reproduced, attempts: attempt };
+    }
     if (last.outcome === "passed") reproduced += 1;
   }
   assert(last !== null, "a finished regression has a last run");
