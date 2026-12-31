@@ -125,13 +125,39 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     return this.lifecycle.current;
   }
 
-  async launch(): Promise<BrowserSnapshot> {
+  private untilAborted<T>(work: Promise<T>): Promise<T> {
+    const { signal } = this.options;
+    if (signal === undefined) return work;
+    work.catch(() => undefined);
+    return new Promise<T>((done, fail) => {
+      const abort = (): void => fail(signal.reason);
+      if (signal.aborted) return abort();
+      signal.addEventListener("abort", abort, { once: true });
+      work.then(done, fail).finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+
+  launch(): Promise<BrowserSnapshot> {
+    return this.untilAborted(this.open());
+  }
+
+  execute(
+    name: string,
+    args: Record<string, unknown>,
+    stepSeq: number,
+  ): Promise<BrowserObservation> {
+    return this.untilAborted(this.perform(name, args, stepSeq));
+  }
+
+  private async open(): Promise<BrowserSnapshot> {
     assert(this.lifecycle.current === "created", "browser driver can launch only once");
     this.options.signal?.throwIfAborted();
     mkdirSync(join(this.options.artifactsDir, "steps"), { recursive: true });
     const browser = await acquireBrowser(this.engine);
     this.options.signal?.throwIfAborted();
     this.context = await browser.newContext(this.contextOptions());
+    if (this.options.signal?.aborted === true) await this.context.close();
+    this.options.signal?.throwIfAborted();
     this.lifecycle.activate();
     this.options.signal?.addEventListener("abort", this.onAbort, { once: true });
     if (this.options.recording === "full") {
@@ -346,7 +372,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     return existsSync(path) ? relative : null;
   }
 
-  async execute(
+  private async perform(
     name: string,
     args: Record<string, unknown>,
     stepSeq: number,

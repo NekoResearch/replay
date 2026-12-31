@@ -1,8 +1,8 @@
 import { assert } from "../manifest.ts";
 
 export interface TokenPricing {
-  readonly inputPerMillion: number | null;
-  readonly outputPerMillion: number | null;
+  readonly inputPerToken: number;
+  readonly outputPerToken: number;
 }
 
 export interface UsageTotals {
@@ -80,12 +80,10 @@ export class UsageMeter {
     this.output += output;
     this.steps += 1;
     const reported = findReportedCost(step.providerMetadata, step.raw);
-    const { inputPerMillion, outputPerMillion } = this.pricing ??
-      { inputPerMillion: null, outputPerMillion: null };
     if (reported !== null) {
       this.cost += reported;
-    } else if (inputPerMillion !== null && outputPerMillion !== null) {
-      this.cost += (input * inputPerMillion + output * outputPerMillion) / 1_000_000;
+    } else if (this.pricing !== null) {
+      this.cost += input * this.pricing.inputPerToken + output * this.pricing.outputPerToken;
       this.estimated = true;
     } else {
       this.priced = false;

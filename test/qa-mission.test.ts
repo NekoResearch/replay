@@ -1,0 +1,253 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { APICallError } from "ai";
+import { createNotebook, type Notebook } from "../src/qa/notebook.ts";
+import { Mission, missionSchedule, type MissionOptions } from "../src/qa/mission.ts";
+import { UsageMeter } from "../src/qa/usage.ts";
+import { closeSharedBrowsers } from "../src/server/browser.ts";
+import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
+
+const PAGE = `<!doctype html><title>Items</title>
+<label>Name <input id=name></label><button id=add>Add item</button>
+<p id=total>Total 0</p><ul id=list></ul>
+<script>
+  let count = 0;
+  document.querySelector("#add").onclick = () => {
+    const item = document.createElement("li");
+    item.textContent = document.querySelector("#name").value || "untitled";
+    document.querySelector("#list").append(item);
+    count = Math.min(count + 1, 1);
+    document.querySelector("#total").textContent = "Total " + count;
+  };
+</script>`;
+
+let server: ReturnType<typeof Bun.serve>;
+let healthy = true;
+const directories: string[] = [];
+
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      if (!healthy) return new Response("down", { status: 503 });
+      const headers = new Headers({ "content-type": "text/html" });
+      if (new URL(request.url).pathname === "/login") headers.set("set-cookie", "session=survey");
+      const who = request.headers.get("cookie") ?? "nobody";
+      return new Response(`${PAGE}<p>Signed in as ${who}</p>`, { headers });
+    },
+  });
+});
+
+afterAll(async () => {
+  await closeSharedBrowsers();
+  await server.stop(true);
+  for (const directory of directories) rmSync(directory, { recursive: true, force: true });
+});
+
+const call = (tool: string, input: Record<string, unknown> = {}): ScriptedCall => ({ tool, input });
+const draft = (mission: string) => ({
+  area: "Items", mission, scenarios: ["Add two items, expect total 2"], risks: [],
+  startPath: "/", modifies: [],
+});
+const claim = {
+  title: "Total stays at 1", severity: "major", expected: "Total 2", actual: "Total 1",
+  steps: ["Click Add item twice"], startPath: "/",
+};
+const survey = (...missions: string[]): ScriptedCall[] => [
+  call("add_charters", { charters: missions.map(draft) }),
+  call("finish_survey", { surfaces: "One page with items." }),
+];
+const finish = [call("finish_charter", { outcome: "Checked." })];
+
+const addTwice = (text: string): ScriptedCall[] => {
+  const ref = refOf(text, 'button \\\\?"Add item\\\\?"');
+  return [call("click", { ref }), call("click", { ref })];
+};
+
+interface Observed {
+  readonly events: { readonly type: string; readonly data: Record<string, unknown> }[];
+  readonly states: Notebook[];
+}
+
+function setup(script: Script, extra: Partial<MissionOptions> = {}) {
+  const artifactsDir = mkdtempSync(join(tmpdir(), "replay-mission-"));
+  directories.push(artifactsDir);
+  const observed: Observed = { events: [], states: [] };
+  const usage = new UsageMeter(null, { tokens: 10_000_000, costUsd: 10 });
+  const model = scriptedModel(script);
+  const mission = new Mission({
+    brief: {
+      instruction: "Test the items page", targetUrl: `http://127.0.0.1:${server.port}/`,
+      arm: "black-box", source: null,
+    },
+    state: { notebook: createNotebook(), login: null },
+    session: { model, usage, acceptsImages: true },
+    artifactsDir, parallel: 3, schedule: missionSchedule(600_000, Date.now() + 600_000),
+    signal: AbortSignal.timeout(60_000), recording: "fast", engine: "chromium", faults: [],
+    shell: null, beforeTurn: async () => undefined, retryDelayMs: 1,
+    onState: (state) => observed.states.push(state.notebook),
+    onEvent: (type, data) => observed.events.push({ type, data }),
+    ...extra,
+  });
+  return { mission, observed, model, artifactsDir };
+}
+
+const happyPath: Script = ({ role, text, turn }) => {
+  if (role === "surveyor") {
+    return turn === 0 ? [call("navigate", { url: "/login" })] : survey("Totals", "Names");
+  }
+  if (role === "investigator") {
+    if (!text.includes("YOUR CHARTER C1")) return finish;
+    if (turn === 0) return addTwice(text);
+    return turn === 1 ? [call("file_suspicion", claim)] : finish;
+  }
+  if (role === "reproducer") {
+    if (turn === 0) return addTwice(text);
+    return [call("submit_verdict", {
+      outcome: "confirmed", reason: "Two items, total 1", steps: ["Click Add item twice"],
+      check: { kind: "text_present", text: "Total 1" },
+    })];
+  }
+  if (role === "planner") {
+    const again = text.includes("C3");
+    const more = again ? [] : [call("add_charters", { charters: [draft("Long names")] })];
+    return [...more, call("finish_planning", { reason: "Covered" })];
+  }
+  return [];
+};
+
+describe("mission", () => {
+  test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
+    const { mission, observed, model, artifactsDir } = setup(happyPath);
+    const { end, state } = await mission.run();
+    expect(end).toBe("completed");
+    expect(state.notebook.charters.map((item) => [item.origin, item.status])).toEqual([
+      ["survey", "done"], ["survey", "done"], ["replan", "done"],
+    ]);
+    const reproduction = state.notebook.suspicions[0]?.reproduction;
+    expect(reproduction?.outcome).toBe("confirmed");
+    expect(reproduction?.oracle).toEqual({ kind: "text_present", text: "Total 1" });
+    expect(reproduction?.scenario.map((step) => step.args)).toEqual(
+      Array(2).fill({ targetRole: "button", targetLabel: "Add item", targetIndex: 0 }),
+    );
+    for (const file of reproduction?.evidence ?? []) {
+      expect(existsSync(join(artifactsDir, file))).toBe(true);
+    }
+    const prompts = model.doGenerateCalls.map((options) => JSON.stringify(options.prompt));
+    const promptOf = (role: string) => prompts.find((prompt) => prompt.includes(role)) ?? "";
+    expect(promptOf("You are an investigator")).toContain("Signed in as session=survey");
+    expect(promptOf("You are the reproducer")).toContain("Signed in as nobody");
+    expect(promptOf("You are the reproducer")).not.toContain("YOUR CHARTER");
+    expect(observed.events.filter((event) => event.type === "recording").length).toBe(5);
+  }, 60_000);
+
+  test("runs investigators in parallel", async () => {
+    let running = 0;
+    let most = 0;
+    const { mission } = setup(async ({ role }) => {
+      if (role === "surveyor") return survey("One", "Two", "Three");
+      if (role !== "investigator") return [call("finish_planning", { reason: "Done" })];
+      running += 1;
+      most = Math.max(most, running);
+      await Bun.sleep(1_500);
+      running -= 1;
+      return finish;
+    });
+    await mission.run();
+    expect(most).toBe(3);
+  }, 60_000);
+
+  test("drops a check that is not true on the final page", async () => {
+    const { mission } = setup((turn) =>
+      turn.role === "reproducer" && turn.turn > 0
+      ? [call("submit_verdict", {
+        outcome: "confirmed", reason: "seen", steps: [], check: { kind: "text_present", text: "?" },
+      })]
+      : happyPath(turn));
+    const { state } = await mission.run();
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "confirmed", oracle: null, scenario: [],
+    });
+  }, 60_000);
+
+  test("asks the surveyor again, then reports a failed survey", async () => {
+    const { mission, observed } = setup(() => []);
+    const { end, detail } = await mission.run();
+    expect(end).toBe("survey_failed");
+    expect(detail).toContain("no charters");
+    expect(observed.events.filter((event) =>
+      event.type === "job" && event.data["state"] === "failed").length).toBe(2);
+  }, 60_000);
+
+  test("a quota failure stops every job and keeps the notebook", async () => {
+    const { mission, model } = setup((turn) => {
+      if (turn.role === "surveyor") return happyPath(turn);
+      throw new APICallError({
+        message: "Insufficient balance", statusCode: 402, url: "http://model",
+        requestBodyValues: {},
+      });
+    });
+    const { end, detail, state } = await mission.run();
+    expect([end, detail]).toEqual(["provider", "Insufficient balance"]);
+    expect(state.notebook.charters.every((item) => item.status === "queued")).toBe(true);
+    expect(model.doGenerateCalls.length).toBeLessThanOrEqual(5);
+  }, 60_000);
+
+  test("stops as blocked when the target stays down", async () => {
+    const { mission } = setup((turn) => {
+      if (turn.role === "surveyor" && turn.turn > 0) return survey("One", "Two", "Three");
+      if (turn.role === "surveyor") return happyPath(turn);
+      healthy = false;
+      throw new Error("model lost the page");
+    }, { parallel: 1 });
+    try {
+      expect((await mission.run()).end).toBe("target_unavailable");
+    } finally {
+      healthy = true;
+    }
+  }, 60_000);
+
+  test("the deadline ends hanging jobs and leaves open claims for the report", async () => {
+    const { mission } = setup(async (turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      const signal = turn.options.abortSignal;
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason as Error)));
+    }, {
+      parallel: 2,
+      schedule: {
+        surveyMs: 5_000, charterStopAtMs: Date.now() + 8_000,
+        finalizeAtMs: Date.now() + 9_000, deadlineAtMs: Date.now() + 10_000,
+      },
+    });
+    const { end, state } = await mission.run();
+    expect(end).toBe("deadline");
+    expect(state.notebook.suspicions[0]?.reproduction).toBeNull();
+  }, 60_000);
+
+  test("continues from a saved notebook without another survey", async () => {
+    const first = setup(happyPath);
+    const { state } = await first.mission.run();
+    const charters = state.notebook.charters.map((item) =>
+      item.id === "C2" ? { ...item, status: "queued" as const } : item);
+    const roles = new Set<string>();
+    const second = setup((turn) => {
+      roles.add(turn.role);
+      return happyPath(turn);
+    }, { state: { ...state, notebook: { ...state.notebook, charters, replans: 8 } } });
+    expect((await second.mission.run()).end).toBe("completed");
+    expect([...roles]).toEqual(["investigator"]);
+  }, 60_000);
+
+  test("the schedule leaves time to reproduce and to finish", () => {
+    const half = missionSchedule(1_800_000, 1_800_000);
+    expect(half).toEqual({
+      surveyMs: 270_000, charterStopAtMs: 1_530_000, finalizeAtMs: 1_746_000,
+      deadlineAtMs: 1_800_000,
+    });
+    const short = missionSchedule(120_000, 120_000);
+    expect(short).toMatchObject({ charterStopAtMs: 60_000, finalizeAtMs: 110_000 });
+  });
+});

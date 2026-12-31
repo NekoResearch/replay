@@ -17,13 +17,6 @@ import {
   VerificationProfileError,
   writeVerificationProfile,
 } from "../verifier/profile.ts";
-import { InvariantProfileError } from "../core/invariants/profile.ts";
-import {
-  InvariantProfileFileError,
-  readInvariantProfileLayer,
-  resolveInvariantProfile,
-  writeInvariantProfileFile,
-} from "./invariant-profile.ts";
 import { loadRegressions } from "../verifier/regressions.ts";
 import { SessionInputError } from "./manager.ts";
 import { normalizeRepoRootPath, SourceContextError } from "./source.ts";
@@ -205,37 +198,6 @@ function handleProfile(
   return errorResponse("method not allowed", 405);
 }
 
-function handleInvariantProfile(
-  method: string,
-  context: RuntimeContext,
-  body: Record<string, unknown>,
-): Response {
-  if (method === "GET") {
-    const profile = readInvariantProfileLayer(context.paths.root);
-    const binding = resolveInvariantProfile(context.paths.root, null);
-    return jsonResponse({
-      profile,
-      effective: binding.config,
-      id: binding.id,
-      revision: binding.revision,
-      hash: binding.hash,
-      source: binding.source,
-    });
-  }
-  if (method === "PUT" || method === "POST") {
-    const profile = writeInvariantProfileFile(context.paths.root, body);
-    const binding = resolveInvariantProfile(context.paths.root, null);
-    return jsonResponse({
-      profile,
-      id: binding.id,
-      revision: binding.revision,
-      hash: binding.hash,
-      source: binding.source,
-    });
-  }
-  return errorResponse("method not allowed", 405);
-}
-
 async function handleLifecycle(
   method: string,
   action: string,
@@ -362,8 +324,6 @@ function mapRuntimeError(error: unknown): Response {
     error instanceof SessionInputError ||
     error instanceof TargetInputError ||
     error instanceof VerificationProfileError ||
-    error instanceof InvariantProfileError ||
-    error instanceof InvariantProfileFileError ||
     error instanceof ManifestError ||
     error instanceof UsageError ||
     error instanceof TargetError ||
@@ -396,11 +356,6 @@ export async function handleTargetAuxApi(
       const body = method === "PUT" || method === "POST" ? await readOptionalBody(request) : null;
       const root = resolveRoot(target, body, url);
       return handleProfile(method, contextFor(target, root), body ?? {});
-    }
-    if (rest === "invariant-profile") {
-      const body = method === "PUT" || method === "POST" ? await readOptionalBody(request) : null;
-      const root = resolveRoot(target, body, url);
-      return handleInvariantProfile(method, contextFor(target, root), body ?? {});
     }
     if (rest === "regressions" && method === "GET") {
       const root = resolveRoot(target, null, url);

@@ -1,20 +1,21 @@
 import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
-import { BROWSER_ACTIONS_MAX } from "./core/limits.ts";
-import {
-  MAX_SESSION_TIME_BUDGET_MS,
-  MIN_SESSION_TIME_BUDGET_MS,
-} from "./core/time-budget.ts";
 import { ArmPolicyError, parseDiscoveryArms } from "./core/arms.ts";
+import {
+  PARALLEL_MAX,
+  TIME_BUDGET_MAX_MS,
+  TIME_BUDGET_MIN_MS,
+} from "./server/session-request.ts";
 
 export { CliError } from "./errors.ts";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:4174";
 const REQUEST_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 1_000;
-const WAIT_TIMEOUT_DEFAULT_SEC = 300;
-const WAIT_TIMEOUT_MAX_SEC = 900;
+const WAIT_GRACE_SEC = 600;
+const WAIT_TIMEOUT_MAX_SEC = 15_000;
+const REMOVED_RUN_FLAGS = ["--directions", "--max-steps"] as const;
 const CHROMIUM_INSTALL_TIMEOUT_MS = 10 * 60_000;
 const TERMINAL_STATUSES = new Set(["completed", "completed_deadline", "failed", "stopped"]);
 
@@ -24,7 +25,8 @@ interface SessionRow {
   readonly id: string;
   readonly status: string;
   readonly verdict: string;
-  readonly direction?: string | null;
+  readonly arm?: string | null;
+  readonly timeBudgetMs?: number;
   readonly summary?: string | null;
   readonly error?: string | null;
   readonly stepCount?: number;
@@ -232,11 +234,11 @@ async function ensureChromiumForRun(): Promise<void> {
 }
 
 function printSessionLine(session: SessionRow): void {
-  const direction = session.direction ? ` [${session.direction}]` : "";
+  const arm = session.arm ? ` [${session.arm}]` : "";
   const summary = session.summary ? ` · ${session.summary.slice(0, 80)}` : "";
   const steps = session.stepCount ?? 0;
   process.stdout.write(
-    `${session.id}${direction} ${session.status}/${session.verdict} steps=${steps}${summary}\n`,
+    `${session.id}${arm} ${session.status}/${session.verdict} steps=${steps}${summary}\n`,
   );
 }
 
@@ -316,7 +318,7 @@ async function commandShow(args: readonly string[]): Promise<number> {
       if (row["type"] === "step") {
         const data = row["data"] as Json;
         const step = String(data["seq"]);
-        const tool = String(data["tool"]);
+        const tool = `${String(data["job"])} ${String(data["action"])}`;
         const summary = String(data["summary"]);
         process.stdout.write(`  #${step} ${tool}: ${summary}\n`);
       }
@@ -470,21 +472,18 @@ async function commandRun(args: readonly string[]): Promise<number> {
   if (instruction === null || (url === null && !freshRun)) {
     throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
   }
-  const directionsRaw = flagValue(args, "--directions");
-  const directions = directionsRaw === null || directionsRaw === "auto"
-    ? directionsRaw
-    : parsePositiveInt(directionsRaw, "--directions", 1, 12);
-  const maxSteps = parsePositiveInt(
-    flagValue(args, "--max-steps"),
-    "--max-steps",
-    1,
-    BROWSER_ACTIONS_MAX,
+  for (const flag of REMOVED_RUN_FLAGS) {
+    if (!hasFlag(args, flag)) continue;
+    throw new CliError(`${flag} was removed; use --parallel, --time-budget-ms or --max-cost-usd`, 2);
+  }
+  const parallel = parsePositiveInt(
+    flagValue(args, "--parallel"), "--parallel", 1, PARALLEL_MAX,
   );
   const timeBudgetMs = parsePositiveInt(
     flagValue(args, "--time-budget-ms"),
     "--time-budget-ms",
-    MIN_SESSION_TIME_BUDGET_MS,
-    MAX_SESSION_TIME_BUDGET_MS,
+    TIME_BUDGET_MIN_MS,
+    TIME_BUDGET_MAX_MS,
   );
   const maxTokens = parsePositiveInt(
     flagValue(args, "--max-tokens"),
@@ -501,15 +500,14 @@ async function commandRun(args: readonly string[]): Promise<number> {
     }
     maxCostUsd = parsedCost;
   }
-  const timeoutSec =
-    parsePositiveInt(flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC) ??
-    WAIT_TIMEOUT_DEFAULT_SEC;
+  const timeoutFlag = parsePositiveInt(
+    flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC,
+  );
   const body: Record<string, unknown> = {
     targetUrl: url ?? undefined,
     instruction,
-    directions: directions ?? undefined,
+    parallel: parallel ?? undefined,
     recording: hasFlag(args, "--fast") ? "fast" : "full",
-    maxSteps: maxSteps ?? undefined,
     timeBudgetMs: timeBudgetMs ?? undefined,
     maxTokens: maxTokens ?? undefined,
     maxCostUsd: maxCostUsd ?? undefined,
@@ -529,6 +527,8 @@ async function commandRun(args: readonly string[]): Promise<number> {
     }
     return 0;
   }
+  const budgetsMs = sessions.map((session) => session.timeBudgetMs ?? TIME_BUDGET_MAX_MS);
+  const timeoutSec = timeoutFlag ?? Math.max(...budgetsMs) / 1_000 + WAIT_GRACE_SEC;
   const final = await waitForSessions(ids, timeoutSec);
   if (hasFlag(args, "--json")) {
     process.stdout.write(
@@ -561,71 +561,6 @@ async function commandPauseResume(args: readonly string[], resume: boolean): Pro
   return 0;
 }
 
-function takeoverArgs(action: string, args: readonly string[]): Record<string, unknown> {
-  const rawJson = flagValue(args, "--args");
-  if (rawJson !== null) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawJson);
-    } catch {
-      throw new CliError("--args must be a JSON object", 2);
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new CliError("--args must be a JSON object", 2);
-    }
-    return parsed as Record<string, unknown>;
-  }
-  const result: Record<string, unknown> = {};
-  const ref = flagValue(args, "--ref");
-  const text = flagValue(args, "--text");
-  const key = flagValue(args, "--key");
-  const url = flagValue(args, "--url");
-  const direction = flagValue(args, "--direction");
-  const amount = flagValue(args, "--amount");
-  if (ref !== null) {
-    result["ref"] = ref;
-  }
-  if (text !== null) {
-    result["text"] = text;
-  }
-  if (key !== null) {
-    result["key"] = key;
-  }
-  if (url !== null) {
-    result["url"] = url;
-  }
-  if (direction !== null) {
-    result["direction"] = direction;
-  }
-  if (amount !== null) {
-    const parsed = Number(amount);
-    if (!Number.isInteger(parsed)) {
-      throw new CliError("--amount must be an integer", 2);
-    }
-    result["amount"] = parsed;
-  }
-  assert(action.length > 0, "takeover action must not be empty");
-  return result;
-}
-
-async function commandTakeover(args: readonly string[]): Promise<number> {
-  const id = args.find((arg) => !arg.startsWith("--"));
-  const idIndex = id === undefined ? -1 : args.indexOf(id);
-  const action = idIndex >= 0 ? args[idIndex + 1] : undefined;
-  if (id === undefined || action === undefined || action.startsWith("--")) {
-    throw new CliError("takeover needs a session id and action", 2);
-  }
-  const actionArgs = args.slice(idIndex + 2);
-  const payload = { action, args: takeoverArgs(action, actionArgs) };
-  const result = await request(
-    "POST",
-    `/api/sessions/${encodeURIComponent(id)}/takeover`,
-    payload,
-  );
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  return 0;
-}
-
 async function commandSettings(args: readonly string[]): Promise<number> {
   const response = await request("GET", "/api/settings");
   if (hasFlag(args, "--json")) {
@@ -644,7 +579,7 @@ Session commands:
   list [--json]                            List sessions
   show <id> [--json]                       Show one session and its steps
   run --url URL --instruction TEXT         Start an agent run
-      [--directions auto|1..12] [--time-budget-ms N] [--max-steps N] [--fast]
+      [--parallel 1..8] [--time-budget-ms N] [--fast]
       [--max-tokens N] [--max-cost-usd N]
       [--target-root DIR] [--target-instance NAME]
       [--kind bootstrap|commit|pr|explore] [--fresh-targets|--no-fresh-targets]
@@ -656,9 +591,6 @@ Session commands:
   stop <id>                                Stop a running session
   pause <id>                               Pause before the next agent action
   resume <id>                              Resume a paused session
-  takeover <id> <action> [--args JSON]     Run one audited human action while paused
-      actions: snapshot|click|type|press|navigate|scroll|resize|back|reload
-      flags: --ref e1 --text TEXT --key KEY --url URL --direction down --amount 600
   settings [--json]                        Show model provider settings
 
 Environment:
@@ -673,7 +605,6 @@ const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise
   stop: commandStop,
   pause: (args) => commandPauseResume(args, false),
   resume: (args) => commandPauseResume(args, true),
-  takeover: commandTakeover,
   settings: commandSettings,
 };
 

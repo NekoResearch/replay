@@ -219,12 +219,13 @@ class TurnLoop {
   private async turn(): Promise<{ readonly calls: number; readonly ended: boolean }> {
     const { session, onText, onUsage } = this.options;
     const reply = await this.callWithRetry();
-    onUsage?.(session.usage.add({
+    const usage = session.usage.add({
       inputTokens: reply.usage.inputTokens,
       outputTokens: reply.usage.outputTokens,
       providerMetadata: reply.providerMetadata,
       raw: reply.usage.raw,
-    }));
+    });
+    onUsage?.(usage);
     if (reply.text.trim().length > 0) onText?.(reply.text.trim().slice(0, 4_000));
     this.messages.push(...reply.response.messages.filter((item) => item.role === "assistant"));
     const results: Extract<ModelMessage, { role: "tool" }>["content"] = [];
@@ -268,7 +269,8 @@ class TurnLoop {
       if (session.usage.exhausted()) {
         throw new FatalModelError("token or cost limit reached", "budget");
       }
-      if (!warned && (turnsLeft <= WIND_DOWN_TURNS || windDown?.aborted === true)) {
+      const runningOut = turnsMax > WIND_DOWN_TURNS * 2 && turnsLeft <= WIND_DOWN_TURNS;
+      if (!warned && (runningOut || windDown?.aborted === true)) {
         warned = true;
         turnsLeft = Math.min(turnsLeft, WIND_DOWN_TURNS);
         this.say("Time is nearly up. File anything you have already seen, then finish now.");

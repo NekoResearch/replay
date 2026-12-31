@@ -4,28 +4,6 @@ import type { VerificationKind } from "./verification.ts";
 export const DISCOVERY_ARMS = ["black-box", "white-box"] as const;
 export type DiscoveryArm = (typeof DISCOVERY_ARMS)[number];
 
-export interface DiscoveryArmPolicy {
-  readonly arm: DiscoveryArm;
-  readonly allowSource: boolean;
-  readonly allowReadFile: boolean;
-  readonly allowDiffInPrompt: boolean;
-}
-
-export const DISCOVERY_ARM_POLICIES: Readonly<Record<DiscoveryArm, DiscoveryArmPolicy>> = {
-  "black-box": {
-    arm: "black-box",
-    allowSource: false,
-    allowReadFile: false,
-    allowDiffInPrompt: false,
-  },
-  "white-box": {
-    arm: "white-box",
-    allowSource: true,
-    allowReadFile: true,
-    allowDiffInPrompt: true,
-  },
-};
-
 export class ArmPolicyError extends Error {
   constructor(message: string) {
     super(message);
@@ -109,38 +87,4 @@ export function resolveDiscoveryArms(
   const withoutWhiteBox = unique.filter((arm) => arm !== "white-box");
   assert(withoutWhiteBox.length <= unique.length, "arm filter must not grow");
   return withoutWhiteBox.length > 0 ? withoutWhiteBox : ["black-box"];
-}
-
-export function armPolicy(arm: DiscoveryArm): DiscoveryArmPolicy {
-  const policy = DISCOVERY_ARM_POLICIES[arm];
-  assert(policy !== undefined, "discovery arm policy must exist");
-  assert(policy.arm === arm, "discovery arm policy must match arm");
-  return policy;
-}
-
-export function armAllowsSource(arm: DiscoveryArm): boolean {
-  return armPolicy(arm).allowSource;
-}
-
-export function armAllowsReadFile(arm: DiscoveryArm): boolean {
-  return armPolicy(arm).allowReadFile;
-}
-
-export function armPromptLines(arm: DiscoveryArm): string[] {
-  const policy = armPolicy(arm);
-  if (policy.arm === "black-box") {
-    return [
-      "- Arm: black-box. You have no repository, no diff and no source file access.",
-      "- Treat the application as a black box through browser, shell and HTTP observations.",
-      "- Generic discovery lenses are exploratory seeds; your submitted discovery plan must " +
-        "turn them into concrete runtime checks.",
-    ];
-  }
-  return [
-    "- Arm: white-box. You receive the attached repository, changed files, diff and bounded " +
-      "read_file access.",
-    "- Use source inspection only to choose risk hypotheses and concrete test data.",
-    "- Code inspection is never a finding. Confirm behavior in the running application and " +
-      "record only a typed oracle over observed runtime state.",
-  ];
 }
