@@ -152,7 +152,7 @@ async function finished(store: SessionStore, id: string): Promise<SessionRecord>
   throw new Error(`session ${id} did not finish`);
 }
 
-describe("session lifecycle", () => {
+describe.concurrent("session lifecycle", () => {
   test("runs a session to a report, a regression and a done event", async () => {
     const { manager, store, start } = setup("happy");
     const repo = featureRepo("happy-repo");

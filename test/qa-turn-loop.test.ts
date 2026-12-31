@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { APICallError, type ModelMessage } from "ai";
 import { z } from "zod";
-import { compactTranscript, FatalModelError, runTurnLoop } from "../src/qa/turn-loop.ts";
+import {
+  compactTranscript, FatalModelError, runTurnLoop, type SessionModel,
+} from "../src/qa/turn-loop.ts";
 import { findReportedCost, UsageMeter } from "../src/qa/usage.ts";
 import { scriptedModel, type Script } from "./support/scripted-model.ts";
 
@@ -14,7 +16,7 @@ function apiError(statusCode: number, message: string): APICallError {
 
 function setup(script: Script, usage = new UsageMeter(null, limits)) {
   const model = scriptedModel(script);
-  const session = { model, usage, acceptsImages: true };
+  const session: SessionModel = { model, usage, acceptsImages: true };
   const seen: string[] = [];
   const run = (extra: { turnsMax?: number; signal?: AbortSignal; windDown?: AbortSignal } = {}) =>
     runTurnLoop({
@@ -89,6 +91,25 @@ describe("turn loop", () => {
     const caught = await spent.run().catch((error: unknown) => error);
     expect(caught).toMatchObject({ kind: "budget" });
     expect(spent.model.doGenerateCalls.length).toBe(2);
+  });
+
+  test("waits out a stated rate limit, for every job in the session", async () => {
+    let limited = 5;
+    const { run, session, model } = setup(() => {
+      if (limited === 0) return [done];
+      limited -= 1;
+      throw apiError(429, "You exceeded your current quota, check billing. Please retry in 0.05s.");
+    });
+    expect(await run()).toBe("finished");
+    expect(model.doGenerateCalls.length).toBe(6);
+    expect(session.resumeAtMs).toBeGreaterThan(Date.now() - 5_000);
+  });
+
+  test("stops waiting for a rate limit when the job is aborted", async () => {
+    const { run } = setup(() => { throw apiError(429, "Please retry in 60s."); });
+    const startedMs = performance.now();
+    await expect(run({ signal: AbortSignal.timeout(100) })).rejects.toThrow();
+    expect(performance.now() - startedMs).toBeLessThan(2_000);
   });
 
   test("continues with text when the provider rejects images", async () => {

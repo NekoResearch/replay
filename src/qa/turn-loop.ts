@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import {
   APICallError,
   generateText,
@@ -26,6 +27,7 @@ export interface SessionModel {
   readonly model: LanguageModel;
   readonly usage: UsageMeter;
   acceptsImages: boolean;
+  resumeAtMs?: number;
 }
 
 export interface TurnLoopOptions {
@@ -53,7 +55,9 @@ export class FatalModelError extends Error {
 
 const MODEL_TIMEOUT_MS = 120_000;
 const MODEL_ATTEMPTS_MAX = 3;
+const CALLS_PER_TURN_MAX = 60;
 const RETRY_DELAY_MS = 2_000;
+const RATE_DELAY_MAX_MS = 120_000;
 const TOOL_CALLS_PER_TURN_MAX = 8;
 const TURNS_LIMIT = 200;
 const WIND_DOWN_TURNS = 4;
@@ -76,6 +80,16 @@ export function isFatalProviderError(error: unknown): boolean {
   if (status === 401 || status === 402 || status === 403) return true;
   return /insufficient (balance|credit|quota)|quota (exceeded|exhausted)|usage limit|billing/i
     .test(errorText(error));
+}
+
+export function rateLimitDelayMs(error: unknown): number | null {
+  if (!APICallError.isInstance(error) || error.statusCode !== 429) return null;
+  const header = error.responseHeaders?.["retry-after"] ?? "";
+  const stated = /retry in ([\d.]+) ?s/i.exec(error.message)?.[1] ?? header;
+  const delayMs = Math.ceil(Number.parseFloat(stated) * 1_000);
+  if (!Number.isFinite(delayMs) || delayMs <= 0 || delayMs > RATE_DELAY_MAX_MS) return null;
+  assert(Number.isSafeInteger(delayMs), "a rate limit delay must be a whole number");
+  return delayMs;
 }
 
 function screenshotMessage(data: Uint8Array): ModelMessage {
@@ -173,25 +187,52 @@ class TurnLoop {
     return [400, 404, 415, 422].includes(status) && this.messages.some(hasScreenshot);
   }
 
+  private async sleep(delayMs: number): Promise<void> {
+    assert(delayMs >= 0, "sleep must be non-negative");
+    assert(delayMs <= RATE_DELAY_MAX_MS, "sleep must stay bounded");
+    const { signal } = this.options;
+    await setTimeout(delayMs, undefined, { signal }).catch(() => signal.throwIfAborted());
+  }
+
+  private async waitForRateLimit(): Promise<void> {
+    const { session } = this.options;
+    const waitMs = (session.resumeAtMs ?? 0) - Date.now();
+    assert(waitMs <= RATE_DELAY_MAX_MS, "a rate limit wait must stay bounded");
+    if (waitMs > 0) await this.sleep(waitMs);
+    assert(!this.options.signal.aborted, "a call may start only while the job runs");
+  }
+
+  private async recover(error: unknown, failures: number): Promise<number> {
+    assert(failures >= 0 && failures < MODEL_ATTEMPTS_MAX, "failures must stay bounded");
+    const { session, retryDelayMs = RETRY_DELAY_MS } = this.options;
+    const limitedMs = rateLimitDelayMs(error);
+    if (limitedMs !== null) {
+      session.resumeAtMs = Math.max(session.resumeAtMs ?? 0, Date.now() + limitedMs);
+      return failures;
+    }
+    if (isFatalProviderError(error)) throw new FatalModelError(errorText(error), "provider");
+    if (this.rejectsImages(error)) {
+      session.acceptsImages = false;
+      this.messages = dropOldScreenshots(this.messages, 0);
+      return failures + 1;
+    }
+    const failed = failures + 1;
+    if (failed < MODEL_ATTEMPTS_MAX) await this.sleep(retryDelayMs * failed * failed);
+    assert(failed > failures, "a failed call must count");
+    return failed;
+  }
+
   private async callWithRetry() {
-    const delayMs = this.options.retryDelayMs ?? RETRY_DELAY_MS;
-    assert(delayMs >= 0, "retry delay must be non-negative");
     let lastError: unknown = null;
-    for (let attempt = 1; attempt <= MODEL_ATTEMPTS_MAX; attempt += 1) {
+    let failures = 0;
+    for (let call = 0; call < CALLS_PER_TURN_MAX && failures < MODEL_ATTEMPTS_MAX; call += 1) {
+      await this.waitForRateLimit();
       try {
         return await this.callModel();
       } catch (error) {
         this.options.signal.throwIfAborted();
         lastError = error;
-        if (isFatalProviderError(error)) throw new FatalModelError(errorText(error), "provider");
-        if (this.rejectsImages(error)) {
-          this.options.session.acceptsImages = false;
-          this.messages = dropOldScreenshots(this.messages, 0);
-          continue;
-        }
-        if (attempt < MODEL_ATTEMPTS_MAX) {
-          await new Promise((done) => setTimeout(done, delayMs * attempt * attempt));
-        }
+        failures = await this.recover(error, failures);
       }
     }
     assert(lastError !== null, "exhausted retries need a cause");

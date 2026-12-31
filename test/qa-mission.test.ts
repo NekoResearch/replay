@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,10 @@ import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
 const PAGE = `<!doctype html><title>Items</title>
-<label>Name <input id=name></label><label>Password <input id=secret type=password></label><label>Old password <input type=password readonly></label><button id=add>Add item</button>
+<label>Name <input id=name></label>
+<label>Password <input id=secret type=password></label>
+<label>Old password <input type=password readonly></label>
+<button id=add>Add item</button>
 <p id=total>Total 0</p><ul id=list></ul>
 <script>
   let count = 0;
@@ -23,26 +26,30 @@ const PAGE = `<!doctype html><title>Items</title>
   };
 </script>`;
 
-let server: ReturnType<typeof Bun.serve>;
-let healthy = true;
 const directories: string[] = [];
 
-beforeAll(() => {
-  server = Bun.serve({
+const servers: ReturnType<typeof Bun.serve>[] = [];
+
+function startApp() {
+  const app = { url: "", healthy: true };
+  const server = Bun.serve({
     port: 0,
     fetch: (request) => {
-      if (!healthy) return new Response("down", { status: 503 });
+      if (!app.healthy) return new Response("down", { status: 503 });
       const headers = new Headers({ "content-type": "text/html" });
       if (new URL(request.url).pathname === "/login") headers.set("set-cookie", "session=survey");
       const who = request.headers.get("cookie") ?? "nobody";
       return new Response(`${PAGE}<p>Signed in as ${who}</p>`, { headers });
     },
   });
-});
+  servers.push(server);
+  app.url = `http://127.0.0.1:${server.port}/`;
+  return app;
+}
 
 afterAll(async () => {
   await closeSharedBrowsers();
-  await server.stop(true);
+  await Promise.all(servers.map((server) => server.stop(true)));
   for (const directory of directories) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -74,12 +81,13 @@ interface Observed {
 function setup(script: Script, extra: Partial<MissionOptions> = {}) {
   const artifactsDir = mkdtempSync(join(tmpdir(), "replay-mission-"));
   directories.push(artifactsDir);
+  const app = startApp();
   const observed: Observed = { events: [], states: [] };
   const usage = new UsageMeter(null, { tokens: 10_000_000, costUsd: 10 });
   const model = scriptedModel(script);
   const mission = new Mission({
     brief: {
-      instruction: "Test the items page", targetUrl: `http://127.0.0.1:${server.port}/`,
+      instruction: "Test the items page", targetUrl: app.url,
       arm: "black-box", source: null,
     },
     state: { notebook: createNotebook(), login: null },
@@ -91,7 +99,7 @@ function setup(script: Script, extra: Partial<MissionOptions> = {}) {
     onEvent: (type, data) => observed.events.push({ type, data }),
     ...extra,
   });
-  return { mission, observed, model, artifactsDir };
+  return { mission, observed, model, artifactsDir, app };
 }
 
 const happyPath: Script = ({ role, text, turn }) => {
@@ -118,7 +126,7 @@ const happyPath: Script = ({ role, text, turn }) => {
   return [];
 };
 
-describe("mission", () => {
+describe.concurrent("mission", () => {
   test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
     const { mission, observed, model, artifactsDir } = setup(happyPath);
     const { end, state } = await mission.run();
@@ -217,17 +225,13 @@ describe("mission", () => {
   }, 60_000);
 
   test("stops as blocked when the target stays down", async () => {
-    const { mission } = setup((turn) => {
+    const { mission, app } = setup((turn) => {
       if (turn.role === "surveyor" && turn.turn > 0) return survey("One", "Two", "Three");
       if (turn.role === "surveyor") return happyPath(turn);
-      healthy = false;
+      app.healthy = false;
       throw new Error("model lost the page");
     }, { parallel: 1 });
-    try {
-      expect((await mission.run()).end).toBe("target_unavailable");
-    } finally {
-      healthy = true;
-    }
+    expect((await mission.run()).end).toBe("target_unavailable");
   }, 60_000);
 
   test("the deadline ends hanging jobs and leaves open claims for the report", async () => {
