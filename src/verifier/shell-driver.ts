@@ -23,7 +23,6 @@ import {
   type ShellCapability,
   type ShellObservation,
 } from "./contracts.ts";
-import type { DeadlineView } from "../core/time-budget.ts";
 import { shellServiceAllowed, type VerificationProfile } from "./profile.ts";
 
 type CaptureExecFn = (
@@ -281,19 +280,9 @@ export class TargetShellDriver implements ShellCapability {
   private async runCapture(
     parsed: ParsedShellArgs,
     callSeq: number,
-    deadline?: DeadlineView,
     signal?: AbortSignal,
   ): Promise<ShellObservation> {
-    const remaining = deadline === undefined
-      ? parsed.timeoutMs
-      : deadline.sliceMs(parsed.timeoutMs, 1);
-    if (remaining <= 0) {
-      return invalidObservation(callSeq, parsed.service, "shell deadline reached");
-    }
-    if (remaining < SHELL_TIMEOUT_MIN_MS) {
-      return invalidObservation(callSeq, parsed.service, "shell deadline below minimum slice");
-    }
-    const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
+    const timeoutMs = parsed.timeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const onAbort = (): void => controller.abort();
@@ -339,7 +328,6 @@ export class TargetShellDriver implements ShellCapability {
     action: string,
     args: Record<string, unknown>,
     callSeq: number,
-    deadline?: DeadlineView,
     signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assertShellAction(action);
@@ -352,7 +340,7 @@ export class TargetShellDriver implements ShellCapability {
       assert(message.length > 0, "invalid shell args need a reason");
       return invalidObservation(callSeq, parsed.service, message);
     }
-    return this.runCapture(parsed.parsed, callSeq, deadline, signal);
+    return this.runCapture(parsed.parsed, callSeq, signal);
   }
 
   async cancel(): Promise<void> {

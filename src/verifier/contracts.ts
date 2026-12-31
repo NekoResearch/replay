@@ -1,7 +1,7 @@
 import { assert } from "../manifest.ts";
-import type { BrowserSnapshot } from "../server/types.ts";
-import type { BrowserDetectors, HttpOracleResponse } from "./oracle.ts";
-import type { DeadlineView } from "../core/time-budget.ts";
+import type { BrowserSnapshot } from "../core/browser-snapshot.ts";
+import type { ElementTarget } from "../server/browser-elements.ts";
+import type { BrowserDetectors } from "./oracle.ts";
 
 export const BROWSER_ENGINES = ["chromium", "firefox", "webkit"] as const;
 export type BrowserEngine = (typeof BROWSER_ENGINES)[number];
@@ -9,13 +9,21 @@ export type BrowserEngine = (typeof BROWSER_ENGINES)[number];
 export const BROWSER_ACTIONS = [
   "snapshot",
   "click",
+  "hover",
+  "drag",
   "type",
+  "select",
+  "upload",
   "press",
   "navigate",
+  "back",
+  "forward",
+  "reload",
   "scroll",
   "resize",
-  "back",
-  "reload",
+  "wait",
+  "tab",
+  "dialog",
 ] as const;
 export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
 
@@ -61,30 +69,27 @@ export interface BrowserToolArtifacts {
   readonly trace: string | null;
 }
 
-export type BrowserStability = "settled" | "loading" | "never_settled";
-
-export interface BrowserObservation extends DriverObservation {
+export interface BrowserObservation {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly error: string | null;
+  readonly durationMs: number;
   readonly screenshot: string | null;
   readonly snapshot: BrowserSnapshot | null;
-  readonly stability?: BrowserStability;
+  readonly target: ElementTarget | null;
+  readonly signals: readonly string[];
 }
 
 export interface BrowserCapability {
   readonly descriptor: DriverDescriptor;
-  launch(deadline?: DeadlineView): Promise<BrowserSnapshot>;
+  launch(): Promise<BrowserSnapshot>;
   execute(
     name: string,
     args: Record<string, unknown>,
     stepSeq: number,
-    deadline?: DeadlineView,
   ): Promise<BrowserObservation>;
   close(): Promise<BrowserToolArtifacts>;
-  cancel?(): Promise<void>;
-  blockedCount(): number;
-  errorCount(): number;
   detectors(): BrowserDetectors;
-  probeHttp?(path: string): Promise<HttpOracleResponse | null>;
-  networkPaths?(): readonly string[];
   lifecycleState(): DriverLifecycleState;
 }
 
@@ -106,7 +111,6 @@ export interface ShellCapability {
     action: string,
     args: Record<string, unknown>,
     callSeq: number,
-    deadline?: DeadlineView,
     signal?: AbortSignal,
   ): Promise<ShellObservation>;
   close(): Promise<void>;
@@ -129,19 +133,9 @@ export interface RoleCredentials {
 
 export interface AuthObservation {
   readonly ok: boolean;
-  readonly summary: string;
   readonly error: string | null;
   readonly screenshot: string | null;
   readonly snapshot: BrowserSnapshot | null;
-}
-
-export interface AuthCapability {
-  login(spec: RoleLoginSpec, credentials: RoleCredentials): Promise<AuthObservation>;
-}
-
-export interface DriverSet {
-  readonly browser: BrowserCapability | null;
-  readonly shell: ShellCapability | null;
 }
 
 export class DriverLifecycle {

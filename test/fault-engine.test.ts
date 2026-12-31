@@ -62,7 +62,6 @@ describe("bounded browser fault injection", () => {
     ];
     const driver = new BrowserDriver({
       targetUrl: baseUrl(),
-      sessionId: "s-test-12345678",
       artifactsDir: join(tempRoot, "chromium"),
       recording: "fast",
       engine: "chromium",
@@ -89,7 +88,6 @@ describe("bounded browser fault injection", () => {
     const delayLogs: BrowserLogEntry[] = [];
     const delayDriver = new BrowserDriver({
       targetUrl: baseUrl(),
-      sessionId: "s-test-12345681",
       artifactsDir: join(tempRoot, "delay"),
       recording: "fast",
       engine: "chromium",
@@ -114,7 +112,6 @@ describe("bounded browser fault injection", () => {
     const abortLogs: BrowserLogEntry[] = [];
     const abortDriver = new BrowserDriver({
       targetUrl: baseUrl(),
-      sessionId: "s-test-12345679",
       artifactsDir: join(tempRoot, "abort"),
       recording: "fast",
       engine: "chromium",
@@ -139,7 +136,6 @@ describe("ordered fault plan fallthrough", () => {
     const logs: BrowserLogEntry[] = [];
     const driver = new BrowserDriver({
       targetUrl: baseUrl(),
-      sessionId: "s-test-12345682",
       artifactsDir: join(tempRoot, "plan"),
       recording: "fast",
       engine: "chromium",
@@ -196,7 +192,6 @@ describe("alternate browser engine contract", () => {
     const logs: BrowserLogEntry[] = [];
     const driver = new BrowserDriver({
       targetUrl: baseUrl(),
-      sessionId: "s-test-12345680",
       artifactsDir: join(tempRoot, "webkit"),
       recording: "fast",
       engine: "webkit",

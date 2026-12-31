@@ -1,11 +1,6 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
-import type { BrowserSnapshot } from "../server/types.ts";
-import {
-  ExpressionError,
-  evaluatePredicate,
-  parseExpression,
-} from "../core/invariants/expression.ts";
+import { visibleText, type BrowserSnapshot } from "../core/browser-snapshot.ts";
 
 export class OracleError extends Error {
   constructor(message: string) {
@@ -51,12 +46,6 @@ export const oracleSchema = z.discriminatedUnion("kind", [
     .object({ kind: z.literal("url_absent"), text: z.string().min(1).max(MAX_TEXT_CHARS) })
     .strict(),
   z.object({ kind: z.literal("detector"), detector: z.enum(DETECTOR_KINDS) }).strict(),
-  z
-    .object({
-      kind: z.literal("layout_issue"),
-      text: z.string().min(1).max(MAX_TEXT_CHARS),
-    })
-    .strict(),
   z
     .object({
       kind: z.literal("shell_exit_zero"),
@@ -108,13 +97,6 @@ export const oracleSchema = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
-      kind: z.literal("metamorphic_unchanged"),
-      command: z.string().min(1).max(MAX_COMMAND_CHARS),
-      service: serviceSchema,
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal("mode_parity"),
       referenceMode: z.string().min(1).max(40).regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
       path: z.string().min(1).max(500).regex(PATH_PATTERN),
@@ -124,16 +106,6 @@ export const oracleSchema = z.discriminatedUnion("kind", [
         .max(200)
         .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/),
       relation: z.enum(["equal", "different"]).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("invariant_expression"),
-      invariantId: z.string().min(1).max(80)
-        .regex(/^[a-z0-9][a-z0-9._:-]{0,79}$/),
-      expression: z.string().min(1).max(1_000),
-      tolerance: z.number().finite().min(0).max(1_000_000).optional(),
-      collation: z.string().min(1).max(40).optional(),
     })
     .strict(),
   z
@@ -152,6 +124,17 @@ export const oracleSchema = z.discriminatedUnion("kind", [
 
 export type OracleSpec = z.infer<typeof oracleSchema>;
 
+const BROWSER_ORACLES: ReadonlySet<OracleSpec["kind"]> = new Set([
+  "text_present", "text_absent", "url_contains", "url_absent", "detector",
+  "persists_after_reload",
+]);
+
+export function oracleNeedsBrowser(oracle: OracleSpec): boolean {
+  assert(oracle.kind.length > 0, "oracle needs a kind");
+  assert(BROWSER_ORACLES.size === 6, "browser oracle kinds must stay complete");
+  return BROWSER_ORACLES.has(oracle.kind);
+}
+
 export function parseOracle(raw: unknown): OracleSpec {
   const parsed = oracleSchema.safeParse(raw);
   if (!parsed.success) {
@@ -162,16 +145,6 @@ export function parseOracle(raw: unknown): OracleSpec {
     throw new OracleError(detail.slice(0, 300));
   }
   const oracle = parsed.data;
-  if (oracle.kind === "invariant_expression") {
-    try {
-      parseExpression(oracle.expression);
-    } catch (error) {
-      if (error instanceof ExpressionError) {
-        throw new OracleError(`invariant expression invalid: ${error.message}`);
-      }
-      throw error;
-    }
-  }
   assert(oracle.kind.length > 0, "parsed oracle must have a kind");
   assert(JSON.stringify(oracle).length <= 3_000, "parsed oracle must stay bounded");
   return oracle;
@@ -181,10 +154,9 @@ export interface BrowserDetectors {
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
   readonly httpErrors: readonly string[];
-  readonly http4xxErrors?: readonly string[];
+  readonly http4xxErrors: readonly string[];
   readonly requestFailures: readonly string[];
-  readonly layoutIssues?: readonly string[];
-  readonly stuckLoading?: readonly string[];
+  readonly stuckLoading: readonly string[];
 }
 
 export function emptyDetectors(): BrowserDetectors {
@@ -196,22 +168,8 @@ export function emptyDetectors(): BrowserDetectors {
     httpErrors: [],
     http4xxErrors: [],
     requestFailures: [],
-    layoutIssues: [],
     stuckLoading: [],
   };
-}
-
-export function detectorIssueCount(detectors: BrowserDetectors): number {
-  assert(detectors !== null && detectors !== undefined, "detector count needs detectors");
-  assert(detectors.consoleErrors.length >= 0, "console errors must be a list");
-  return (
-    detectors.consoleErrors.length +
-    detectors.pageErrors.length +
-    detectors.httpErrors.length +
-    (detectors.http4xxErrors?.length ?? 0) +
-    detectors.requestFailures.length +
-    (detectors.stuckLoading?.length ?? 0)
-  );
 }
 
 export function detectorIssuesFor(
@@ -229,21 +187,21 @@ export function detectorIssuesFor(
     return detectors.httpErrors;
   }
   if (kind === "http_4xx") {
-    return detectors.http4xxErrors ?? [];
+    return detectors.http4xxErrors;
   }
   if (kind === "request_failure") {
     return detectors.requestFailures;
   }
   if (kind === "stuck_loading") {
-    return detectors.stuckLoading ?? [];
+    return detectors.stuckLoading;
   }
   return [
     ...detectors.pageErrors,
     ...detectors.consoleErrors,
     ...detectors.httpErrors,
-    ...(detectors.http4xxErrors ?? []),
+    ...detectors.http4xxErrors,
     ...detectors.requestFailures,
-    ...(detectors.stuckLoading ?? []),
+    ...detectors.stuckLoading,
   ];
 }
 
@@ -267,7 +225,6 @@ export interface OracleContext {
     command: string,
     service: string | null,
   ) => Promise<ShellOracleResult>;
-  readonly fetchStatus?: (path: string) => Promise<number | null>;
   readonly fetchHttp?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly fetchMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
   readonly fetchBase?: (path: string) => Promise<HttpOracleResponse | null>;
@@ -277,14 +234,6 @@ export interface OracleEvaluation {
   readonly passed: boolean;
   readonly blocked: boolean;
   readonly reason: string;
-}
-
-function snapshotHaystack(snapshot: BrowserSnapshot): string {
-  const labels = snapshot.elements.map((element) => `${element.role} ${element.label}`);
-  const text = [snapshot.title, snapshot.url, ...labels, snapshot.text].join("\n");
-  assert(text.length > 0, "snapshot haystack must not be empty");
-  assert(text.length <= 20_000, "snapshot haystack must stay bounded");
-  return text;
 }
 
 function snapshotEvaluation(
@@ -385,33 +334,16 @@ function jsonFieldValue(body: string, field: string): unknown {
   return current;
 }
 
-function layoutIssueEvaluation(text: string, ctx: OracleContext): OracleEvaluation {
-  assert(text.length <= 100_000, "layout evaluation text must be bounded");
-  assert(ctx !== null, "layout evaluation needs context");
-  assert(text.length > 0, "layout oracle needs warning text");
-  const warnings = ctx.snapshot?.layout ?? ctx.detectors.layoutIssues ?? [];
-  const matched = warnings.some((warning) => warning.includes(text));
-  return {
-    passed: matched,
-    blocked: false,
-    reason: matched
-      ? "layout warning matched observed page geometry"
-      : "layout warning was not observed in current page geometry",
-  };
-}
-
 async function httpOracleEvaluation(
   oracle: Extract<OracleSpec, { readonly kind: "http_status" | "http_json_equals" }>,
   ctx: OracleContext,
 ): Promise<OracleEvaluation> {
   assert(oracle.kind.length > 0, "HTTP oracle needs a kind");
   if (oracle.kind === "http_status") {
-    if (ctx.fetchStatus === undefined && ctx.fetchHttp === undefined) {
+    if (ctx.fetchHttp === undefined) {
       return { passed: false, blocked: true, reason: "HTTP oracle execution is unavailable" };
     }
-    const status = ctx.fetchStatus !== undefined
-      ? await ctx.fetchStatus(oracle.path)
-      : ((await ctx.fetchHttp?.(oracle.path))?.status ?? null);
+    const status = (await ctx.fetchHttp(oracle.path))?.status ?? null;
     const passed = status === oracle.expectStatus;
     return {
       passed,
@@ -517,46 +449,6 @@ async function differentialEvaluation(
   };
 }
 
-function invariantExpressionEvaluation(
-  oracle: Extract<OracleSpec, { readonly kind: "invariant_expression" }>,
-  ctx: OracleContext,
-): OracleEvaluation {
-  assert(oracle.expression.length > 0 && oracle.expression.length <= 1_000,
-    "invariant expression bounded");
-  assert(ctx !== null, "invariant expression evaluation needs context");
-  assert(oracle.invariantId.length > 0, "invariant expression needs invariant id");
-  if (ctx.snapshot === null) {
-    return { passed: false, blocked: true, reason: "browser snapshot is unavailable" };
-  }
-  let expression;
-  try {
-    expression = parseExpression(oracle.expression);
-  } catch (error) {
-    return {
-      passed: false,
-      blocked: true,
-      reason: error instanceof Error ? error.message : "invalid invariant expression",
-    };
-  }
-  const evaluated = evaluatePredicate(expression, {
-    symbols: ctx.snapshot.symbols ?? {},
-    tolerance: oracle.tolerance ?? 1e-9,
-    collation: oracle.collation ?? null,
-  });
-  if (evaluated.status === "unverifiable") {
-    return { passed: false, blocked: true, reason: evaluated.reason };
-  }
-  const passed = evaluated.status === "true";
-  assert(typeof passed === "boolean", "expression evaluation must be boolean");
-  return {
-    passed,
-    blocked: false,
-    reason: passed
-      ? `invariant ${oracle.invariantId} expression matched`
-      : `invariant ${oracle.invariantId} expression did not match`,
-  };
-}
-
 export async function evaluateOracle(
   oracle: OracleSpec,
   ctx: OracleContext,
@@ -567,7 +459,7 @@ export async function evaluateOracle(
   if (oracle.kind === "text_present") {
     return snapshotEvaluation(
       ctx.snapshot,
-      (snapshot) => snapshotHaystack(snapshot).includes(oracle.text),
+      (snapshot) => visibleText(snapshot).includes(oracle.text),
       "visible page matched text",
       "visible page did not contain text",
     );
@@ -575,7 +467,7 @@ export async function evaluateOracle(
   if (oracle.kind === "text_absent") {
     return snapshotEvaluation(
       ctx.snapshot,
-      (snapshot) => !snapshotHaystack(snapshot).includes(oracle.text),
+      (snapshot) => !visibleText(snapshot).includes(oracle.text),
       "visible page did not contain text",
       "visible page contained forbidden text",
     );
@@ -607,9 +499,6 @@ export async function evaluateOracle(
         : `detector ${oracle.detector} was clean`,
     };
   }
-  if (oracle.kind === "layout_issue") {
-    return layoutIssueEvaluation(oracle.text, ctx);
-  }
   if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
     return httpOracleEvaluation(oracle, ctx);
   }
@@ -619,11 +508,8 @@ export async function evaluateOracle(
   if (oracle.kind === "differential_json") {
     return differentialEvaluation(oracle, ctx);
   }
-  if (oracle.kind === "invariant_expression") {
-    return invariantExpressionEvaluation(oracle, ctx);
-  }
-  if (oracle.kind === "persists_after_reload" || oracle.kind === "metamorphic_unchanged") {
-    return { passed: false, blocked: true, reason: "oracle requires referee replay context" };
+  if (oracle.kind === "persists_after_reload") {
+    return { passed: false, blocked: true, reason: "a persistence check needs a browser session" };
   }
   return shellEvaluation(oracle, ctx);
 }

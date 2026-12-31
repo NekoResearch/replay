@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
-import type { DeadlineView } from "../core/time-budget.ts";
 import {
   DriverLifecycle,
   SHELL_OUTPUT_CHARS_MAX,
@@ -116,21 +115,11 @@ export class RemoteShellDriver implements ShellCapability {
   private async runRemote(
     parsed: ParsedShellArgs,
     callSeq: number,
-    deadline?: DeadlineView,
     signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assert(callSeq >= 1, "remote shell call sequence must be positive");
     const startedAt = performance.now();
-    const remaining = deadline === undefined
-      ? parsed.timeoutMs
-      : deadline.sliceMs(parsed.timeoutMs, 1);
-    if (remaining <= 0) {
-      return invalidObservation(callSeq, parsed.service, "shell deadline reached");
-    }
-    if (remaining < SHELL_TIMEOUT_MIN_MS) {
-      return invalidObservation(callSeq, parsed.service, "shell deadline below minimum slice");
-    }
-    const timeoutMs = Math.max(SHELL_TIMEOUT_MIN_MS, Math.min(parsed.timeoutMs, remaining));
+    const timeoutMs = parsed.timeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs + REMOTE_TIMEOUT_GRACE_MS);
     const onAbort = (): void => controller.abort();
@@ -202,7 +191,6 @@ export class RemoteShellDriver implements ShellCapability {
     action: string,
     args: Record<string, unknown>,
     callSeq: number,
-    deadline?: DeadlineView,
     signal?: AbortSignal,
   ): Promise<ShellObservation> {
     assertShellAction(action);
@@ -213,7 +201,7 @@ export class RemoteShellDriver implements ShellCapability {
     if (parsed.parsed === null) {
       return invalidObservation(callSeq, parsed.service, parsed.error ?? "invalid shell arguments");
     }
-    return this.runRemote(parsed.parsed, callSeq, deadline, signal);
+    return this.runRemote(parsed.parsed, callSeq, signal);
   }
 
   async cancel(): Promise<void> {
