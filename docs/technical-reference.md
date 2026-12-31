@@ -333,7 +333,7 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `model` | Optional `provider/model#variant` from the current catalog. |
 | `timeBudgetMs` | Integer from 120,000 to 14,400,000. Default 1,800,000. |
 | `parallel` | Jobs at once in one session, `1` to `8`. Default `4`. |
-| `maxTokens` | Token limit for the session. |
+| `maxTokens` | Token limit for the session. Default 100 million, at most 200 million. |
 | `maxCostUsd` | Cost limit for the session in US dollars. |
 | `recording` | `full` or `fast`. Default `full`. |
 | `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |

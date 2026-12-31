@@ -20,7 +20,8 @@ export const TIME_BUDGET_MAX_MS = 4 * 60 * 60_000;
 export const PARALLEL_MAX = 8;
 const TIME_BUDGET_DEFAULT_MS = 30 * 60_000;
 const PARALLEL_DEFAULT = 4;
-const TOKENS_DEFAULT = 20_000_000;
+export const TOKENS_MAX = 200_000_000;
+const TOKENS_DEFAULT = 100_000_000;
 const COST_USD_DEFAULT = 250;
 
 const optionalText = (max: number) =>
@@ -37,7 +38,7 @@ const requestSchema = z.object({
     "must be a valid http or https URL",
   ),
   timeBudgetMs: z.number().int().min(TIME_BUDGET_MIN_MS).max(TIME_BUDGET_MAX_MS).nullish(),
-  maxTokens: z.number().int().min(1_000).max(50_000_000).nullish(),
+  maxTokens: z.number().int().min(1_000).max(TOKENS_MAX).nullish(),
   maxCostUsd: z.number().positive().max(1_000).nullish(),
   parallel: z.number().int().min(1).max(PARALLEL_MAX).nullish(),
   targetRoot: optionalText(500),

@@ -6,6 +6,7 @@ import {
   PARALLEL_MAX,
   TIME_BUDGET_MAX_MS,
   TIME_BUDGET_MIN_MS,
+  TOKENS_MAX,
 } from "./server/session-request.ts";
 
 export { CliError } from "./errors.ts";
@@ -470,7 +471,7 @@ function runBody(args: readonly string[]): Record<string, unknown> {
     parallel: integer("--parallel", 1, PARALLEL_MAX),
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     timeBudgetMs: integer("--time-budget-ms", TIME_BUDGET_MIN_MS, TIME_BUDGET_MAX_MS),
-    maxTokens: integer("--max-tokens", 1_000, 50_000_000),
+    maxTokens: integer("--max-tokens", 1_000, TOKENS_MAX),
     maxCostUsd: costFlag(args),
     targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
