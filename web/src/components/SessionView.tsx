@@ -102,7 +102,7 @@ function SessionControls({
     return null;
   }
   return (
-    <CardAction className="flex flex-wrap items-center justify-end gap-2">
+    <CardAction className="row-span-1 flex flex-wrap items-center justify-end gap-2">
       <Button
         disabled={busy || session.status === "queued"}
         onClick={() => void send(paused ? "resume" : "pause")}
@@ -145,7 +145,10 @@ function SessionHeader({
           ) : null}
           {session.arm ? <ArmBadge arm={session.arm} /> : null}
         </CardTitle>
-        <CardDescription className="line-clamp-3 text-foreground" title={session.instruction}>
+        <CardDescription
+          className="col-span-full line-clamp-3 text-foreground"
+          title={session.instruction}
+        >
           {session.label ?? session.instruction}
         </CardDescription>
         <SessionControls events={events} session={session} />

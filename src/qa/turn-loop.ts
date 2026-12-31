@@ -109,7 +109,10 @@ function hasScreenshot(message: ModelMessage): boolean {
     message.content.some((part) => part.type === "file");
 }
 
-export function dropOldScreenshots(messages: readonly ModelMessage[], keep: number): ModelMessage[] {
+export function dropOldScreenshots(
+  messages: readonly ModelMessage[],
+  keep: number,
+): ModelMessage[] {
   assert(keep >= 0, "kept screenshots must be non-negative");
   const positions = messages.flatMap((message, index) => hasScreenshot(message) ? [index] : []);
   const dropped = new Set(positions.slice(0, Math.max(0, positions.length - keep)));

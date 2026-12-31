@@ -40,14 +40,11 @@ export const DRIVER_LIFECYCLE_STATES = ["created", "active", "closed"] as const;
 export type DriverLifecycleState = (typeof DRIVER_LIFECYCLE_STATES)[number];
 
 export const SHELL_COMMAND_CHARS_MAX = 2_000;
-export const SHELL_CALLS_MAX = 30;
 export const SHELL_TIMEOUT_MIN_MS = 1_000;
 export const SHELL_TIMEOUT_MAX_MS = 60_000;
 export const SHELL_TIMEOUT_DEFAULT_MS = 20_000;
-export const SHELL_TOTAL_MS_MAX = 120_000;
 export const SHELL_OUTPUT_CHARS_MAX = 16_000;
 export const SHELL_ARTIFACT_BYTES_MAX = 32_768;
-export const SHELL_SERVICES_MAX = 16;
 
 export interface DriverDescriptor {
   readonly id: string;

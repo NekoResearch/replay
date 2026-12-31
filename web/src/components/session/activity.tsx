@@ -332,6 +332,41 @@ export function RecordingsCard({ session }: { readonly session: SessionRecord })
   );
 }
 
+function JobSelect({
+  job,
+  lanes,
+  onSelectJob,
+}: {
+  readonly job: string | null;
+  readonly lanes: ReturnType<typeof lanesFrom>;
+  readonly onSelectJob: (job: string | null) => void;
+}) {
+  return (
+    <select
+      aria-label="Show activity of"
+      className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
+      onChange={(event) =>
+        onSelectJob(event.target.value === ALL_JOBS ? null : event.target.value)}
+      value={job ?? ALL_JOBS}
+    >
+      <option value={ALL_JOBS}>All jobs</option>
+      {lanes.map((lane) => (
+        <option key={lane.id} value={lane.id}>{laneName(lane)}</option>
+      ))}
+    </select>
+  );
+}
+
+interface ActivitySectionProps {
+  readonly session: SessionRecord;
+  readonly events: readonly SessionEvent[];
+  readonly steps: readonly Step[];
+  readonly lanes: ReturnType<typeof lanesFrom>;
+  readonly job: string | null;
+  readonly active: boolean;
+  readonly onSelectJob: (job: string | null) => void;
+}
+
 export function ActivitySection({
   session,
   events,
@@ -340,21 +375,10 @@ export function ActivitySection({
   job,
   active,
   onSelectJob,
-}: {
-  readonly session: SessionRecord;
-  readonly events: readonly SessionEvent[];
-  readonly steps: readonly Step[];
-  readonly lanes: ReturnType<typeof lanesFrom>;
-  readonly job: string | null;
-  readonly active: boolean;
-  readonly onSelectJob: (job: string | null) => void;
-}) {
+}: ActivitySectionProps) {
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   useEffect(() => setSelectedSeq(null), [job, session.id]);
-  const visible = useMemo(
-    () => job === null ? steps : steps.filter((step) => step.job === job),
-    [steps, job],
-  );
+  const visible = job === null ? steps : steps.filter((step) => step.job === job);
   const logs = useMemo(
     () => logsFrom(events).filter((line) => job === null || line.job === job),
     [events, job],
@@ -376,18 +400,7 @@ export function ActivitySection({
       />
       <Card className="min-w-0">
         <CardContent className="space-y-3">
-          <select
-            aria-label="Show activity of"
-            className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
-            onChange={(event) =>
-              onSelectJob(event.target.value === ALL_JOBS ? null : event.target.value)}
-            value={job ?? ALL_JOBS}
-          >
-            <option value={ALL_JOBS}>All jobs</option>
-            {lanes.map((lane) => (
-              <option key={lane.id} value={lane.id}>{laneName(lane)}</option>
-            ))}
-          </select>
+          <JobSelect job={job} lanes={lanes} onSelectJob={onSelectJob} />
           <Tabs defaultValue="steps">
             <TabsList className="w-full">
               <TabsTrigger value="steps">Steps</TabsTrigger>

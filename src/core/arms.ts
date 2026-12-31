@@ -19,27 +19,10 @@ function assertArm(value: unknown): DiscoveryArm {
   return value as DiscoveryArm;
 }
 
-export function parseDiscoveryArms(raw: unknown): DiscoveryArm[] | null {
-  if (raw === undefined || raw === null) {
-    return null;
-  }
-  if (raw === "both") {
-    return ["black-box", "white-box"];
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) {
-      throw new ArmPolicyError("discovery arm must not be empty");
-    }
-    if (trimmed.includes(",")) {
-      const parts = trimmed.split(",").map((part) => part.trim());
-      if (parts.length > DISCOVERY_ARMS.length) {
-        throw new ArmPolicyError("discovery arm list is too long");
-      }
-      return parseDiscoveryArms(parts);
-    }
-    return [assertArm(trimmed)];
-  }
+export function parseDiscoveryArms(value: unknown): DiscoveryArm[] | null {
+  if (value === undefined || value === null) return null;
+  if (value === "both") return [...DISCOVERY_ARMS];
+  const raw = typeof value === "string" ? value.split(",").map((part) => part.trim()) : value;
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > DISCOVERY_ARMS.length) {
     throw new ArmPolicyError("discoveryArms must be a non-empty array of black-box or white-box");
   }

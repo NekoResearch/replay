@@ -417,26 +417,16 @@ function HealthNotice({ health }: { readonly health: Health | null }) {
   return null;
 }
 
-function NewRunForm({
-  health,
-  selectedTargetId,
-  onSelectTargetId,
-  navigate,
-  onStarted,
-}: {
-  readonly health: Health | null;
-  readonly selectedTargetId: string | null;
-  readonly onSelectTargetId: (id: string) => void;
-  readonly navigate: (path: string) => void;
-  readonly onStarted: (sessions: SessionRecord[]) => void;
-}) {
-  const targets = useTargetsQuery().data?.targets ?? [];
-  const catalog = useModelCatalog();
+function useRunForm(
+  selectedTargetId: string | null,
+  defaultModel: string | null,
+  onStarted: (sessions: SessionRecord[]) => void,
+) {
   const [override, setOverride] = useState<string | null>(null);
   const [form, setForm] = useState(DEFAULT_FORM);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const model = override ?? catalog.defaultModel ?? "";
+  const model = override ?? defaultModel ?? "";
   const props: FormProps = {
     form, setField: (key, value) => setForm((previous) => ({ ...previous, [key]: value })),
   };
@@ -457,6 +447,29 @@ function NewRunForm({
       setBusy(false);
     }
   };
+  return { form, props, model, setOverride, busy, error, submit };
+}
+
+interface NewRunFormProps {
+  readonly health: Health | null;
+  readonly selectedTargetId: string | null;
+  readonly onSelectTargetId: (id: string) => void;
+  readonly navigate: (path: string) => void;
+  readonly onStarted: (sessions: SessionRecord[]) => void;
+}
+
+function NewRunForm({
+  health,
+  selectedTargetId,
+  onSelectTargetId,
+  navigate,
+  onStarted,
+}: NewRunFormProps) {
+  const targets = useTargetsQuery().data?.targets ?? [];
+  const catalog = useModelCatalog();
+  const { form, props, model, setOverride, busy, error, submit } = useRunForm(
+    selectedTargetId, catalog.defaultModel, onStarted,
+  );
   return (
     <Card>
       <CardHeader>

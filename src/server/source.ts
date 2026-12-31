@@ -415,7 +415,8 @@ export async function searchSource(
   ], SEARCH_TIMEOUT_MS);
   if (result.timedOut) throw new SourceContextError("source search timed out");
   if (result.code > 1) {
-    throw new SourceContextError(`source search failed: ${truncateText(result.stderr.trim(), 200)}`);
+    const reason = truncateText(result.stderr.trim(), 200);
+    throw new SourceContextError(`source search failed: ${reason}`);
   }
   const lines = result.stdout.split("\n").filter((item) => item.length > 0);
   if (lines.length === 0) return "No matches.";

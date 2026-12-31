@@ -112,6 +112,40 @@ export class RemoteShellDriver implements ShellCapability {
     return headers;
   }
 
+  private async requestExec(
+    parsed: ParsedShellArgs,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof REMOTE_RESPONSE_SCHEMA>> {
+    assert(parsed.command.length > 0, "remote shell needs a command");
+    const response = await this.fetchImpl(this.endpoint.toString(), {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({
+        action: "exec",
+        service: parsed.service,
+        command: parsed.command,
+        timeoutMs: parsed.timeoutMs,
+        outputCharsMax: SHELL_OUTPUT_CHARS_MAX,
+      }),
+      signal,
+    });
+    if (!response.ok) throw new Error(`remote runner returned HTTP ${response.status}`);
+    const body = await readBoundedHttpBody(response, JSON_BODY_CHARS_MAX, JSON_BODY_BYTES_MAX);
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(body);
+    } catch {
+      throw new Error("remote runner returned invalid JSON");
+    }
+    const checked = REMOTE_RESPONSE_SCHEMA.safeParse(decoded);
+    if (!checked.success) throw new Error("remote runner response failed schema validation");
+    if (checked.data.stdout.length + checked.data.stderr.length > SHELL_OUTPUT_CHARS_MAX) {
+      throw new Error("remote runner output exceeds the combined output limit");
+    }
+    assert(checked.data.exitCode >= -1, "remote exit code out of range");
+    return checked.data;
+  }
+
   private async runRemote(
     parsed: ParsedShellArgs,
     callSeq: number,
@@ -127,40 +161,7 @@ export class RemoteShellDriver implements ShellCapability {
     else signal?.addEventListener("abort", onAbort, { once: true });
     this.activeController = controller;
     try {
-      const response = await this.fetchImpl(this.endpoint.toString(), {
-        method: "POST",
-        headers: this.headers(),
-        body: JSON.stringify({
-          action: "exec",
-          service: parsed.service,
-          command: parsed.command,
-          timeoutMs,
-          outputCharsMax: SHELL_OUTPUT_CHARS_MAX,
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`remote runner returned HTTP ${response.status}`);
-      }
-      const rawBody = await readBoundedHttpBody(
-        response,
-        JSON_BODY_CHARS_MAX,
-        JSON_BODY_BYTES_MAX,
-      );
-      let decoded: unknown;
-      try {
-        decoded = JSON.parse(rawBody);
-      } catch {
-        throw new Error("remote runner returned invalid JSON");
-      }
-      const parsedResponse = REMOTE_RESPONSE_SCHEMA.safeParse(decoded);
-      if (!parsedResponse.success) {
-        throw new Error("remote runner response failed schema validation");
-      }
-      const data = parsedResponse.data;
-      if (data.stdout.length + data.stderr.length > SHELL_OUTPUT_CHARS_MAX) {
-        throw new Error("remote runner output exceeds the combined output limit");
-      }
+      const data = await this.requestExec(parsed, controller.signal);
       const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
       assert(durationMs >= 0, "remote shell duration must be non-negative");
       assert(data.exitCode >= -1 && data.exitCode <= 255, "remote exit code out of range");

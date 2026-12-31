@@ -89,6 +89,7 @@ async function request(method: string, path: string, body?: unknown): Promise<Js
 }
 
 function flagValue(args: readonly string[], name: string): string | null {
+  assert(name.startsWith("--"), "a flag name starts with two dashes");
   const index = args.indexOf(name);
   if (index === -1) {
     return null;
@@ -113,6 +114,7 @@ function parsePositiveInt(
   if (raw === null) {
     return null;
   }
+  assert(min <= max, "an integer flag needs an ordered range");
   const value = Number(raw);
   if (!Number.isInteger(value) || value < min || value > max) {
     throw new CliError(`${name} must be an integer in [${min}, ${max}]`, 2);
@@ -256,6 +258,8 @@ async function waitForSessions(
   ids: readonly string[],
   timeoutSec: number,
 ): Promise<SessionRow[]> {
+  assert(ids.length > 0, "waiting needs at least one session");
+  assert(timeoutSec > 0, "waiting needs a positive timeout");
   const deadline = Date.now() + timeoutSec * 1_000;
   const latest = new Map<string, SessionRow>();
   for (;;) {
@@ -386,81 +390,63 @@ function buildCliDriverConfig(
   return driverConfig;
 }
 
+function switchValue(args: readonly string[], on: string, off: string): boolean | undefined {
+  assert(on.startsWith("--") && off.startsWith("--"), "switches must be flags");
+  assert(on !== off, "a switch needs two different flags");
+  if (hasFlag(args, on)) return true;
+  return hasFlag(args, off) ? false : undefined;
+}
+
+function armsFlag(args: readonly string[]): readonly string[] | undefined {
+  const raw = flagValue(args, "--arms");
+  if (raw === null) return undefined;
+  try {
+    const arms = parseDiscoveryArms(raw);
+    assert(arms !== null && arms.length > 0, "given arms must parse to at least one arm");
+    return arms;
+  } catch (error) {
+    if (error instanceof ArmPolicyError) throw new CliError(`--arms: ${error.message}`, 2);
+    throw error;
+  }
+}
+
 function parseVerificationFlags(args: readonly string[]): Record<string, unknown> | null {
-  const kind = flagValue(args, "--kind");
-  const revision = flagValue(args, "--revision");
-  const base = flagValue(args, "--base");
-  const mode = flagValue(args, "--mode");
-  const engine = flagValue(args, "--browser-engine");
-  const freshRaw = hasFlag(args, "--fresh-targets")
-    ? true
-    : hasFlag(args, "--no-fresh-targets")
-      ? false
-      : undefined;
-  const shellRaw = hasFlag(args, "--shell")
-    ? true
-    : hasFlag(args, "--no-shell")
-      ? false
-      : undefined;
   const shellDriver = flagValue(args, "--shell-driver");
   if (shellDriver !== null && shellDriver !== "target-exec" && shellDriver !== "remote-http") {
     throw new CliError("--shell-driver must be target-exec or remote-http", 2);
   }
-  const faultPlan = flagValue(args, "--fault-plan");
-  const armsRaw = flagValue(args, "--arms");
-  let discoveryArms: readonly string[] | null = null;
-  if (armsRaw !== null) {
-    try {
-      discoveryArms = parseDiscoveryArms(armsRaw);
-    } catch (error) {
-      if (error instanceof ArmPolicyError) {
-        throw new CliError(`--arms: ${error.message}`, 2);
-      }
-      throw error;
-    }
-  }
-  const provided =
-    kind !== null ||
-    revision !== null ||
-    base !== null ||
-    mode !== null ||
-    engine !== null ||
-    freshRaw !== undefined ||
-    shellRaw !== undefined ||
-    shellDriver !== null ||
-    faultPlan !== null ||
-    discoveryArms !== null;
-  if (!provided) {
-    return null;
-  }
-  assert(provided, "verification flags must be present");
-  const verification: Record<string, unknown> = {};
-  if (kind !== null) {
-    verification["kind"] = kind;
-  }
-  if (revision !== null) {
-    verification["revision"] = revision;
-  }
-  if (base !== null) {
-    verification["base"] = base;
-  }
-  if (mode !== null) {
-    verification["mode"] = mode;
-  }
-  if (freshRaw !== undefined) {
-    verification["freshTargets"] = freshRaw;
-  }
-  if (discoveryArms !== null) {
-    verification["discoveryArms"] = discoveryArms;
-  }
-  const driverConfig = buildCliDriverConfig(engine, shellRaw, shellDriver, faultPlan);
-  if (driverConfig !== undefined) {
-    verification["driverConfig"] = driverConfig;
-  }
-  return verification;
+  assert(shellDriver === null || shellDriver.length > 0, "a shell driver needs a name");
+  const fields: Record<string, unknown> = {
+    kind: flagValue(args, "--kind") ?? undefined,
+    revision: flagValue(args, "--revision") ?? undefined,
+    base: flagValue(args, "--base") ?? undefined,
+    mode: flagValue(args, "--mode") ?? undefined,
+    freshTargets: switchValue(args, "--fresh-targets", "--no-fresh-targets"),
+    discoveryArms: armsFlag(args),
+    driverConfig: buildCliDriverConfig(
+      flagValue(args, "--browser-engine"),
+      switchValue(args, "--shell", "--no-shell"),
+      shellDriver,
+      flagValue(args, "--fault-plan"),
+    ),
+  };
+  const given = Object.entries(fields).filter(([, value]) => value !== undefined);
+  assert(given.length <= 7, "verification flags must stay bounded");
+  return given.length === 0 ? null : Object.fromEntries(given);
 }
 
-async function commandRun(args: readonly string[]): Promise<number> {
+function costFlag(args: readonly string[]): number | undefined {
+  const raw = flagValue(args, "--max-cost-usd");
+  if (raw === null) return undefined;
+  const cost = Number(raw);
+  if (!Number.isFinite(cost) || cost <= 0 || cost > 1_000) {
+    throw new CliError("--max-cost-usd must be a number in (0, 1000]", 2);
+  }
+  assert(cost > 0, "a cost limit must be positive");
+  return cost;
+}
+
+function runBody(args: readonly string[]): Record<string, unknown> {
   for (const flag of REMOVED_RUN_FLAGS) {
     if (!hasFlag(args, flag)) continue;
     const instead = "use --parallel, --time-budget-ms or --max-cost-usd";
@@ -470,74 +456,50 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const targetRoot = flagValue(args, "--target-root");
   const instruction = flagValue(args, "--instruction");
   const verification = parseVerificationFlags(args);
-  const freshRun = verification !== null &&
-    verification["kind"] !== undefined &&
-    verification["kind"] !== "explore" &&
-    targetRoot !== null;
-  if (instruction === null || (url === null && !freshRun)) {
+  const kind = verification?.["kind"];
+  const fresh = kind !== undefined && kind !== "explore" && targetRoot !== null;
+  if (instruction === null || (url === null && !fresh)) {
     throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
   }
-  const parallel = parsePositiveInt(
-    flagValue(args, "--parallel"), "--parallel", 1, PARALLEL_MAX,
-  );
-  const timeBudgetMs = parsePositiveInt(
-    flagValue(args, "--time-budget-ms"),
-    "--time-budget-ms",
-    TIME_BUDGET_MIN_MS,
-    TIME_BUDGET_MAX_MS,
-  );
-  const maxTokens = parsePositiveInt(
-    flagValue(args, "--max-tokens"),
-    "--max-tokens",
-    1_000,
-    50_000_000,
-  );
-  const maxCostRaw = flagValue(args, "--max-cost-usd");
-  let maxCostUsd: number | null = null;
-  if (maxCostRaw !== null) {
-    const parsedCost = Number(maxCostRaw);
-    if (!Number.isFinite(parsedCost) || parsedCost <= 0 || parsedCost > 1_000) {
-      throw new CliError("--max-cost-usd must be a number in (0, 1000]", 2);
-    }
-    maxCostUsd = parsedCost;
-  }
-  const timeoutFlag = parsePositiveInt(
-    flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC,
-  );
-  const body: Record<string, unknown> = {
+  assert(instruction.length > 0, "a run needs instruction text");
+  const integer = (flag: string, min: number, max: number): number | undefined =>
+    parsePositiveInt(flagValue(args, flag), flag, min, max) ?? undefined;
+  return {
     targetUrl: url ?? undefined,
     instruction,
-    parallel: parallel ?? undefined,
+    parallel: integer("--parallel", 1, PARALLEL_MAX),
     recording: hasFlag(args, "--fast") ? "fast" : "full",
-    timeBudgetMs: timeBudgetMs ?? undefined,
-    maxTokens: maxTokens ?? undefined,
-    maxCostUsd: maxCostUsd ?? undefined,
+    timeBudgetMs: integer("--time-budget-ms", TIME_BUDGET_MIN_MS, TIME_BUDGET_MAX_MS),
+    maxTokens: integer("--max-tokens", 1_000, 50_000_000),
+    maxCostUsd: costFlag(args),
     targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
     verification: verification ?? undefined,
   };
+}
+
+function printRun(args: readonly string[], result: Json, sessions: SessionRow[]): void {
+  assert(Object.keys(result).length > 0, "a run result must not be empty");
+  if (hasFlag(args, "--json")) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  else printSessionsHuman(sessions);
+}
+
+async function commandRun(args: readonly string[]): Promise<number> {
+  const body = runBody(args);
+  const timeoutFlag = parsePositiveInt(
+    flagValue(args, "--timeout"), "--timeout", 1, WAIT_TIMEOUT_MAX_SEC,
+  );
   await ensureChromiumForRun();
   const started = await request("POST", "/api/sessions", body);
   const sessions = sessionsOf(started);
-  const ids = sessions.map((session) => session.id);
   if (!hasFlag(args, "--wait")) {
-    if (hasFlag(args, "--json")) {
-      process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
-    } else {
-      printSessionsHuman(sessions);
-    }
+    printRun(args, started, sessions);
     return 0;
   }
   const budgetsMs = sessions.map((session) => session.timeBudgetMs ?? TIME_BUDGET_MAX_MS);
   const timeoutSec = timeoutFlag ?? Math.max(...budgetsMs) / 1_000 + WAIT_GRACE_SEC;
-  const final = await waitForSessions(ids, timeoutSec);
-  if (hasFlag(args, "--json")) {
-    process.stdout.write(
-      `${JSON.stringify({ groupId: started["groupId"] ?? null, sessions: final }, null, 2)}\n`,
-    );
-  } else {
-    printSessionsHuman(final);
-  }
+  const final = await waitForSessions(sessions.map((session) => session.id), timeoutSec);
+  printRun(args, { groupId: started["groupId"] ?? null, sessions: final }, final);
   return runExitCode(final);
 }
 

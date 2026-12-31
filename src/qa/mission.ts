@@ -231,6 +231,7 @@ export class Mission {
 
   private async runJob(job: Job): Promise<void> {
     assert(this.busy.has(job.id), "a running job must be marked busy");
+    assert(this.busy.size <= this.options.parallel, "running jobs must fit the worker pool");
     const { onEvent } = this.options;
     onEvent("job", { id: job.id, role: job.role, state: "started" });
     try {
@@ -251,6 +252,7 @@ export class Mission {
   private async checkTarget(): Promise<void> {
     const probe = await probeHttp(this.options.brief.targetUrl);
     const healthy = probe.status !== null && ![502, 503, 504].includes(probe.status);
+    assert(!healthy || probe.status !== null, "a healthy probe has a status");
     this.unhealthyProbes = healthy ? 0 : this.unhealthyProbes + 1;
     assert(this.unhealthyProbes <= UNHEALTHY_PROBES_MAX + this.options.parallel, "probes bounded");
     if (this.unhealthyProbes >= UNHEALTHY_PROBES_MAX) {
@@ -274,6 +276,7 @@ export class Mission {
       await Promise.race([changed, ...running]);
     }
     await Promise.allSettled(running);
+    assert(this.jobsStarted <= JOBS_MAX, "jobs per session must stay bounded");
     assert(this.busy.size === 0, "no job may outlive the pool");
     const groups = await this.groupDuplicates();
     return { ...this.ending(), state: this.state, groups };
@@ -385,6 +388,8 @@ export class Mission {
     const signal = this.jobSignal("surveyor");
     const windDown = AbortSignal.timeout(this.options.schedule.surveyMs);
     const wanted = Math.min(this.options.parallel * CHARTERS_PER_WORKER, 16);
+    assert(wanted >= 1, "a survey must ask for charters");
+    assert(this.notebook.surfaces === null, "a finished survey must not run again");
     const path = this.options.brief.targetUrl;
     await this.withBrowser(job, null, path, signal, async (browser, toolbox, page) => {
       const saveLogin = async (): Promise<void> => {
@@ -441,7 +446,8 @@ export class Mission {
         assert(left >= 0, "follow-up budget must not go negative");
         const { notebook, added } = addCharters(this.notebook, [draft], "follow-up");
         if (added.length > 0) this.save({ notebook }, "follow-up charter added");
-        return { text: added.length > 0 ? `Added ${added[0]?.id}.` : "Not added: already covered." };
+        const text = added.length > 0 ? `Added ${added[0]?.id}.` : "Not added: already covered.";
+        return { text };
       },
     };
   }

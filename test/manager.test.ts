@@ -241,7 +241,8 @@ describe("arms", () => {
       return findOneDefect(turn);
     });
     const { sessions, groupId } = await start({
-      targetRoot: featureRepo("arms-repo"), verification: { discoveryArms: ["white-box", "black-box"] },
+      targetRoot: featureRepo("arms-repo"),
+      verification: { discoveryArms: ["white-box", "black-box"] },
     });
     expect(groupId).toStartWith("g-");
     expect(sessions.map((item) => item.arm)).toEqual(["black-box", "white-box"]);

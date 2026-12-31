@@ -95,6 +95,7 @@ async function resetByEndpoint(
   if (probe.status !== health.expectStatus) {
     throw new Error("endpoint reset did not return the target to a healthy state");
   }
+  assert(probe.status === health.expectStatus, "a reset target must be healthy");
   return current.entryUrl;
 }
 
@@ -285,6 +286,7 @@ async function runScenario(
   parent: AbortSignal,
 ): Promise<ScenarioRun> {
   assert(scenario.label.length > 0, "scenario needs a label");
+  assert(lane.instance.length > 0, "scenario needs a target instance");
   const signal = AbortSignal.any([parent, AbortSignal.timeout(SCENARIO_TIMEOUT_MS)]);
   let session: ScenarioSession | null = null;
   try {
@@ -320,6 +322,7 @@ async function checkRegression(
   signal: AbortSignal,
 ): Promise<RegressionOutcome> {
   const { id, title, severity, steps, oracle } = regression;
+  assert(id.length > 0 && steps.length > 0, "a regression needs an id and steps");
   const base = { regressionId: id, title, severity };
   let reproduced = 0;
   let last: ScenarioRun | null = null;

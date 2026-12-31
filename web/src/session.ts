@@ -60,7 +60,8 @@ function recordingsOf(artifacts: Record<string, unknown>): readonly SessionRecor
   if (Array.isArray(recordings)) return recordings as SessionRecording[];
   const video = textOf(artifacts, "video") || null;
   const trace = textOf(artifacts, "trace") || null;
-  return video === null && trace === null ? [] : [{ job: "session", role: "session", video, trace }];
+  if (video === null && trace === null) return [];
+  return [{ job: "session", role: "session", video, trace }];
 }
 
 export function normalizeSession(raw: SessionRecord): SessionRecord {

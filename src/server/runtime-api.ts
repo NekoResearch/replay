@@ -79,6 +79,7 @@ async function readOptionalBody(request: Request): Promise<Record<string, unknow
   if (!isRecord(parsed)) {
     throw new RuntimeApiError("request body must be a JSON object", 400);
   }
+  assert(Buffer.byteLength(text, "utf8") <= MAX_BODY_BYTES, "runtime body must stay bounded");
   return parsed;
 }
 
@@ -99,6 +100,7 @@ function optionalInteger(
   min: number,
   max: number,
 ): number | null {
+  assert(min <= max, "runtime integer range must be ordered");
   if (value === undefined || value === null) {
     return null;
   }
@@ -114,6 +116,7 @@ function resolveRoot(
   body: Record<string, unknown> | null,
   url: URL,
 ): string {
+  assert(target.id.length > 0, "a runtime root needs a target");
   const bodyRoot = body === null ? null : optionalString(body["root"], "root", MAX_ROOT_CHARS);
   const queryRoot = optionalString(url.searchParams.get("root"), "root", MAX_ROOT_CHARS);
   const raw = queryRoot ?? bodyRoot ?? target.repoRoot;
@@ -144,6 +147,7 @@ function contextFor(target: TargetRecord, root: string): RuntimeContext {
 }
 
 function readInstanceName(args: Record<string, unknown>, fallback: string): string {
+  assert(fallback.length > 0, "a runtime instance needs a fallback name");
   const raw = args["name"];
   if (raw === undefined || raw === null) {
     return fallback;
@@ -167,11 +171,13 @@ function readCommand(body: Record<string, unknown>): string[] {
     }
     command.push(item);
   }
+  assert(command.length === raw.length, "every command entry must be kept");
   assert(command.length >= 1 && command.length <= MAX_COMMAND_ARGS, "command bounded");
   return command;
 }
 
 function queryInteger(url: URL, key: string, fallback: number, max: number): number {
+  assert(fallback >= 1 && fallback <= max, "query fallback must be in range");
   const raw = url.searchParams.get(key);
   if (raw === null) {
     return fallback;
@@ -189,6 +195,8 @@ function handleProfile(
   context: RuntimeContext,
   body: Record<string, unknown>,
 ): Response {
+  assert(method.length > 0, "a profile request needs a method");
+  assert(context.paths.root.length > 0, "a profile needs a target root");
   if (method === "GET") {
     return jsonResponse({ profile: readVerificationProfile(context.paths.root) });
   }
@@ -204,6 +212,8 @@ async function handleLifecycle(
   body: Record<string, unknown>,
   context: RuntimeContext,
 ): Promise<Response | null> {
+  assert(action.length > 0, "a lifecycle request needs an action");
+  assert(context.manifest.id.length > 0, "a lifecycle request needs a target");
   if (method !== "POST") {
     return null;
   }
@@ -247,6 +257,7 @@ async function handleExec(
   body: Record<string, unknown>,
   context: RuntimeContext,
 ): Promise<Response> {
+  assert(DEFAULT_SHELL_TIMEOUT_MS <= MAX_SHELL_TIMEOUT_MS, "default timeout must be allowed");
   const result = await captureInTarget(
     context.paths,
     context.manifest,
@@ -264,6 +275,7 @@ async function handleExec(
       ) ?? MAX_OUTPUT_CHARS,
     },
   );
+  assert(result.durationMs >= 0, "command duration must be non-negative");
   return jsonResponse(result);
 }
 
@@ -309,11 +321,7 @@ async function handleAction(
   if (action === "telemetry" && method === "GET") {
     return handleTelemetry(url, context);
   }
-  const lifecycle = await handleLifecycle(method, action, body, context);
-  if (lifecycle !== null) {
-    return lifecycle;
-  }
-  return null;
+  return handleLifecycle(method, action, body, context);
 }
 
 function mapRuntimeError(error: unknown): Response {

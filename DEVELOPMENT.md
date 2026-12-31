@@ -55,7 +55,7 @@ Set `ZAI_API_KEY` or `OPENROUTER_API_KEY` before starting the server, or add a p
 the Settings page. In a source checkout, the first server start seeds a `Self host` target
 pointing at the local app when `data/web-targets.json` does not exist. See `README.md` for
 provider, port, concurrency and data directory overrides, and use
-`replay run --url <target> --instruction <text> --directions 2 --wait --json` to drive the
+`replay run --url <target> --instruction <text> --parallel 4 --wait --json` to drive the
 web app from a coding agent.
 
 ## Local checks

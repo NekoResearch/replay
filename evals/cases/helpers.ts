@@ -40,10 +40,6 @@ export function browserStep(action: string, args: Record<string, unknown> = {}):
   return { driver: "browser", action, args, evidence: [] };
 }
 
-export function shellStep(command: string): EvalStep {
-  return { driver: "shell", action: "exec", args: { command }, evidence: [] };
-}
-
 export function navigate(url: string): EvalStep {
   return browserStep("navigate", { url });
 }
@@ -58,10 +54,6 @@ export function typeText(ref: string, text: string): EvalStep {
 
 export function press(key: string): EvalStep {
   return browserStep("press", { key });
-}
-
-export function reloadStep(): EvalStep {
-  return browserStep("reload");
 }
 
 export function backStep(): EvalStep {

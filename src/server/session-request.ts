@@ -74,6 +74,7 @@ function parseVerification(raw: unknown): ParsedVerificationRequest {
   try {
     const parsed = parseVerificationRequest(raw);
     assert(parsed.kind.length > 0, "verification needs a kind");
+    assert(parsed.kind === "explore" || parsed.freshTargets, "only explore may share a target");
     return parsed;
   } catch (error) {
     if (error instanceof VerificationRequestError) throw new SessionInputError(error.message);
@@ -105,6 +106,7 @@ export function parseSessionInput(raw: unknown, targets: TargetStore): SessionIn
     throw new SessionInputError("targetInstance cannot be combined with freshTargets");
   }
   assert(request.instruction.length > 0, "instruction must survive parsing");
+  assert(target === null || target.id === request.targetId, "the requested target must be used");
   return {
     label: request.label,
     instruction: request.instruction,

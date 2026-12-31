@@ -24,8 +24,10 @@ export interface ActionHost {
 const NAVIGATION_TIMEOUT_MS = 20_000;
 const WAIT_MS_MAX = 10_000;
 const TEXT_CHARS_MAX = 10_000;
-const KEY_PATTERN = /^(?:(?:Control|Meta|Alt|Shift|ControlOrMeta)\+){0,3}(?:[ -~]|[A-Z][A-Za-z0-9]{1,14})$/;
 const MODIFIERS = ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"] as const;
+const KEY_PATTERN = new RegExp(
+  `^(?:(?:${MODIFIERS.join("|")})\\+){0,3}(?:[ -~]|[A-Z][A-Za-z0-9]{1,14})$`,
+);
 const LOAD = { waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS } as const;
 
 function textArg(args: Args, key: string, max = TEXT_CHARS_MAX): string {
@@ -81,18 +83,25 @@ async function type(host: ActionHost, locator: Locator, args: Args, name: string
   }
   if (args["submit"] === true) await host.page().keyboard.press("Enter");
   assert(text.length <= TEXT_CHARS_MAX, "typed text must stay bounded");
-  return `typed "${text.slice(0, 120)}" into ${name}${args["submit"] === true ? " and submitted" : ""}`;
+  const submitted = args["submit"] === true ? " and submitted" : "";
+  return `typed "${text.slice(0, 120)}" into ${name}${submitted}`;
 }
 
 async function select(locator: Locator, args: Args, name: string): Promise<string> {
   const value = textArg(args, "value", 500);
   const byLabel = await locator.selectOption({ label: value }, { timeout: 2_000 }).catch(() => []);
   if (byLabel.length === 0) await locator.selectOption(value, { timeout: 2_000 });
+  assert(name.length > 0, "a selected field needs a name");
   assert(value.length <= 500, "selected value must stay bounded");
   return `selected "${value}" in ${name}`;
 }
 
-async function upload(host: ActionHost, locator: Locator, args: Args, name: string): Promise<string> {
+async function upload(
+  host: ActionHost,
+  locator: Locator,
+  args: Args,
+  name: string,
+): Promise<string> {
   const fileName = textArg(args, "fileName", 120);
   const content = Buffer.from(textArg(args, "fileContent"), "utf8");
   assert(content.byteLength <= TEXT_CHARS_MAX * 4, "uploaded file must stay bounded");
@@ -196,6 +205,7 @@ async function resize(host: ActionHost, args: Args): Promise<string> {
   const height = integerArg(args, "height", VIEWPORT_HEIGHT_MIN, VIEWPORT_HEIGHT_MAX);
   assert(width > 0 && height > 0, "viewport must have an area");
   await host.page().setViewportSize({ width, height });
+  assert(host.page().viewportSize()?.width === width, "the viewport must take the new size");
   return `resized the viewport to ${width}x${height}`;
 }
 

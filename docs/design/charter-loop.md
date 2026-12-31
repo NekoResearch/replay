@@ -1,7 +1,8 @@
 # Charter loop
 
-Status: accepted. Replaces `invariant-model.md`, `time-bounded-qa-architecture.md` and the
-discovery half of `verifier-v2.md`.
+Status: accepted. Replaces `invariant-model.md`, `time-bounded-qa-architecture.md` and
+`verifier-v2.md`. The profile and oracle parts of `verifier-v2.md` now live in the technical
+reference. Git history keeps all three.
 
 ## Problem
 
@@ -41,7 +42,8 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
 ```
 
 1. **Survey.** One agent logs in, walks the app and writes down its surfaces. White-box runs also
-   get the diff and repository search. It ends by submitting charters.
+   get the diff and repository search. It adds charters as it learns, and
+   investigators start on the first ones while the survey continues.
 2. **Charter.** A testing question about this app: area, mission, concrete scenarios, risks, start
    path, and the shared resources it modifies. The model writes it. There are no templates.
 3. **Investigate.** Each investigator owns one charter and one browser context that starts from
@@ -57,6 +59,8 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
 Reproduction jobs run before charter jobs in one shared worker pool, so evidence is fresh and
 nothing waits for the end of the run.
 
+A session that ends without a single charter has status `failed` with the cause.
+
 ### Black-box and white-box
 
 Both arms run the same loop as separate sessions with separate notebooks. The only differences
@@ -70,13 +74,15 @@ are the survey input and two extra tools.
 | May report | runtime behaviour | runtime behaviour only |
 
 Saved regressions and claims never replace exploration. `commit` and `pr` runs execute them
-through the check lane beside the exploration.
+through the check lane beside the exploration, on a separate target instance.
 
 ### Deterministic lane
 
 `replay check` stays model-free. It replays authored claims and saved regressions from a fresh
 target with typed oracles. A confirmed finding becomes a regression only when the reproducer
-states a typed check that is true at the end of its own steps.
+states a typed check that is true at the end of its own steps. Nothing is saved when a job typed
+into a password-like field, because the steps would contain the secret. Stored regressions that use
+a removed oracle are dropped when the file is read.
 
 ## Types
 
@@ -94,8 +100,11 @@ interface Reproduction {
   outcome: "confirmed" | "not_reproduced" | "not_a_bug" | "blocked"; reason;
   steps: string[]; evidence: string[]; scenario: ScenarioStep[]; oracle: OracleSpec | null;
 }
-interface Notebook { surfaces; charters; suspicions; replans }
+interface Notebook { version: 1; surfaces; charters; suspicions; replans }
 ```
+
+`GET /api/sessions/:id/notebook` and `report.json` expose a view without the survey notes and the
+recorded steps, because those can contain credentials.
 
 `Notebook` is the only shared state. It changes through pure functions, is saved after every
 change, and is enough to resume a session after a restart.
@@ -124,8 +133,11 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 - Dialogs are accepted by default and reported in the observation. The agent can ask to dismiss
   the next one.
 - New tabs become the current tab and are reported.
-- Requests to other origins are allowed. Top-level navigation away from the target is blocked and
-  reported.
+- Requests to other public origins are allowed. Requests to private, local or unresolvable hosts
+  are blocked, except the target. Top-level navigation away from the target is blocked, and a
+  redirect away from it is undone and reported.
+- A ref that is no longer on the page fails at once instead of waiting for the action timeout.
+- Text typed into password-like fields never appears in events, summaries or errors.
 - Console errors, page errors and failed requests appear as signals on the action that caused
   them. They are hints. Nothing is filed automatically.
 - Each state change returns a screenshot to models that accept images. If the provider rejects
@@ -146,9 +158,10 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 | Investigation | 60 turns, 12 min |
 | Reproduction | 30 turns, 5 min |
 | Model turn | 120 s, 3 attempts |
+| Wait for a stated rate limit | 120 s at a time, not counted as an attempt |
 | Tool calls per turn | 8 |
 | Snapshot sent to the model | 24,000 characters |
-| Transcript before compaction | 160,000 characters, last 8 turns kept |
+| Transcript before compaction | 160,000 characters; the last 8 tool results stay whole, then 4, 2 and 1 if needed |
 | Screenshots in context | 2 |
 | Browser action | 10 s |
 | Tabs per context | 6 |
@@ -168,6 +181,7 @@ until the replan limit, so time is not left unused.
 | Fault | Behaviour |
 | --- | --- |
 | Model turn fails or hangs | retried twice with backoff, then that job ends; the session continues |
+| Provider states a rate limit | all jobs wait for the stated time, then continue |
 | Authentication or quota failure | session stops at once, keeps its notebook, status `failed` with the cause |
 | Browser context crashes | that job ends as interrupted; the charter is retried once |
 | Target stops responding | reproductions become `blocked` with the reason; three in a row stop the session as blocked |

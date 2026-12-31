@@ -1,5 +1,7 @@
 # Replay documentation
 
-- [Architecture](architecture.md) explains how the target runtime and the verification web app fit together, and the trade-offs behind their design.
-- [Technical reference](technical-reference.md) lists the target manifest, commands, HTTP API, environment variables, storage layout and limits.
-- [Verifier v2 design](design/verifier-v2.md) diagnoses the current verification architecture and proposes composable browser/shell drivers, isolated fresh targets, a referee and reproducible scenarios.
+- [Architecture](architecture.md) explains how the target runtime and the web app fit together.
+- [Technical reference](technical-reference.md) lists the manifest, commands, HTTP API, environment variables, storage layout and limits.
+- [Charter loop](design/charter-loop.md) is the design of the exploration engine, with its evidence and limits.
+- [Branch context](design/branch-verification.md) covers how a run reads the branch, the diff and the source.
+- [Check runner](design/check-runner.md) is the design of the model-free check lane.

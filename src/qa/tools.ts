@@ -320,7 +320,8 @@ export function sourceTools(source: SourceContext): Record<string, AgentTool> {
     read_source: {
       description: "Read up to 400 lines of a repository file.",
       schema: z.object({
-        path: z.string().min(1).max(400), startLine: z.number().int().min(1).max(100_000).optional(),
+        path: z.string().min(1).max(400),
+        startLine: z.number().int().min(1).max(100_000).optional(),
       }),
       run: async (input: { path: string; startLine?: number }) => {
         const slice = readSourceFile(source, input.path, input.startLine ?? 1);

@@ -5,8 +5,8 @@ import { ClaudeIcon, CodexIcon, CursorIcon } from "@/platform/components/agent-i
 import { CopyButton, MonoText } from "@/platform/components/copy-button";
 
 const CLI_COMMAND =
-  "replay run --url <target-url> --instruction \"Test the feature branch and report real defects.\" " +
-  "--wait --json";
+  "replay run --url <target-url> " +
+  "--instruction \"Test the feature branch and report real defects.\" --wait --json";
 
 const SETUP_PROMPT = [
   "Use the Replay CLI (`replay`) to verify the deployed target at <target-url>.",

@@ -171,7 +171,7 @@ async function stopSession(options: Options, token: string | null, id: string): 
   const deadline = Date.now() + STOP_WAIT_MS;
   while (Date.now() < deadline) {
     const session = await readSession(options, token, id).catch(() => null);
-    if (session !== null && ["completed", "completed_deadline", "failed", "stopped"].includes(session.status)) {
+    if (session !== null && isFinished(session)) {
       return;
     }
     await sleep(POLL_INTERVAL_MS);
@@ -192,7 +192,7 @@ async function waitForTerminal(
       const session = await readSession(options, token, id);
       if (session === null) throw new Error(`session ${id} disappeared`);
       errors = 0;
-      if (["completed", "completed_deadline", "failed", "stopped"].includes(session.status)) return session;
+      if (isFinished(session)) return session;
     } catch (error) {
       errors += 1;
       if (errors >= MAX_POLL_ERRORS) throw error;

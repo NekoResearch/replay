@@ -196,8 +196,9 @@ describe("egress", () => {
     }), 30_000);
 
   test("private and local hosts are recognised", () => {
-    const local = ["localhost", "app.localhost", "127.0.0.1", "[::1]", "10.1.2.3", "169.254.169.254",
-      "192.168.1.1", "metadata.google.internal", "printer", "[::ffff:127.0.0.1]"];
+    const local = ["localhost", "app.localhost", "127.0.0.1", "[::1]", "10.1.2.3",
+      "169.254.169.254", "192.168.1.1", "metadata.google.internal",
+      "printer", "[::ffff:127.0.0.1]"];
     expect(local.filter((host) => !isLocalHost(host))).toEqual([]);
     expect(["example.com", "1.1.1.1", "fonts.gstatic.com"].filter(isLocalHost)).toEqual([]);
   });

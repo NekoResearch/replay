@@ -291,7 +291,8 @@ export class SessionManager {
     const chromium = chromiumStatus();
     if (input.verification.browserEngine === "chromium" && !chromium.installed) {
       throw new SessionInputError(
-        `Chromium is not installed at ${chromium.executablePath}. Run "${chromium.installCommand}".`,
+        `Chromium is not installed at ${chromium.executablePath}. ` +
+          `Run "${chromium.installCommand}".`,
       );
     }
     const model = await resolveModel(this.catalog, input.model);

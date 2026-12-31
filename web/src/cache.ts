@@ -98,21 +98,3 @@ export function useCachedQuery<T>(
   };
 }
 
-export async function fetchJson<T>(path: string): Promise<T> {
-  const response = await fetch(path);
-  const text = await response.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text.length > 0 ? JSON.parse(text) : null;
-  } catch {
-    parsed = null;
-  }
-  if (!response.ok) {
-    const message =
-      typeof parsed === "object" && parsed !== null && "error" in parsed
-        ? String((parsed as { error: unknown }).error)
-        : `Request failed (${response.status})`;
-    throw new Error(message);
-  }
-  return parsed as T;
-}

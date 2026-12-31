@@ -798,4 +798,5 @@ export function startServer() {
 
 if (import.meta.main) {
   startServer();
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => process.exit(0));
 }

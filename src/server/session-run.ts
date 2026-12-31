@@ -323,7 +323,8 @@ class SessionRun {
     const failedCheck = checked !== null && "error" in checked ? checked.error : null;
     this.conclude(result, checked !== null && "error" in checked ? null : checked);
     const failed = result.end === "provider" || result.end === "survey_failed";
-    const status = failed ? "failed" : result.end === "deadline" ? "completed_deadline" : "completed";
+    const completed = result.end === "deadline" ? "completed_deadline" : "completed";
+    const status = failed ? "failed" : completed;
     const reasons = { deadline: "deadline", budget: "token_budget" } as const;
     this.update({
       status,
