@@ -27,6 +27,7 @@ import {
 import type { BrowserDetectors } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import { performAction, type ActionHost } from "./browser-actions.ts";
+import { EgressGuard, isLocalHost } from "./browser-egress.ts";
 import { describeRef, type ElementTarget } from "./browser-elements.ts";
 import { CURSOR_OVERLAY_SCRIPT } from "./browser-overlay.ts";
 import { acquireBrowser } from "./browser-pool.ts";
@@ -62,8 +63,10 @@ const TABS_MAX = 6;
 const ERROR_CHARS_MAX = 500;
 const FAULTS_MAX = 16;
 
-function errorText(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
+function errorText(error: unknown, secrets: readonly string[] = []): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const raw = secrets.toSorted((left, right) => right.length - left.length)
+    .reduce((text, secret) => text.split(secret).join("***"), message);
   const plain = raw.replace(/\u001b\[[0-9;]*m/g, "").trim().slice(0, ERROR_CHARS_MAX);
   assert(plain.length <= ERROR_CHARS_MAX, "browser error text must stay bounded");
   return plain.length > 0 ? plain : "unknown browser error";
@@ -88,6 +91,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private readonly options: BrowserOptions;
   private readonly engine: BrowserEngine;
   private readonly lifecycle = new DriverLifecycle();
+  private readonly egress = new EgressGuard();
   private readonly faultsLeft = new Map<string, number>();
   private readonly onAbort = (): void => void this.cancel();
   private context: BrowserContext | null = null;
@@ -164,6 +168,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private async installRoutes(context: BrowserContext): Promise<void> {
     assert(this.origin.length > 0, "routes need a target origin");
     await context.route((url) => url.origin !== this.origin, (route) => this.guardOrigin(route));
+    const targetHost = new URL(this.origin).host;
+    await context.routeWebSocket(
+      (url) => url.host !== targetHost && isLocalHost(url.hostname),
+      (socket) => void socket.close(),
+    );
     if (this.faultsLeft.size > 0) {
       await context.route((url) => url.origin === this.origin, (route) => this.applyFault(route));
     }
@@ -174,12 +183,12 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const request = route.request();
     const url = request.url();
     assert(url.length > 0, "guarded request needs a URL");
-    if (!request.isNavigationRequest() || request.frame().parentFrame() !== null) {
-      return route.continue();
-    }
-    this.signals.note(`navigation left the target and was blocked: ${url}`);
-    this.signals.log("blocked", { url: url.slice(0, 400) });
-    return route.abort("aborted");
+    const isPage = request.isNavigationRequest() && request.frame().parentFrame() === null;
+    if (!isPage && await this.egress.allows(new URL(url))) return route.continue();
+    const reason = isPage ? "navigation left the target" : "request to a private or unknown host";
+    this.signals.note(`${reason} and was blocked: ${url}`);
+    this.signals.log("blocked", { url: url.slice(0, 400), reason });
+    return route.abort(isPage ? "aborted" : "blockedbyclient");
   }
 
   private async applyFault(route: Route): Promise<void> {
@@ -211,6 +220,9 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     assert(this.context !== null, "adopted page needs a context");
     page.setDefaultTimeout(ACTION_TIMEOUT_MS);
     this.signals.attach(page);
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) this.returnToTarget(page);
+    });
     page.on("dialog", (dialog) => void this.answerDialog(dialog));
     page.on("download", (download) =>
       this.signals.note(`download started: ${download.suggestedFilename()}`));
@@ -226,6 +238,29 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       if (this.current === page) this.current = this.context?.pages().at(-1) ?? null;
     });
     this.current = page;
+  }
+
+  private isOnTarget(page: Page): boolean {
+    const url = new URL(page.url());
+    assert(url.protocol.length > 0, "page URL needs a protocol");
+    return url.origin === this.origin || url.protocol === "about:";
+  }
+
+  private returnToTarget(page: Page): void {
+    if (this.isOnTarget(page)) return;
+    assert(this.targetUrl.startsWith(this.origin), "target URL must be on the target origin");
+    this.signals.note(`a redirect left the target and was undone: ${page.url()}`);
+    this.signals.log("blocked", { url: page.url().slice(0, 400), reason: "redirect" });
+    void page.goto(this.targetUrl, {
+      waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS,
+    }).catch(() => undefined);
+  }
+
+  private assertOnTarget(page: Page): void {
+    assert(this.origin.length > 0, "origin check needs a target origin");
+    if (new URL(page.url()).origin !== this.origin) {
+      throw new Error("login left the target origin");
+    }
   }
 
   private async answerDialog(dialog: Dialog): Promise<void> {
@@ -352,8 +387,6 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     assert(credentials.username.length > 0, "role login needs a username");
     assert(credentials.password.length > 0, "role login needs a password");
     this.lifecycle.assertActive();
-    const hide = (text: string): string =>
-      text.split(credentials.password).join("***").split(credentials.username).join("***");
     let error: string | null = null;
     try {
       const page = this.page();
@@ -363,16 +396,20 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
         waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS,
       });
       await this.settle();
+      this.assertOnTarget(page);
       await page.locator(spec.usernameSelector).first().fill(credentials.username);
+      this.assertOnTarget(page);
       await page.locator(spec.passwordSelector).first().fill(credentials.password);
+      this.assertOnTarget(page);
       await page.locator(spec.submitSelector).first().click();
       await this.settle();
+      this.assertOnTarget(page);
       const path = new URL(page.url()).pathname;
       if (spec.successPath !== null && !path.startsWith(spec.successPath)) {
         throw new Error(`login ended on ${path}, expected ${spec.successPath}`);
       }
     } catch (caught) {
-      error = hide(errorText(caught));
+      error = errorText(caught, [credentials.password, credentials.username]);
     }
     const snapshot = await this.snapshot().catch(() => null);
     const screenshot = await this.screenshot(0).catch(() => null);

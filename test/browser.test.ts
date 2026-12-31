@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserSnapshot } from "../src/core/browser-snapshot.ts";
+import { isLocalHost } from "../src/server/browser-egress.ts";
 import { describeRef } from "../src/server/browser-elements.ts";
 import { BrowserDriver, closeSharedBrowsers } from "../src/server/browser.ts";
 
@@ -36,14 +37,26 @@ const PAGES: Readonly<Record<string, string>> = {
 
 let root = "";
 let server: ReturnType<typeof Bun.serve>;
+let other: ReturnType<typeof Bun.serve>;
+const otherRequests: string[] = [];
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "replay-browser-"));
+  other = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      otherRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+      return new Response("<input name=user><input name=pass><button>Go</button>", {
+        headers: { "content-type": "text/html" },
+      });
+    },
+  });
   server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     fetch: (request) => {
       const path = new URL(request.url).pathname;
+      if (path === "/leave") return Response.redirect(`http://localhost:${other.port}/login`);
       const body = PAGES[path];
       if (body === undefined) return new Response("nope", { status: 503 });
       return new Response(`<!doctype html><title>${path}</title><body>${body}</body>`, {
@@ -56,6 +69,7 @@ beforeAll(() => {
 afterAll(async () => {
   await closeSharedBrowsers();
   await server.stop(true);
+  await other.stop(true);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -152,6 +166,41 @@ describe("dialogs, tabs and navigation", () => {
       expect((await browser.execute("back", {}, 6)).snapshot?.title).toBe("/");
       expect((await browser.execute("forward", {}, 7)).snapshot?.title).toBe("/second");
     }), 30_000);
+});
+
+describe("egress", () => {
+  test("a redirect off the target is undone and never receives credentials", () =>
+    withBrowser("/twins", async (browser) => {
+      const outcome = await browser.execute("navigate", { url: "/leave" }, 1);
+      expect(outcome.signals.join()).toContain("redirect left the target");
+      const after = await browser.execute("wait", { ms: 500 }, 2);
+      expect(after.snapshot?.title).toBe("/twins");
+      const login = await browser.login({
+        path: "/leave", usernameSelector: "[name=user]", passwordSelector: "[name=pass]",
+        submitSelector: "button", successPath: null,
+      }, { username: "admin", password: "hunter2" });
+      expect(login.ok).toBe(false);
+      expect(login.error).not.toContain("hunter2");
+      expect(otherRequests.every((request) => request === "GET /login")).toBe(true);
+    }), 60_000);
+
+  test("page scripts cannot reach other local services", () =>
+    withBrowser("/twins", async (browser) => {
+      const page = browser.page();
+      const before = otherRequests.length;
+      const result = await page.evaluate((url) =>
+        fetch(url, { mode: "no-cors" }).then(() => "reached", () => "blocked"),
+      `http://127.0.0.1:${other.port}/admin`);
+      expect(result).toBe("blocked");
+      expect(otherRequests.length).toBe(before);
+    }), 30_000);
+
+  test("private and local hosts are recognised", () => {
+    const local = ["localhost", "app.localhost", "127.0.0.1", "[::1]", "10.1.2.3", "169.254.169.254",
+      "192.168.1.1", "metadata.google.internal", "printer", "[::ffff:127.0.0.1]"];
+    expect(local.filter((host) => !isLocalHost(host))).toEqual([]);
+    expect(["example.com", "1.1.1.1", "fonts.gstatic.com"].filter(isLocalHost)).toEqual([]);
+  });
 });
 
 describe("recorded steps", () => {
