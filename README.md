@@ -106,7 +106,7 @@ Source checkouts store sessions and traces under `<repo>/data`. Installed packag
 
 Start the app with `replay web` from an installed package, or `bun run web` from a source checkout. It listens on `http://127.0.0.1:4174` by default.
 
-1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenCode, OpenRouter or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
+1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenCode, OpenRouter, Vercel AI Gateway or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `AI_GATEWAY_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
 2. Add a running target URL on **Targets**, or store a target with an absolute `repoRoot` for fresh verification. For fresh targets, add optional `.replay/target/verify.json` with allowed shell services, reset strategy and deterministic claims.
 3. Start a run on **Agent**. Pick the target and model, say what to test, and set the time limit and how many testers work at once. Choose black-box, white-box or both, and whether to test the given URL or a fresh build of the branch.
 4. Watch the session. It shows findings first, then checks, charters, live screens, steps, timing, logs and recordings. A run can be paused, resumed or stopped.

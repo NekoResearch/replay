@@ -10,8 +10,12 @@ import { scriptedModel, type Script } from "./support/scripted-model.ts";
 const limits = { tokens: 1_000_000, costUsd: 10 };
 const image = new Uint8Array([1, 2, 3]);
 
-function apiError(statusCode: number, message: string): APICallError {
-  return new APICallError({ message, statusCode, url: "http://model", requestBodyValues: {} });
+function apiError(
+  statusCode: number, message: string, responseHeaders: Record<string, string> = {},
+): APICallError {
+  return new APICallError({
+    message, statusCode, url: "http://model", requestBodyValues: {}, responseHeaders,
+  });
 }
 
 function setup(script: Script, usage = new UsageMeter(null, limits)) {
@@ -82,7 +86,12 @@ describe("turn loop", () => {
   });
 
   test("stops at once on authentication, quota and budget failures", async () => {
-    for (const error of [apiError(401, "bad key"), apiError(429, "Insufficient balance")]) {
+    const spentWindow = apiError(
+      429, "Your Vercel Token Pass 5-hour limit is used up.", { "retry-after": "9000" },
+    );
+    for (const error of [
+      apiError(401, "bad key"), apiError(429, "Insufficient balance"), spentWindow,
+    ]) {
       const { run, model } = setup(() => { throw error; });
       await expect(run()).rejects.toBeInstanceOf(FatalModelError);
       expect(model.doGenerateCalls.length).toBe(1);
@@ -165,8 +174,12 @@ describe("usage", () => {
     expect(findReportedCost({ openrouter: { usage: { cost: 0.5 } } }, {})).toBe(0.5);
     expect(findReportedCost({ cost: "1" }, null)).toBeNull();
     const step = { inputTokens: 1_000, outputTokens: 100, providerMetadata: {}, raw: {} };
-    const priced = new UsageMeter({ inputPerToken: 0.001, outputPerToken: 0.01 }, limits);
+    const price = { inputPerToken: 0.001, outputPerToken: 0.01, cachedInputPerToken: null };
+    const priced = new UsageMeter(price, limits);
     expect(priced.add(step)).toMatchObject({ costUsd: 2, estimated: true, totalTokens: 1_100 });
+    const discounted = new UsageMeter({ ...price, cachedInputPerToken: 0.0001 }, limits);
+    expect(discounted.add({ ...step, cachedInputTokens: 900 }).costUsd).toBe(1.19);
+    expect(priced.add({ ...step, cachedInputTokens: 900 }).costUsd).toBe(4);
     const unknown = new UsageMeter(null, limits);
     expect(unknown.add(step).costUsd).toBeNull();
   });

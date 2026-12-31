@@ -262,8 +262,11 @@ Supported providers:
 | `openrouter` | OpenRouter | `deepseek/deepseek-v4.1-flash-1214` | `OPENROUTER_API_KEY` |
 | `zai` | Z.AI | `glm-4.7` | `ZAI_API_KEY` |
 | `opencode` | OpenCode (Go subscription) | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` |
+| `vercel` | Vercel AI Gateway | `deepseek/deepseek-v4.1-flash` | `AI_GATEWAY_API_KEY` |
 
-Model ids use `provider/model` or `provider/model#variant`. A key saved in Settings overrides an environment key. The model used by a run is the requested model, then the model saved in Settings, then `REPLAY_AGENT_MODEL`, then the catalog default. Catalog defaults are chosen in this order among configured providers: `opencode/deepseek-v4.1-flash`, `zai/glm-4.7`, `openrouter/deepseek/deepseek-v4.1-flash-1214`, `openai/gpt-4.1-mini`, `anthropic/claude-sonnet-4-5`, `google/gemini-2.5-flash`.
+Model ids use `provider/model` or `provider/model#variant`. A key saved in Settings overrides an environment key. The model used by a run is the requested model, then the model saved in Settings, then `REPLAY_AGENT_MODEL`, then the catalog default. Catalog defaults are chosen in this order among configured providers: `opencode/deepseek-v4.1-flash`, `vercel/deepseek/deepseek-v4.1-flash`, `zai/glm-4.7`, `openrouter/deepseek/deepseek-v4.1-flash-1214`, `openai/gpt-4.1-mini`, `anthropic/claude-sonnet-4-5`, `google/gemini-2.5-flash`.
+
+A Vercel key created with **Restrict to Token Pass only** never bills beyond the pass: a spent allowance ends the run with a provider error. A rate limit that asks for a wait over 120 seconds also ends the run.
 
 The provider catalog fetches up to 600 models per provider with a 10-second timeout, caches results for five minutes and keeps a disk cache for fallback. Settings and model cache writes use mode `0600` and atomic rename.
 

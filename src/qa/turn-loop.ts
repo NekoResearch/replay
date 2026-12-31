@@ -75,22 +75,28 @@ function errorText(error: unknown): string {
   return text.length > 0 ? text : "unknown error";
 }
 
+function statedWaitMs(error: unknown): number | null {
+  if (!APICallError.isInstance(error) || error.statusCode !== 429) return null;
+  const header = error.responseHeaders?.["retry-after"] ?? "";
+  const stated = /retry in ([\d.]+) ?s/i.exec(error.message)?.[1] ?? header;
+  const waitMs = Math.ceil(Number.parseFloat(stated) * 1_000);
+  assert(error.statusCode === 429, "only a rate limit states a wait");
+  return Number.isSafeInteger(waitMs) && waitMs > 0 ? waitMs : null;
+}
+
 export function isFatalProviderError(error: unknown): boolean {
   const status = APICallError.isInstance(error) ? error.statusCode ?? 0 : 0;
   assert(Number.isInteger(status), "provider status must be an integer");
   if (status === 401 || status === 402 || status === 403) return true;
+  if ((statedWaitMs(error) ?? 0) > RATE_DELAY_MAX_MS) return true;
   return /insufficient (balance|credit|quota)|quota (exceeded|exhausted)|usage limit|billing/i
     .test(errorText(error));
 }
 
 export function rateLimitDelayMs(error: unknown): number | null {
-  if (!APICallError.isInstance(error) || error.statusCode !== 429) return null;
-  const header = error.responseHeaders?.["retry-after"] ?? "";
-  const stated = /retry in ([\d.]+) ?s/i.exec(error.message)?.[1] ?? header;
-  const delayMs = Math.ceil(Number.parseFloat(stated) * 1_000);
-  if (!Number.isFinite(delayMs) || delayMs <= 0 || delayMs > RATE_DELAY_MAX_MS) return null;
-  assert(Number.isSafeInteger(delayMs), "a rate limit delay must be a whole number");
-  return delayMs;
+  const delayMs = statedWaitMs(error);
+  assert(delayMs === null || delayMs > 0, "a rate limit delay must be positive");
+  return delayMs !== null && delayMs <= RATE_DELAY_MAX_MS ? delayMs : null;
 }
 
 function screenshotMessage(data: Uint8Array): ModelMessage {
@@ -266,6 +272,7 @@ class TurnLoop {
     const reply = await this.callWithRetry();
     const usage = session.usage.add({
       inputTokens: reply.usage.inputTokens,
+      cachedInputTokens: reply.usage.inputTokenDetails.cacheReadTokens,
       outputTokens: reply.usage.outputTokens,
       providerMetadata: reply.providerMetadata,
       raw: reply.usage.raw,

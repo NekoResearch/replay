@@ -208,6 +208,11 @@ describe("model settings", () => {
       modelId: "deepseek-v4.1-flash",
       variant: null,
     });
+    expect(parseModelParts("vercel/deepseek/deepseek-v4.1-flash")).toEqual({
+      providerId: "vercel",
+      modelId: "deepseek/deepseek-v4.1-flash",
+      variant: null,
+    });
     expect(parseModelParts("bad")).toBeNull();
     expect(validateModelValue("")).toBeNull();
     expect(() => validateModelValue("missing-provider")).toThrow();

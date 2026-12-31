@@ -3,6 +3,7 @@ import { assert } from "../manifest.ts";
 export interface TokenPricing {
   readonly inputPerToken: number;
   readonly outputPerToken: number;
+  readonly cachedInputPerToken: number | null;
 }
 
 export interface UsageTotals {
@@ -16,6 +17,7 @@ export interface UsageTotals {
 
 export interface ModelStepUsage {
   readonly inputTokens: number | undefined;
+  readonly cachedInputTokens?: number | undefined;
   readonly outputTokens: number | undefined;
   readonly providerMetadata: unknown;
   readonly raw: unknown;
@@ -83,7 +85,10 @@ export class UsageMeter {
     if (reported !== null) {
       this.cost += reported;
     } else if (this.pricing !== null) {
-      this.cost += input * this.pricing.inputPerToken + output * this.pricing.outputPerToken;
+      const { inputPerToken, outputPerToken, cachedInputPerToken } = this.pricing;
+      const cached = Math.min(input, Math.max(0, Math.round(step.cachedInputTokens ?? 0)));
+      this.cost += (input - cached) * inputPerToken + output * outputPerToken +
+        cached * (cachedInputPerToken ?? inputPerToken);
       this.estimated = true;
     } else {
       this.priced = false;

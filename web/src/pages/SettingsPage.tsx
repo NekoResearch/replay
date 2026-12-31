@@ -478,7 +478,7 @@ function ProviderSearchStep({
           autoFocus
           className="h-9 pl-9"
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search providers, Gemini, OpenCode, OpenRouter, Z.AI…"
+          placeholder="Search providers, Gemini, OpenCode, OpenRouter, Vercel, Z.AI…"
           value={query}
         />
       </div>
