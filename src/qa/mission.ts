@@ -208,8 +208,8 @@ export class Mission {
   }
 
   private rememberSecret(secret: string): void {
-    assert(secret.length > 0, "a remembered secret must not be empty");
-    if (this.secrets.values.includes(secret)) return;
+    assert(typeof secret === "string", "a remembered secret must be text");
+    if (secret.trim().length === 0 || this.secrets.values.includes(secret)) return;
     this.secrets.add(secret);
     this.state = { ...this.state, secrets: this.secrets.values };
     this.options.onState(this.state);
@@ -339,6 +339,7 @@ export class Mission {
       targetUrl, artifactsDir, recording: options.recording, engine: options.engine,
       faults: options.faults, signal, ...(login === null ? {} : { storageState: login }),
       onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
+      onSecret: (secret) => this.rememberSecret(secret),
     });
     const shell = options.shell;
     const toolbox = new Toolbox({
@@ -346,7 +347,6 @@ export class Mission {
       shell: shell === null ? null : () => shell(artifactsDir),
       source: job.role === "reproducer" ? null : options.brief.source,
       onStep: (step) => this.emitStep(job, step),
-      onSecret: (secret) => this.rememberSecret(secret),
     });
     try {
       const first: BrowserSnapshot = await browser.launch();

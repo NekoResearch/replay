@@ -52,6 +52,7 @@ export interface BrowserOptions {
   readonly storageState?: StorageState;
   readonly signal?: AbortSignal;
   readonly onLog?: (entry: BrowserLogEntry) => void;
+  readonly onSecret?: (secret: string) => void;
 }
 
 const VIEWPORT = { width: 1280, height: 800 } as const;
@@ -66,6 +67,7 @@ const TABS_MAX = 6;
 const ERROR_CHARS_MAX = 500;
 const FAULTS_MAX = 16;
 const RETURNS_MAX = 50;
+const SECRET_LABEL_PATTERN = /passw|passcode|secret|token|api.?key/i;
 const COOKIES_MAX = 200;
 const STORAGE_CHARS_MAX = 1_000_000;
 
@@ -304,7 +306,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   }
 
   private returnToTarget(page: Page): void {
-    if (this.isOnTarget(page) || this.returns >= RETURNS_MAX) return;
+    if (this.isOnTarget(page)) return;
+    if (this.returns >= RETURNS_MAX) {
+      this.lost ??= "the page kept leaving the target";
+      return;
+    }
     this.returns += 1;
     assert(this.targetUrl.startsWith(this.origin), "target URL must be on the target origin");
     this.signals.note(`a redirect left the target and was undone: ${page.url()}`);
@@ -405,7 +411,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     return existsSync(path) ? relative : null;
   }
 
-  private async isPasswordField(args: Record<string, unknown>): Promise<boolean> {
+  private async isSecretField(
+    args: Record<string, unknown>,
+    target: ElementTarget | null,
+  ): Promise<boolean> {
+    if (SECRET_LABEL_PATTERN.test(target?.targetLabel ?? "")) return true;
     const element = await resolveElement(this.page(), args, this.refMode).catch(() => null);
     if (element === null) return false;
     const kind = await element.getAttribute("type", { timeout: SETTLE_TIMEOUT_MS })
@@ -426,11 +436,13 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     let target: ElementTarget | null = null;
     let error: string | null = null;
     let summary = `${action} failed`;
-    const secret = action === "type" && await this.isPasswordField(args);
+    let secret = false;
     try {
       if (typeof ref === "string" && this.refMode === "snapshot") {
         target = describeRef(this.lastTree, ref);
       }
+      secret = action === "type" && await this.isSecretField(args, target);
+      if (secret) this.options.onSecret?.(String(args["text"] ?? ""));
       summary = await performAction(this, action, args, target);
       await this.settle();
     } catch (caught) {

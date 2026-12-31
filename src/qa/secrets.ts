@@ -10,9 +10,17 @@ const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
 function secretPattern(secret: string): RegExp {
   assert(secret.length > 0, "a secret must not be empty");
   const wellFormed = Buffer.from(secret, "utf8").toString("utf8");
-  const forms = [...new Set([secret, encodeURIComponent(wellFormed)])]
+  const encoded = [
+    encodeURIComponent(wellFormed), encodeURI(wellFormed),
+    new URLSearchParams({ v: wellFormed }).toString().slice(2),
+  ];
+  const lower = encoded.map((form) =>
+    form.replace(/%[0-9A-F]{2}/g, (escape) => escape.toLowerCase()));
+  const quoted = JSON.stringify(secret).slice(1, -1);
+  const forms = [...new Set([secret, quoted, ...encoded, ...lower])]
+    .toSorted((left, right) => right.length - left.length)
     .map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  assert(forms.length <= 2, "a secret has a plain and a URL form");
+  assert(forms.length <= 8, "a secret has a bounded number of forms");
   const body = `(?:${forms.join("|")})`;
   return secret.length >= SUBSTRING_CHARS_MIN
     ? new RegExp(body, "g")
@@ -43,6 +51,16 @@ export class SecretMask {
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
     return [...this.patterns].toSorted(([left], [right]) => right.length - left.length)
       .reduce((shown, [, pattern]) => shown.replace(pattern, "***"), text);
+  }
+
+  isIn(value: unknown): boolean {
+    let found = false;
+    const text = JSON.stringify(value, (_, part: unknown) => {
+      if (typeof part === "string" && this.hide(part) !== part) found = true;
+      return part;
+    });
+    assert(text === undefined || text.length > 0, "a checked value must serialize");
+    return found;
   }
 
   hideEvent(data: Record<string, unknown>): Record<string, unknown> {

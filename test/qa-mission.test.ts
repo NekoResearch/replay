@@ -128,6 +128,20 @@ const happyPath: Script = ({ role, text, turn }) => {
   return [];
 };
 
+test("a secret is hidden in every written form, short ones only as whole words", () => {
+  const mask = new SecretMask(["p@ss \"wörd\"", "42"]);
+  const secret = "p@ss \"wörd\"";
+  const form = new URLSearchParams({ v: secret }).toString();
+  const shown = [
+    secret, form, form.toLowerCase(), encodeURIComponent(secret), encodeURI(secret),
+    JSON.stringify({ secret }),
+  ].map((text) => mask.hide(text)).join(" ");
+  expect(shown).not.toMatch(/ss|rd/);
+  expect(mask.hide("pin 42, total 1420")).toBe("pin ***, total 1420");
+  expect(mask.isIn([{ args: { url: `/?${form}` } }])).toBe(true);
+  expect(mask.isIn([{ args: { url: "/" } }])).toBe(false);
+});
+
 describe.concurrent("mission", () => {
   test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
     const { mission, observed, model, artifactsDir } = setup(happyPath);

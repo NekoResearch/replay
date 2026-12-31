@@ -309,12 +309,29 @@ describe("signals and recording", () => {
       expect(second).toEqual(first);
     }, { recording: "full" }), 60_000);
 
+  test("a page that keeps leaving the target ends the job", () =>
+    withBrowser("/twins", async (browser) => {
+      const page = browser.page();
+      await page.route("http://example.invalid/**", (route) =>
+        route.fulfill({ contentType: "text/html", body: "<title>outside</title>" }));
+      for (let leave = 0; leave <= 51 && browser.page() === page; leave += 1) {
+        await page.goto("http://example.invalid/", { timeout: 2_000 }).catch(() => undefined);
+        const lost = await browser.execute("snapshot", {}, leave + 1).then(() => false, () => true);
+        if (lost) break;
+      }
+      await expect(browser.execute("snapshot", {}, 99)).rejects.toThrow("kept leaving");
+    }), 60_000);
+
   test("a password field is reported whatever its label says", () =>
-    withBrowser("/pin", async (browser, first) => {
+  {
+    const secrets: string[] = [];
+    return withBrowser("/pin", async (browser, first) => {
       const pin = await browser.execute("type", { ref: refOf(first, "Pin"), text: "2468" }, 1);
       const name = await browser.execute("type", { ref: refOf(first, "Name"), text: "Ada" }, 2);
       expect([pin.secret, name.secret]).toEqual([true, false]);
-    }), 30_000);
+      expect(secrets).toEqual(["2468"]);
+    }, { onSecret: (secret) => void secrets.push(secret) });
+  }, 30_000);
 
   test("abort closes the browser and later actions fail cleanly", async () => {
     const controller = new AbortController();

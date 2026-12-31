@@ -29,7 +29,6 @@ export interface ToolboxOptions {
   readonly shell: (() => ShellCapability) | null;
   readonly source: SourceContext | null;
   readonly signal: AbortSignal;
-  readonly onSecret: (secret: string) => void;
   readonly onStep: (event: StepEvent) => void;
 }
 
@@ -37,7 +36,6 @@ const PAGE_CHARS_MAX = 24_000;
 const FIND_LINES_MAX = 80;
 const FIND_CONTEXT_LINES = 2;
 const SHELL_CALLS_MAX = 500;
-const SECRET_LABEL_PATTERN = /passw|passcode|secret|token|api.?key/i;
 
 const ref = z.string().max(20).describe("Element ref from the latest page state, like e12");
 const find = z.string().max(100).optional()
@@ -223,13 +221,9 @@ export class Toolbox {
         driver: "browser", action: verb, args: stepArgs as ScenarioStep["args"], evidence: [],
       });
     }
-    const typed = args["text"];
     const label = outcome.target?.targetLabel ?? "";
-    const isSecret = outcome.secret || SECRET_LABEL_PATTERN.test(label);
-    if (isSecret && typeof typed === "string" && typed.length > 0) {
-      this.typedSecret = true;
-      this.options.onSecret(typed);
-    }
+    const isSecret = outcome.secret;
+    if (isSecret) this.typedSecret = true;
     this.options.onStep({
       action: name, args: isSecret && "text" in args ? { ...args, text: "***" } : args,
       ok: outcome.ok,

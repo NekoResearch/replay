@@ -282,10 +282,11 @@ class SessionRun {
     }
   }
 
-  private saveRegressions(notebook: Notebook): void {
+  private saveRegressions(notebook: Notebook, secrets: SecretMask): void {
     const { id, targetRoot, verification } = this.record;
     if (targetRoot === null) return;
-    const found = regressionsFrom(notebook, id, verification?.revision ?? null);
+    const found = regressionsFrom(notebook, id, verification?.revision ?? null)
+      .filter(({ steps, oracle }) => !secrets.isIn([steps, oracle]));
     assert(found.length <= notebook.suspicions.length, "regressions come from suspicions");
     try {
       if (found.length > 0) upsertRegressions(targetRoot, found);
@@ -295,7 +296,8 @@ class SessionRun {
   }
 
   private conclude(result: MissionResult, checks: CheckResult | null): void {
-    const notebook = new SecretMask(result.state.secrets).hideNotebook(result.state.notebook);
+    const secrets = new SecretMask(result.state.secrets);
+    const notebook = secrets.hideNotebook(result.state.notebook);
     const report = buildReport(notebook, result.groups);
     const { id } = this.record;
     const listed = (findings: readonly Finding[]): readonly Finding[] => findings.slice(0, 96);
@@ -313,7 +315,7 @@ class SessionRun {
       `${JSON.stringify({ ...report, checks, notebook: viewNotebook(notebook) }, null, 2)}\n`,
       { mode: 0o600 },
     );
-    this.saveRegressions(notebook);
+    this.saveRegressions(notebook, secrets);
     assert(this.record.summary !== null, "a concluded session has a summary");
     assert(this.record.candidateReport !== null, "a concluded session has a report");
   }

@@ -84,8 +84,8 @@ can read the code.
 
 `replay check` stays model-free. It replays authored claims and saved regressions from a fresh
 target with typed oracles. A confirmed finding becomes a regression only when the reproducer
-states a typed check that is true at the end of its own steps. Nothing is saved when a job typed
-into a password-like field, because the steps would contain the secret. Stored regressions that use
+states a typed check that is true at the end of its own steps. Nothing is saved when the job typed
+into a password-like field, or when its steps or check contain a secret typed by any job. Stored regressions that use
 a removed oracle are dropped when the file is read.
 
 ## Types
@@ -143,7 +143,7 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
   covered. WebKit on macOS never proxies loopback, so there only a redirect to another loopback
   port still gets through.
 - Top-level navigation away from the target is blocked, and a redirect to a public site is undone
-  and reported. After 50 of those in one job the page is left where it is.
+  and reported. A page that does this more than 50 times ends the job.
 - A ref that is no longer on the page fails at once instead of waiting for the action timeout.
 - Text typed into a password field, or a field labelled like one, is hidden in every later event,
   in the notebook view and in the report, for all jobs and after a restart. It is kept in
