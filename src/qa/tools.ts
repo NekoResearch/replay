@@ -249,8 +249,9 @@ export class Toolbox {
     }
     this.emit({
       action: name, args: isSecret && "text" in args ? { ...args, text: "***" } : args,
-      ok: outcome.ok, error: outcome.error,
+      ok: outcome.ok,
       summary: isSecret ? `${name} on ${outcome.target?.targetLabel}` : outcome.summary,
+      error: isSecret && outcome.error !== null ? `${name} failed` : outcome.error,
       durationMs: outcome.durationMs, screenshot, url: outcome.snapshot?.url ?? null,
     });
     const signals = outcome.signals.map((signal) => `- ${signal}`).join("\n");

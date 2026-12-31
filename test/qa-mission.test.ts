@@ -10,7 +10,7 @@ import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
 const PAGE = `<!doctype html><title>Items</title>
-<label>Name <input id=name></label><label>Password <input id=secret type=password></label><button id=add>Add item</button>
+<label>Name <input id=name></label><label>Password <input id=secret type=password></label><label>Old password <input type=password readonly></label><button id=add>Add item</button>
 <p id=total>Total 0</p><ul id=list></ul>
 <script>
   let count = 0;
@@ -177,9 +177,11 @@ describe("mission", () => {
       if (turn.role !== "reproducer") return happyPath(turn);
       if (turn.turn > 0) return happyPath({ ...turn, turn: turn.turn - 1 });
       const ref = refOf(turn.text, "Password");
-      const long = `hunter2${"x".repeat(200)}`;
+      const long = `hunter2${"x".repeat(600)}`;
+      const locked = refOf(turn.text, "Old password");
       return [
-        call("type", { ref, text: long }), call("type", { ref, text: "hunter2" }),
+        call("type", { ref: locked, text: long }), call("type", { ref, text: long }),
+         call("type", { ref, text: "hunter2" }),
         call("navigate", { url: "/?next=hunter2" }),
       ];
     });
