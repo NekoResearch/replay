@@ -38,7 +38,9 @@ function reply(url: string): Response {
 }
 
 beforeAll(() => {
-  for (const name of Object.keys(process.env)) if (name.endsWith("_API_KEY")) delete process.env[name];
+  for (const name of Object.keys(process.env)) {
+    if (name.endsWith("_API_KEY")) delete process.env[name];
+  }
   process.env["REPLAY_WEB_SETTINGS_FILE"] = join(root, "settings.json");
   process.env["REPLAY_WEB_MODEL_CACHE_FILE"] = join(root, "models.json");
   const fake = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {

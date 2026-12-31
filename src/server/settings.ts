@@ -57,7 +57,7 @@ const ENV_KEYS: Record<ProviderId, readonly string[]> = {
   openrouter: ["OPENROUTER_API_KEY"],
   zai: ["ZAI_API_KEY"],
   opencode: ["OPENCODE_API_KEY"],
-  vercel: ["AI_GATEWAY_API_KEY"],
+  vercel: ["AI_GATEWAY_API_KEY", "VERCEL_AI_API_KEY"],
 };
 
 let cache: StoredSettings | null = null;

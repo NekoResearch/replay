@@ -59,6 +59,8 @@ const MODEL_ATTEMPTS_MAX = 3;
 const CALLS_PER_TURN_MAX = 60;
 const RETRY_DELAY_MS = 2_000;
 const RATE_DELAY_MAX_MS = 120_000;
+const BUSY_CALLS_MAX = 10;
+const BUSY_DELAY_MAX_MS = 60_000;
 const TOOL_CALLS_PER_TURN_MAX = 8;
 const TURNS_LIMIT = 200;
 const WIND_DOWN_TURNS = 4;
@@ -97,6 +99,14 @@ export function rateLimitDelayMs(error: unknown): number | null {
   const delayMs = statedWaitMs(error);
   assert(delayMs === null || delayMs > 0, "a rate limit delay must be positive");
   return delayMs !== null && delayMs <= RATE_DELAY_MAX_MS ? delayMs : null;
+}
+
+function isBusyProvider(error: unknown): boolean {
+  if (!APICallError.isInstance(error)) return false;
+  const status = error.statusCode ?? 0;
+  assert(Number.isInteger(status), "provider status must be an integer");
+  assert(BUSY_DELAY_MAX_MS <= RATE_DELAY_MAX_MS, "a busy wait must fit the longest wait");
+  return status === 429 || (status >= 500 && status < 600);
 }
 
 function screenshotMessage(data: Uint8Array): ModelMessage {
@@ -167,6 +177,7 @@ export function compactTranscript(
 class TurnLoop {
   private messages: ModelMessage[];
   private readonly toolSet: ToolSet;
+  private busyCalls = 0;
 
   constructor(private readonly options: TurnLoopOptions) {
     assert(options.turnsMax >= 1 && options.turnsMax <= TURNS_LIMIT, "turns must stay bounded");
@@ -221,6 +232,13 @@ class TurnLoop {
       return failures;
     }
     if (isFatalProviderError(error)) throw new FatalModelError(errorText(error), "provider");
+    if (isBusyProvider(error)) {
+      if (this.busyCalls >= BUSY_CALLS_MAX) return MODEL_ATTEMPTS_MAX;
+      const busyMs = Math.min(retryDelayMs * 2 ** this.busyCalls, BUSY_DELAY_MAX_MS);
+      this.busyCalls += 1;
+      session.resumeAtMs = Math.max(session.resumeAtMs ?? 0, Date.now() + busyMs);
+      return failures;
+    }
     if (this.rejectsImages(error)) {
       session.acceptsImages = false;
       this.messages = dropOldScreenshots(this.messages, 0);
@@ -235,6 +253,7 @@ class TurnLoop {
   private async callWithRetry() {
     let lastError: unknown = null;
     let failures = 0;
+    this.busyCalls = 0;
     for (let call = 0; call < CALLS_PER_TURN_MAX && failures < MODEL_ATTEMPTS_MAX; call += 1) {
       await this.waitForRateLimit();
       try {

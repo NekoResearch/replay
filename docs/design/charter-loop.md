@@ -201,6 +201,8 @@ until the replan limit. When it adds nothing, it is asked again only after anoth
 | Fault | Behaviour |
 | --- | --- |
 | Model turn fails or hangs | retried twice with backoff, then that job ends; the session continues |
+| Provider is busy (429 without a wait, or 5xx) | all jobs wait 2 s, doubling to 60 s, up to 10 times (about 5 min) |
+| Provider asks for a wait over 120 s | the session ends with the provider error |
 | Provider states a rate limit | all jobs wait for the stated time, then continue |
 | Authentication or quota failure | session stops at once, keeps its notebook, status `failed` with the cause |
 | Browser or page crashes | that job ends as interrupted; the charter is retried once |

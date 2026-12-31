@@ -80,9 +80,24 @@ describe("turn loop", () => {
       return [done];
     });
     expect(await flaky.run()).toBe("finished");
-    const broken = setup(() => { throw apiError(503, "overloaded"); });
-    await expect(broken.run()).rejects.toThrow("model call failed: overloaded");
+    const broken = setup(() => { throw apiError(400, "bad request"); });
+    await expect(broken.run()).rejects.toThrow("model call failed: bad request");
     expect(broken.model.doGenerateCalls.length).toBe(3);
+  });
+
+  test("outlasts a busy provider, but not forever", async () => {
+    for (const status of [503, 429]) {
+      let busy = 9;
+      const slow = setup(() => {
+        busy -= 1;
+        if (busy >= 0) throw apiError(status, "high demand");
+        return [done];
+      });
+      expect(await slow.run()).toBe("finished");
+    }
+    const down = setup(() => { throw apiError(503, "high demand"); });
+    await expect(down.run()).rejects.toThrow("model call failed: high demand");
+    expect(down.model.doGenerateCalls.length).toBe(11);
   });
 
   test("stops at once on authentication, quota and budget failures", async () => {

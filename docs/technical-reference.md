@@ -262,7 +262,7 @@ Supported providers:
 | `openrouter` | OpenRouter | `deepseek/deepseek-v4.1-flash-1214` | `OPENROUTER_API_KEY` |
 | `zai` | Z.AI | `glm-4.7` | `ZAI_API_KEY` |
 | `opencode` | OpenCode (Go subscription) | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` |
-| `vercel` | Vercel AI Gateway | `deepseek/deepseek-v4.1-flash` | `AI_GATEWAY_API_KEY` |
+| `vercel` | Vercel AI Gateway | `deepseek/deepseek-v4.1-flash` | `AI_GATEWAY_API_KEY`, `VERCEL_AI_API_KEY` |
 
 Model ids use `provider/model` or `provider/model#variant`. A key saved in Settings overrides an environment key. The model used by a run is the requested model, then the model saved in Settings, then `REPLAY_AGENT_MODEL`, then the catalog default. Catalog defaults are chosen in this order among configured providers: `opencode/deepseek-v4.1-flash`, `vercel/deepseek/deepseek-v4.1-flash`, `zai/glm-4.7`, `openrouter/deepseek/deepseek-v4.1-flash-1214`, `openai/gpt-4.1-mini`, `anthropic/claude-sonnet-4-5`, `google/gemini-2.5-flash`.
 
