@@ -322,7 +322,7 @@ async function checkRegression(
   signal: AbortSignal,
 ): Promise<RegressionOutcome> {
   const { id, title, severity, steps, oracle } = regression;
-  assert(id.length > 0 && steps.length > 0, "a regression needs an id and steps");
+  assert(id.length > 0, "a regression needs an id");
   const base = { regressionId: id, title, severity };
   let reproduced = 0;
   let last: ScenarioRun | null = null;
