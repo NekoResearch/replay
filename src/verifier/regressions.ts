@@ -125,8 +125,10 @@ export function saveRegressions(root: string, scenarios: readonly RegressionScen
   let room = REGRESSIONS_FILE_BYTES_MAX - 100;
   const newestFirst = [...unique.values()].toReversed().slice(0, REGRESSIONS_MAX);
   const kept = newestFirst.filter((scenario) => {
-    room -= Buffer.byteLength(JSON.stringify(scenario), "utf8") + 2;
-    return room > 0;
+    const size = Buffer.byteLength(JSON.stringify(scenario), "utf8") + 2;
+    if (size > room) return false;
+    room -= size;
+    return true;
   }).toReversed();
   const text = `${JSON.stringify({ version: 1, scenarios: kept })}\n`;
   assert(Buffer.byteLength(text) <= REGRESSIONS_FILE_BYTES_MAX, "saved regressions must fit");

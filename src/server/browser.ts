@@ -53,6 +53,7 @@ export interface BrowserOptions {
   readonly signal?: AbortSignal;
   readonly onLog?: (entry: BrowserLogEntry) => void;
   readonly onSecret?: (secret: string) => void;
+  readonly hide?: (text: string) => string;
 }
 
 const VIEWPORT = { width: 1280, height: 800 } as const;
@@ -80,13 +81,18 @@ function errorText(error: unknown, secrets: readonly string[] = []): string {
   return plain.length > 0 ? plain : "unknown browser error";
 }
 
-function isInnerFrame(request: Request): boolean {
+function hasFrame(request: Request): boolean {
   assert(request.isNavigationRequest(), "only navigations have a frame to check");
   try {
-    return request.frame().parentFrame() !== null;
+    return request.frame() !== null;
   } catch {
     return false;
   }
+}
+
+function isInnerFrame(request: Request): boolean {
+  assert(request.isNavigationRequest(), "only navigations have a frame to check");
+  return hasFrame(request) && request.frame().parentFrame() !== null;
 }
 
 function parseTargetUrl(raw: string): URL {
@@ -116,6 +122,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private videoDir: string | null = null;
   private lost: string | null = null;
   private returns = 0;
+  private openingTab: Request | null = null;
   private closing: Promise<BrowserToolArtifacts> | null = null;
   private lastTree = "";
   private dialogReply: { readonly accept: boolean; readonly text: string | null } = {
@@ -133,7 +140,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     this.origin = target.origin;
     this.refMode = options.refMode ?? "snapshot";
     this.engine = assertBrowserEngine(options.engine ?? "chromium");
-    this.signals = new BrowserSignals(this.origin, options.onLog ?? (() => {}));
+    this.signals = new BrowserSignals(this.origin, options.onLog ?? (() => {}), options.hide);
     this.egress = new EgressProxy(this.origin, (address) =>
       this.noteBlocked(address, "a connection went to a private or unknown host"));
     for (const rule of faults) {
@@ -189,6 +196,12 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     }
     await this.installRoutes(this.context);
     this.context.on("page", (page) => this.adoptPage(page));
+    this.context.on("request", (request) => {
+      if (request.isNavigationRequest() && !hasFrame(request)) this.openingTab = request;
+    });
+    this.context.on("requestfailed", (request) => {
+      if (request === this.openingTab) this.openingTab = null;
+    });
     this.context.on("close", () => { this.lost ??= "the browser closed"; });
     const page = await this.context.newPage();
     await page.goto(this.targetUrl, {
@@ -236,7 +249,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     assert(url.length > 0, "a blocked request needs a URL");
     assert(reason.length > 0, "a blocked request needs a reason");
     this.signals.note(`${reason} and was blocked: ${url}`);
-    this.signals.log("blocked", { url: url.slice(0, 400), reason });
+    this.signals.log("blocked", { url: this.signals.cut(url, 400), reason });
   }
 
   private async guardRequest(route: Route): Promise<void> {
@@ -277,6 +290,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
 
   private adoptPage(page: Page): void {
     assert(this.context !== null, "adopted page needs a context");
+    this.openingTab = null;
+    if (page.isClosed()) {
+      this.signals.note("a new tab opened and closed at once");
+      return;
+    }
     page.setDefaultTimeout(ACTION_TIMEOUT_MS);
     this.signals.attach(page);
     page.on("framenavigated", (frame) => {
@@ -315,7 +333,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     this.returns += 1;
     assert(this.targetUrl.startsWith(this.origin), "target URL must be on the target origin");
     this.signals.note(`a redirect left the target and was undone: ${page.url()}`);
-    this.signals.log("blocked", { url: page.url().slice(0, 400), reason: "redirect" });
+    this.signals.log("blocked", { url: this.signals.cut(page.url(), 400), reason: "redirect" });
     void page.goto(this.targetUrl, {
       waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS,
     }).catch(() => undefined);
@@ -332,7 +350,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const reply = this.dialogReply;
     this.dialogReply = { accept: true, text: null };
     const verb = reply.accept ? "accepted" : "dismissed";
-    const message = dialog.message().slice(0, 300);
+    const message = this.signals.cut(dialog.message(), 300);
     assert(message.length <= 300, "dialog message must stay bounded");
     this.signals.note(`${dialog.type()} dialog "${message}" was ${verb}`);
     this.signals.log("dialog", { type: dialog.type(), message, accepted: reply.accept });
@@ -378,7 +396,13 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const pollsMax = Math.ceil(SETTLE_TIMEOUT_MS / SETTLE_POLL_MS);
     for (let poll = 0; poll < pollsMax; poll += 1) {
       const elapsedMs = performance.now() - startedAtMs;
-      if (elapsedMs >= SETTLE_QUIET_MS && this.signals.quietForMs() >= SETTLE_QUIET_MS) return;
+      const quiet = this.openingTab === null && this.signals.quietForMs() >= SETTLE_QUIET_MS;
+      if (elapsedMs >= SETTLE_QUIET_MS && quiet) {
+        if (this.current === page) return;
+        await this.current?.waitForLoadState("domcontentloaded", { timeout: SETTLE_TIMEOUT_MS })
+          .catch(() => undefined);
+        return;
+      }
       if (elapsedMs >= SETTLE_TIMEOUT_MS) break;
       await new Promise((done) => setTimeout(done, SETTLE_POLL_MS));
     }
@@ -448,16 +472,21 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       await this.settle();
     } catch (caught) {
       if (caught instanceof BrowserLostError) throw caught;
-      error = errorText(caught);
+      const message = caught instanceof Error ? caught.message : String(caught);
+      error = errorText(this.signals.cut(message, ERROR_CHARS_MAX * 2));
     }
-    const snapshot = await this.snapshot().catch(() => null);
+    let snapshot = await this.snapshot().catch(() => null);
+    if (this.openingTab !== null) {
+      await this.settle();
+      snapshot = await this.snapshot().catch(() => null);
+    }
     if (this.lost !== null) throw new BrowserLostError(this.lost);
     const screenshot = await this.screenshot(stepSeq).catch(() => null);
     const durationMs = Math.round(performance.now() - startedAtMs);
     assert(durationMs >= 0, "browser action duration must be non-negative");
     return {
       ok: error === null,
-      summary: summary.slice(0, 300),
+      summary: this.signals.cut(summary, 300),
       error,
       durationMs,
       screenshot,

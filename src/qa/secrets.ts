@@ -3,6 +3,7 @@ import type { Notebook } from "./notebook.ts";
 
 const SECRETS_MAX = 1_000;
 const SUBSTRING_CHARS_MIN = 4;
+const WORD_PATTERN = /^\p{L}{1,15}$/u;
 const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   "job", "role", "id", "action", "state", "channel", "screenshot", "video", "trace",
 ]);
@@ -14,15 +15,17 @@ function secretPattern(secret: string): RegExp {
     encodeURIComponent(wellFormed), encodeURI(wellFormed),
     new URLSearchParams({ v: wellFormed }).toString().slice(2),
   ];
-  const lower = encoded.map((form) =>
+  const strict = encoded.map((form) => form.replace(/[!'()*]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase()}`));
+  const lower = [...encoded, ...strict].map((form) =>
     form.replace(/%[0-9A-F]{2}/g, (escape) => escape.toLowerCase()));
   const quoted = JSON.stringify(secret).slice(1, -1);
-  const forms = [...new Set([secret, quoted, ...encoded, ...lower])]
+  const forms = [...new Set([secret, quoted, ...encoded, ...strict, ...lower])]
     .toSorted((left, right) => right.length - left.length)
     .map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  assert(forms.length <= 8, "a secret has a bounded number of forms");
+  assert(forms.length <= 14, "a secret has a bounded number of forms");
   const body = `(?:${forms.join("|")})`;
-  return secret.length >= SUBSTRING_CHARS_MIN
+  return secret.length >= SUBSTRING_CHARS_MIN && !WORD_PATTERN.test(secret)
     ? new RegExp(body, "g")
     : new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, "gu");
 }

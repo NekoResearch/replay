@@ -190,6 +190,17 @@ function createRecord(
   };
 }
 
+function leftoverHint(session: SessionRecord): string {
+  const { id, targetRoot, targetBinding, runsChecks } = session;
+  assert(id.length > 0, "a closed session needs an id");
+  if (typeof targetRoot !== "string") return "";
+  const names = [targetBinding?.instance ?? null, runsChecks === true ? `ck-${id}` : null]
+    .filter((name) => name !== null);
+  assert(names.length <= 2, "a session owns at most two instances");
+  return names.map((name) => ` To remove its instance: replay down --root ${targetRoot} ` +
+    `--name ${name}`).join(".");
+}
+
 export class SessionManager {
   private readonly targets: TargetStore;
   private readonly catalog: ModelCatalog;
@@ -407,7 +418,8 @@ export class SessionManager {
     for (const session of interrupted.slice(RECOVERED_MAX)) {
       this.store.writeMeta({
         ...session, status: "failed", finishedAt: Date.now(),
-        error: "Too many sessions were interrupted by the restart. Start this one again.",
+        error: "Too many sessions were interrupted by the restart. Start this one again." +
+          leftoverHint(session),
       });
     }
     let recovered = 0;
@@ -416,7 +428,8 @@ export class SessionManager {
       if (session.artifacts?.recordings === undefined || session.parallel === undefined) {
         this.store.writeMeta({
           ...session, status: "failed", finishedAt: Date.now(),
-          error: "This session was started by an older version and cannot be resumed.",
+          error: "This session was started by an older version and cannot be resumed." +
+            leftoverHint(session),
         });
         continue;
       }

@@ -39,6 +39,7 @@ export interface SessionRunOptions {
   readonly gate: PauseGate;
   readonly emit: (type: string, data: Record<string, unknown>) => void;
   readonly createModel?: typeof createLanguageModel;
+  readonly check?: typeof runCheck;
 }
 
 const CANDIDATES_REPORTED_MAX = 30;
@@ -248,7 +249,7 @@ class SessionRun {
     if (claims.length + loadRegressions(targetRoot).length === 0) return null;
     const timeoutMs = Math.min(timeBudgetMs, CHECK_TIMEOUT_MAX_MS);
     assert(timeoutMs >= CHECK_TIMEOUT_MIN_MS, "checks need time to run");
-    const result = await runCheck({
+    const result = await (this.options.check ?? runCheck)({
       root: targetRoot,
       mode: verification.mode,
       base: verification.base,
@@ -285,8 +286,12 @@ class SessionRun {
   private saveRegressions(notebook: Notebook, secrets: SecretMask): void {
     const { id, targetRoot, verification } = this.record;
     if (targetRoot === null) return;
-    const found = regressionsFrom(notebook, id, verification?.revision ?? null)
-      .filter(({ steps, oracle }) => !secrets.isIn([steps, oracle]));
+    const all = regressionsFrom(notebook, id, verification?.revision ?? null);
+    const found = all.filter(({ steps, oracle }) => !secrets.isIn([steps, oracle]));
+    if (found.length < all.length) {
+      const reason = `${all.length - found.length} not saved: they contain a typed secret`;
+      this.options.emit("log", { channel: "regressions", data: { reason } });
+    }
     assert(found.length <= notebook.suspicions.length, "regressions come from suspicions");
     try {
       if (found.length > 0) upsertRegressions(targetRoot, found);
@@ -320,6 +325,12 @@ class SessionRun {
     assert(this.record.candidateReport !== null, "a concluded session has a report");
   }
 
+  private isFailed({ end, state }: MissionResult): boolean {
+    assert(end.length > 0, "a finished mission has an end");
+    assert(state.notebook.version === 1, "a finished mission has a notebook");
+    return end === "provider" || end === "survey_failed" || state.notebook.charters.length === 0;
+  }
+
   private async work(): Promise<void> {
     const { signal } = this.options;
     const halt = new AbortController();
@@ -330,6 +341,7 @@ class SessionRun {
       signal.throwIfAborted();
       await this.provision();
       result = await this.explore();
+      if (this.isFailed(result)) halt.abort();
     } catch (error) {
       halt.abort();
       await checks;
@@ -340,9 +352,11 @@ class SessionRun {
     const checked = await checks;
     const failedCheck = checked !== null && "error" in checked ? checked.error : null;
     this.conclude(result, checked !== null && "error" in checked ? null : checked);
-    const failed = result.end === "provider" || result.end === "survey_failed";
+    const failed = this.isFailed(result);
     const completed = result.end === "deadline" ? "completed_deadline" : "completed";
     const status = failed ? "failed" : completed;
+    const detail = result.detail === null
+      ? null : new SecretMask(result.state.secrets).hide(result.detail);
     const reasons = { deadline: "deadline", budget: "token_budget" } as const;
     this.update({
       status,
@@ -350,7 +364,7 @@ class SessionRun {
         ? reasons[result.end as keyof typeof reasons]
         : failed ? null : "completed",
       failureKind: failed || result.end === "target_unavailable" ? result.end : null,
-      error: result.detail ?? (failedCheck === null ? null : `checks: ${failedCheck}`),
+      error: detail ?? (failedCheck === null ? null : `checks: ${failedCheck}`),
     });
     assert(this.record.status !== "running", "finished work must settle the status");
   }

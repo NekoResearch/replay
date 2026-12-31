@@ -5,6 +5,10 @@ import { assertBrowserEngine, type BrowserEngine } from "../verifier/contracts.t
 import { chromiumStatus, requireChromium } from "./chromium.ts";
 
 const BROWSER_TYPES = { chromium, firefox, webkit } as const;
+const CHROMIUM_ARGS = [
+  "--no-sandbox", "--disable-dev-shm-usage",
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+];
 const LAUNCH_TIMEOUT_MS = 20_000;
 const browsers = new Map<BrowserEngine, Promise<Browser>>();
 
@@ -37,7 +41,7 @@ export async function acquireBrowser(engine: BrowserEngine): Promise<Browser> {
   const launched = BROWSER_TYPES[engine].launch({
     headless: true,
     timeout: LAUNCH_TIMEOUT_MS,
-    args: engine === "chromium" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
+    args: engine === "chromium" ? CHROMIUM_ARGS : [],
   }).catch((error: unknown) => {
     browsers.delete(engine);
     throw error;

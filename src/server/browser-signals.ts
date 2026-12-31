@@ -19,6 +19,8 @@ interface Signal {
 
 const SIGNALS_MAX = 200;
 const FRESH_SIGNALS_MAX = 12;
+const FRESH_NOTES_MAX = 4;
+const LOGS_MAX = 2_000;
 const DETAIL_CHARS_MAX = 400;
 const DATA_REQUEST_TYPES: ReadonlySet<string> = new Set(["fetch", "xhr", "document"]);
 const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
@@ -26,15 +28,25 @@ const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
 export class BrowserSignals {
   private readonly signals: Signal[] = [];
   private fresh: string[] = [];
+  private freshNotes = 0;
+  private logsLeft = LOGS_MAX;
   private readonly inFlight = new Set<Request>();
   private lastNetworkAtMs = 0;
 
   constructor(
     private readonly origin: string,
     private readonly onLog: (entry: BrowserLogEntry) => void,
+    private readonly hide: (text: string) => string = (text) => text,
   ) {
     assert(origin.startsWith("http"), "browser signals need an HTTP origin");
     assert(typeof onLog === "function", "browser signals need a log sink");
+  }
+
+  cut(text: string, charsMax: number): string {
+    assert(charsMax > 0, "cut text needs a limit");
+    const shown = this.hide(text).slice(0, charsMax);
+    assert(shown.length <= charsMax, "cut text must stay bounded");
+    return shown;
   }
 
   attach(page: Page): void {
@@ -44,11 +56,11 @@ export class BrowserSignals {
       const text = message.text();
       if (RESOURCE_ERROR_PATTERN.test(text)) return;
       this.record("console", `console error: ${text}`);
-      this.log("console", { level: "error", text: text.slice(0, 800) });
+      this.log("console", { level: "error", text: this.cut(text, 800) });
     });
     page.on("pageerror", (error) => {
       this.record("page", `uncaught exception: ${error.message}`);
-      this.log("pageerror", { message: error.message.slice(0, 800) });
+      this.log("pageerror", { message: this.cut(error.message, 800) });
     });
     page.on("request", (request) => this.track(request));
     page.on("requestfinished", (request) => this.release(request));
@@ -58,12 +70,14 @@ export class BrowserSignals {
 
   log(channel: BrowserLogChannel, data: Record<string, unknown>): void {
     assert(channel.length > 0, "browser log needs a channel");
+    if (this.logsLeft <= 0) return;
+    this.logsLeft -= 1;
     this.onLog({ channel, data });
   }
 
   record(kind: SignalKind, detail: string): void {
     assert(detail.length > 0, "browser signal needs a detail");
-    const bounded = detail.replace(/\s+/g, " ").slice(0, DETAIL_CHARS_MAX);
+    const bounded = this.cut(detail.replace(/\s+/g, " "), DETAIL_CHARS_MAX);
     if (this.signals.length >= SIGNALS_MAX) this.signals.shift();
     this.signals.push({ kind, detail: bounded });
     if (this.fresh.length < FRESH_SIGNALS_MAX && !this.fresh.includes(bounded)) {
@@ -74,13 +88,18 @@ export class BrowserSignals {
 
   note(detail: string): void {
     assert(detail.length > 0, "browser note must not be empty");
-    if (this.fresh.length < FRESH_SIGNALS_MAX) this.fresh.push(detail.slice(0, DETAIL_CHARS_MAX));
+    const bounded = this.cut(detail, DETAIL_CHARS_MAX);
+    if (this.freshNotes >= FRESH_NOTES_MAX || this.fresh.includes(bounded)) return;
+    if (this.fresh.length >= FRESH_SIGNALS_MAX) return;
+    this.freshNotes += 1;
+    this.fresh.push(bounded);
     assert(this.fresh.length <= FRESH_SIGNALS_MAX, "fresh signals must stay bounded");
   }
 
   takeFresh(): readonly string[] {
     const taken = this.fresh;
     this.fresh = [];
+    this.freshNotes = 0;
     assert(taken.length <= FRESH_SIGNALS_MAX, "fresh signals must stay bounded");
     return taken;
   }
@@ -128,8 +147,8 @@ export class BrowserSignals {
     this.log("network", {
       event: "requestfailed",
       method: request.method(),
-      url: request.url().slice(0, 400),
-      failure: failure.slice(0, 200),
+      url: this.cut(request.url(), 400),
+      failure: this.cut(failure, 200),
     });
   }
 
@@ -144,7 +163,7 @@ export class BrowserSignals {
     this.log("network", {
       event: "response",
       method: request.method(),
-      url: response.url().slice(0, 400),
+      url: this.cut(response.url(), 400),
       status,
     });
   }

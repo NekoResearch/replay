@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserSnapshot } from "../src/core/browser-snapshot.ts";
-import { isLocalHost } from "../src/server/browser-egress.ts";
+import { EgressProxy, isLocalHost } from "../src/server/browser-egress.ts";
+import { BrowserSignals } from "../src/server/browser-signals.ts";
 import { describeRef } from "../src/server/browser-elements.ts";
 import { BrowserDriver, closeSharedBrowsers } from "../src/server/browser.ts";
 import { BrowserLostError } from "../src/verifier/contracts.ts";
@@ -31,6 +33,10 @@ const PAGES: Readonly<Record<string, string>> = {
   "/errors": `<button onclick="fetch('/fail')">Fail</button>
     <button onclick="console.error('broken widget')">Log</button>
     <button onclick="setTimeout(()=>{throw new Error('boom')})">Throw</button>`,
+  "/slow-tab": "<a href=/slow target=_blank>Report</a>",
+  "/flash-tab": `<button onclick="for (let n = 0; n < 8; n += 1) window.open('/twins').close()">
+    Flash</button>`,
+  "/slow": "<h1>Slow page</h1><a href=https://example.invalid/ target=_blank>Outside</a>",
   "/pin": "<input type=password aria-label=Pin><input aria-label=Name>",
   "/drag": `<div id="a" draggable="true" role="button" aria-label="Card">Card</div>
     <div role="region" aria-label="Done" style="height:80px;border:1px solid"
@@ -58,8 +64,9 @@ beforeAll(() => {
     port: 0,
     hostname: "127.0.0.1",
     websocket: { message: (socket, message) => void socket.send(message) },
-    fetch: (request) => {
+    fetch: async (request) => {
       const path = new URL(request.url).pathname;
+      if (path === "/slow") await Bun.sleep(900);
       if (path === "/echo" && server.upgrade(request, { data: undefined })) return undefined;
       if (path === "/leave") return Response.redirect(`http://localhost:${other.port}/login`);
       const body = PAGES[path];
@@ -173,6 +180,23 @@ describe("dialogs, tabs and navigation", () => {
     }), 30_000);
 });
 
+test("a new tab that loads slowly still becomes current", () =>
+  withBrowser("/slow-tab", async (browser, first) => {
+    const opened = await browser.execute("click", { ref: refOf(first, "Report") }, 1);
+    expect(opened.snapshot?.text).toContain("Slow page");
+    const away = await browser.execute("click", { ref: refOf(opened.snapshot, "Outside") }, 2);
+    expect(away.signals.join()).toContain("left the target");
+    expect(away.durationMs).toBeLessThan(4_000);
+  }), 30_000);
+
+test("tabs that close at once leave the first page current", () =>
+  withBrowser("/flash-tab", async (browser, first) => {
+    const flashed = await browser.execute("click", { ref: refOf(first, "Flash") }, 1);
+    expect(flashed.snapshot?.title).toBe("/flash-tab");
+    const after = await browser.execute("navigate", { url: "/twins" }, 2);
+    expect(after.snapshot?.title).toBe("/twins");
+  }), 30_000);
+
 describe("egress", () => {
   test("a redirect off the target is undone and never receives credentials", () =>
     withBrowser("/twins", async (browser) => {
@@ -223,6 +247,40 @@ describe("egress", () => {
     }));
     expect(reply).toBe("hello");
   }), 30_000);
+
+  test("refused connections are released", async () => {
+    const blocked: string[] = [];
+    const proxy = new EgressProxy("http://127.0.0.1:1", (address) => blocked.push(address));
+    const port = Number(new URL(await proxy.start()).port);
+    const refuse = () => new Promise<void>((done) => {
+      const socket = connect({ host: "127.0.0.1", port });
+      socket.on("connect", () => socket.write(
+        Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 9]),
+      ));
+      socket.on("data", (bytes) => { if (bytes.length > 2 || bytes[0] !== 5) done(); });
+      setTimeout(done, 400);
+    });
+    await Promise.all(Array.from({ length: 60 }, refuse));
+    await Bun.sleep(1_000);
+    expect(blocked.length).toBe(60);
+    expect(proxy.openSockets).toBe(0);
+    proxy.close();
+  }, 10_000);
+
+  test("blocked requests leave room for real errors and are cut after masking", () => {
+    const logs: unknown[] = [];
+    const signals = new BrowserSignals("http://app", (entry) => logs.push(entry),
+      (text) => text.replaceAll("correct-horse", "***"));
+    for (let index = 0; index < 3_000; index += 1) {
+      signals.note(`blocked ${index}`);
+      signals.log("blocked", { index });
+    }
+    signals.record("http5xx", `${"x".repeat(392)}correct-horse`);
+    const fresh = signals.takeFresh();
+    expect(fresh.length).toBe(5);
+    expect(fresh.at(-1)).toEndWith("x***");
+    expect(logs.length).toBe(2_000);
+  });
 
   test("private and local hosts are recognised", () => {
     const local = ["localhost", "app.localhost", "127.0.0.1", "[::1]", "10.1.2.3",
@@ -314,11 +372,12 @@ describe("signals and recording", () => {
       const page = browser.page();
       await page.route("http://example.invalid/**", (route) =>
         route.fulfill({ contentType: "text/html", body: "<title>outside</title>" }));
-      for (let leave = 0; leave <= 51 && browser.page() === page; leave += 1) {
+      let left = 0;
+      page.on("framenavigated", (frame) => { if (frame.url().includes("invalid")) left += 1; });
+      for (let leave = 0; leave < 200 && left <= 51; leave += 1) {
         await page.goto("http://example.invalid/", { timeout: 2_000 }).catch(() => undefined);
-        const lost = await browser.execute("snapshot", {}, leave + 1).then(() => false, () => true);
-        if (lost) break;
       }
+      expect(left).toBeGreaterThan(50);
       await expect(browser.execute("snapshot", {}, 99)).rejects.toThrow("kept leaving");
     }), 60_000);
 

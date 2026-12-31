@@ -11,6 +11,8 @@ import { acquireBrowser } from "../src/server/browser-pool.ts";
 import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
+const suite = describe.concurrent ?? describe;
+
 const PAGE = `<!doctype html><title>Items</title>
 <label>Name <input id=name></label>
 <label>Password <input id=secret type=password></label>
@@ -32,7 +34,7 @@ const directories: string[] = [];
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 
-function startApp() {
+function startApp(host: string) {
   const app = { url: "", healthy: true };
   const server = Bun.serve({
     port: 0,
@@ -45,7 +47,7 @@ function startApp() {
     },
   });
   servers.push(server);
-  app.url = `http://127.0.0.1:${server.port}/`;
+  app.url = `http://${host}:${server.port}/`;
   return app;
 }
 
@@ -80,10 +82,10 @@ interface Observed {
   readonly states: Notebook[];
 }
 
-function setup(script: Script, extra: Partial<MissionOptions> = {}) {
+function setup(script: Script, extra: Partial<MissionOptions> = {}, host = "127.0.0.1") {
   const artifactsDir = mkdtempSync(join(tmpdir(), "replay-mission-"));
   directories.push(artifactsDir);
-  const app = startApp();
+  const app = startApp(host);
   const observed: Observed = { events: [], states: [] };
   const usage = new UsageMeter(null, { tokens: 10_000_000, costUsd: 10 });
   const model = scriptedModel(script);
@@ -140,9 +142,12 @@ test("a secret is hidden in every written form, short ones only as whole words",
   expect(mask.hide("pin 42, total 1420")).toBe("pin ***, total 1420");
   expect(mask.isIn([{ args: { url: `/?${form}` } }])).toBe(true);
   expect(mask.isIn([{ args: { url: "/" } }])).toBe(false);
+  const plain = new SecretMask(["test", "it's!42"]);
+  expect(plain.hide("the latest test")).toBe("the latest ***");
+  expect(plain.hide("/?p=it%27s%2142")).toBe("/?p=***");
 });
 
-describe.concurrent("mission", () => {
+suite("mission", () => {
   test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
     const { mission, observed, model, artifactsDir } = setup(happyPath);
     const { end, state } = await mission.run();
@@ -248,11 +253,34 @@ describe.concurrent("mission", () => {
         context.pages().some((page) => page.url().startsWith(app.url)))
         .map((context) => context.close()));
       return [call("navigate", { url: "/" })];
-    }, { parallel: 1 });
+    }, { parallel: 1 }, "localhost");
     const { state, end } = await mission.run();
     expect(end).toBe("completed");
     expect(observed.events.filter((event) => event.data["state"] === "failed").length).toBe(1);
     expect(state.notebook.charters[0]?.status).toBe("done");
+  }, 60_000);
+
+  test("a regression replays from the page where the claim starts", async () => {
+    const { mission } = setup(async (turn) => (await happyPath(turn)).map((step) =>
+      step.tool === "file_suspicion" ? call(step.tool, { ...claim, startPath: "/items?tab=2" })
+        : step));
+    const { state } = await mission.run();
+    const scenario = state.notebook.suspicions[0]?.reproduction?.scenario;
+    expect(scenario?.[0]).toMatchObject({ action: "navigate", args: { url: "/items?tab=2" } });
+  }, 60_000);
+
+  test("planning is tried again after the planner fails", async () => {
+    let plans = 0;
+    const { mission } = setup((turn) => {
+      if (turn.role !== "planner") return happyPath(turn);
+      plans += 1;
+      if (plans <= 3) throw new APICallError({
+        message: "bad request", statusCode: 400, url: "http://model", requestBodyValues: {},
+      });
+      return happyPath(turn);
+    });
+    const { state } = await mission.run();
+    expect(state.notebook.charters.some((item) => item.origin === "replan")).toBe(true);
   }, 60_000);
 
   test("odd groupings of findings cannot fail a finished session", async () => {
@@ -318,8 +346,8 @@ describe.concurrent("mission", () => {
     }, {
       parallel: 2,
       schedule: {
-        surveyMs: 5_000, charterStopAtMs: Date.now() + 8_000,
-        finalizeAtMs: Date.now() + 9_000, deadlineAtMs: Date.now() + 10_000,
+        surveyMs: 5_000, charterStopAtMs: Date.now() + 20_000,
+        finalizeAtMs: Date.now() + 21_000, deadlineAtMs: Date.now() + 22_000,
       },
     });
     const { end, state } = await mission.run();

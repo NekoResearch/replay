@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { APICallError } from "ai";
 import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { SessionManager, SessionInputError } from "../src/server/manager.ts";
 import type { ModelCatalog } from "../src/server/providers.ts";
+import { runSession } from "../src/server/session-run.ts";
 import { SessionStore } from "../src/server/store.ts";
 import { TargetStore } from "../src/server/targets.ts";
 import type { SessionRecord, StartSessionRequest } from "../src/server/types.ts";
@@ -12,8 +14,11 @@ import {
   createRegressionScenario, loadRegressions, saveRegressions,
 } from "../src/verifier/regressions.ts";
 import { scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
+import { PauseGate } from "../src/verifier/human-control.ts";
 import { OracleError, parseOracle } from "../src/verifier/oracle.ts";
 import { sessionRecord } from "./support/session-record.ts";
+
+const suite = describe.concurrent ?? describe;
 
 const root = mkdtempSync(join(tmpdir(), "replay-manager-"));
 let app: ReturnType<typeof Bun.serve>;
@@ -155,7 +160,7 @@ async function finished(store: SessionStore, id: string): Promise<SessionRecord>
   throw new Error(`session ${id} did not finish`);
 }
 
-describe.concurrent("session lifecycle", () => {
+suite("session lifecycle", () => {
   test("runs a session to a report, a regression and a done event", async () => {
     const { manager, store, start } = setup("happy");
     const repo = featureRepo("happy-repo");
@@ -250,7 +255,71 @@ describe.concurrent("session lifecycle", () => {
   }, 60_000);
 });
 
+describe("a failed exploration", () => {
+  async function run(id: string, change: Partial<SessionRecord>, script: Script) {
+    const targetRoot = join(root, id);
+    saveRegressions(targetRoot, [createRegressionScenario({
+      title: "Old bug", severity: "minor", expected: "e", actual: "a", steps: [],
+      oracle: { kind: "text_present", text: "x" }, sourceSessionId: id, lastRevision: null,
+    })]);
+    const store = new SessionStore(join(root, `${id}-store`));
+    const record = sessionRecord({
+      id, targetUrl: `http://127.0.0.1:${app.port}/`, targetRoot, runsChecks: true,
+      verification: {
+        kind: "commit", requestedRevision: null, revision: "HEAD", base: null,
+        freshTargets: false, resetPolicy: "fresh", mode: null, discoveryArms: ["black-box"],
+        driverConfig: {
+          browser: { driver: "playwright", engine: "chromium" },
+          shell: { driver: "target-exec", enabled: null }, faults: { plan: null },
+        },
+      },
+      ...change,
+    });
+    store.create(record);
+    let aborted = false;
+    const result = await runSession(record, {
+      store, provisioner: {} as never, signal: new AbortController().signal,
+      gate: new PauseGate(), emit: () => undefined, createModel: () => scriptedModel(script),
+      check: ({ signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("stopped"));
+      })),
+    });
+    return { result, aborted };
+  }
+
+  test("a quota failure also stops the checks", async () => {
+    const { result, aborted } = await run("s-test-quota111", {}, () => {
+      throw new APICallError({
+        message: "Insufficient balance", statusCode: 402, url: "http://m", requestBodyValues: {},
+      });
+    });
+    expect(aborted).toBe(true);
+    expect(result).toMatchObject({ status: "failed", error: "Insufficient balance" });
+  }, 30_000);
+
+  test("a budget spent before the first charter is a failure", async () => {
+    const { result } = await run("s-test-budget11", { maxTokens: 1_000 }, () => [call("look", {})]);
+    expect(result).toMatchObject({ status: "failed", completionReason: "token_budget" });
+  }, 30_000);
+});
+
 describe("saved regressions", () => {
+  test("one oversized entry does not push out the others", () => {
+    const dir = join(root, "oversized");
+    const entry = (title: string, text: string) => createRegressionScenario({
+      title, severity: "minor", expected: "e", actual: "a",
+      steps: Array.from({ length: 120 }, () => ({
+        driver: "browser" as const, action: "type" as const, evidence: [],
+        args: { targetRole: "textbox", targetLabel: "Name", text },
+      })),
+      oracle: { kind: "text_present", text: title },
+      sourceSessionId: "s-test-12345678", lastRevision: null,
+    });
+    saveRegressions(dir, [entry("One", "a"), entry("Two", "b"), entry("Huge", "c".repeat(9_900))]);
+    expect(loadRegressions(dir).map((item) => item.title)).toEqual(["One", "Two"]);
+  });
+
   test("a full store drops the oldest entries and keeps the newest", () => {
     const dir = join(root, "full-store");
     const scenarios = Array.from({ length: 200 }, (_, index) => createRegressionScenario({

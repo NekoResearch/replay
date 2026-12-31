@@ -785,6 +785,7 @@ async function removeContainer(container: string, signal?: AbortSignal): Promise
   let detail = "";
   for (let attempt = 1; attempt <= REMOVE_ATTEMPTS_MAX; attempt += 1) {
     const result = await dockerCapture(["rm", "-f", "-v", container], 30_000, signal);
+    signal?.throwIfAborted();
     detail = `${result.stderr}${result.stdout}`.trim();
     if (result.code === 0 || detail.includes("No such container")) return;
     if (!detail.includes("already in progress")) break;

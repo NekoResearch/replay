@@ -57,7 +57,8 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
    reason for it.
 
 Reproduction jobs run before charter jobs in one shared worker pool, so evidence is fresh and
-nothing waits for the end of the run.
+nothing waits for the end of the run. With two or more workers, one keeps exploring while charters
+are queued.
 
 A session that ends without a single charter has status `failed` with the cause.
 
@@ -75,7 +76,8 @@ are the survey input and two extra tools.
 
 Saved regressions and claims never replace exploration. `commit` and `pr` runs execute them
 through the check lane beside the exploration, on a separate target instance. Checks have their own
-time limit, equal to the session budget, and stop when the exploration fails.
+time limit, equal to the session budget but at most 60 min, counted from when their target is up.
+They stop when the exploration fails; a build already under way finishes first.
 
 The black-box arm gets the target shell only when the request sets `shell.enabled`, because a shell
 can read the code.
@@ -136,19 +138,20 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
   upload, navigate, back, forward, reload, scroll, resize, wait, tabs, dialog.
 - Dialogs are accepted by default and reported in the observation. The agent can ask to dismiss
   the next one.
-- New tabs become the current tab and are reported.
+- New tabs become the current tab and are reported. An action waits up to 5 s for a tab it opened.
 - Requests to other public origins are allowed. Connections to private, local or unresolvable
   hosts are blocked, except the target. A small SOCKS proxy inside the driver resolves each name
   and connects to the address it checked, so redirects, WebSockets and changing DNS answers are
-  covered. WebKit on macOS never proxies loopback, so there only a redirect to another loopback
+  covered. Chromium sends no WebRTC traffic outside the proxy. WebKit on macOS never proxies loopback, so there only a redirect to another loopback
   port still gets through.
 - Top-level navigation away from the target is blocked, and a redirect to a public site is undone
   and reported. A page that does this more than 50 times ends the job.
 - A ref that is no longer on the page fails at once instead of waiting for the action timeout.
 - Text typed into a password field, or a field labelled like one, is hidden in every later event,
   in the notebook view and in the report, for all jobs and after a restart. It is kept in
-  `agent-state.json` (mode 0600). Two places are not covered: text the model wrote in a turn
-  before the value was typed, and the Playwright trace of a full recording.
+  `agent-state.json` (mode 0600). A secret that is a plain word is hidden only as a whole word.
+  Not covered: text the model wrote before the value was typed, the Playwright trace of a full
+  recording, saved shell output, and passwords given as a prompt answer or by single key presses.
 - Console errors, page errors and failed requests appear as signals on the action that caused
   them. They are hints. Nothing is filed automatically.
 - Each state change returns a screenshot to models that accept images. If the provider rejects
@@ -165,16 +168,20 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 | Queued charters | 24 |
 | Replans per session | 8 |
 | Suspicions per session | 96 |
-| Survey | 40 turns, 15% of the budget |
+| Survey | 40 turns; asked to finish after 15% of the budget (1 to 20 min), stopped at 20 min |
 | Investigation | 60 turns, 12 min |
 | Reproduction | 30 turns, 5 min |
+| Planning | 12 turns, 3 min |
+| Grouping duplicates | 2 turns, 1 min |
+| Follow-up charters per charter | 2 |
 | Model turn | 120 s, 3 attempts |
 | Wait for a stated rate limit | 120 s at a time, not counted as an attempt |
 | Tool calls per turn | 8 |
 | Snapshot sent to the model | 24,000 characters |
-| Transcript before compaction | 160,000 characters; the last 8 tool results stay whole, then 4, 2 and 1 if needed |
+| Transcript before compaction | 160,000 characters; the last 8 tool messages (up to 8 results each) stay whole, then 4, 2 and 1 if needed |
 | Screenshots in context | 2 |
-| Browser action | 10 s |
+| Browser action | 10 s; navigation 20 s; then up to 5 s to settle |
+| Log events per job | 2,000 |
 | Tabs per context | 6 |
 | Source search | 60 matches, 10 s |
 | Source read | 400 lines |
@@ -185,7 +192,7 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 For budget `T`: finalise is `clamp(3% T, 10 s, 60 s)`. New charters stop at `T - max(15% T, 60 s)`,
 and running investigators are asked to finish then. Reproduction may use everything up to
 finalise. If nothing is left to reproduce or investigate, the planner is asked for more work
-until the replan limit, so time is not left unused.
+until the replan limit. When it adds nothing, it is asked again only after another charter ends.
 
 ## Fault model
 

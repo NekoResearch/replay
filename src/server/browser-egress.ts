@@ -6,6 +6,7 @@ const CONNECTIONS_MAX = 512;
 const HANDSHAKE_BYTES_MAX = 600;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const LOOKUP_TIMEOUT_MS = 3_000;
+const REFUSED_LINGER_MS = 500;
 const CONNECT_TIMEOUT_MS = 15_000;
 const LOCAL_NAME_PATTERN = /(?:^|\.)(?:localhost|local|internal|intranet|lan|home\.arpa)$/;
 const REPLY = { ok: 0, failure: 1, blocked: 2, refused: 5, unsupported: 7 } as const;
@@ -93,8 +94,13 @@ function reply(socket: Socket, code: number): void {
   assert(code >= 0 && code <= 8, "a SOCKS reply code must be known");
   if (!socket.writable) return;
   const bytes = Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
-  if (code === REPLY.ok) socket.write(bytes);
-  else socket.end(bytes);
+  if (code === REPLY.ok) {
+    socket.write(bytes);
+    return;
+  }
+  socket.resume();
+  socket.end(bytes);
+  setTimeout(() => socket.destroy(), REFUSED_LINGER_MS).unref();
 }
 
 export class EgressProxy {
@@ -121,15 +127,21 @@ export class EgressProxy {
     return `socks5://127.0.0.1:${address.port}`;
   }
 
+  get openSockets(): number {
+    assert(this.sockets.size <= CONNECTIONS_MAX * 2, "proxied sockets must stay bounded");
+    return this.sockets.size;
+  }
+
   private track(socket: Socket): void {
     this.sockets.add(socket);
-    socket.on("error", () => socket.destroy());
-    socket.on("close", () => this.sockets.delete(socket));
+    const forget = (): void => void this.sockets.delete(socket);
+    socket.on("error", () => { socket.destroy(); forget(); });
+    socket.on("close", forget);
     assert(this.sockets.size <= CONNECTIONS_MAX * 2, "proxied sockets must stay bounded");
   }
 
   private accept(client: Socket): void {
-    if (this.sockets.size >= CONNECTIONS_MAX) {
+    if (this.server === null || this.sockets.size >= CONNECTIONS_MAX) {
       client.destroy();
       return;
     }

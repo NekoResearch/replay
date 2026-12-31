@@ -7,6 +7,7 @@ import type { Notebook, SessionDetail, SessionEvent } from "./types";
 
 const NOTEBOOK_DELAY_MS = 300;
 const RECONNECT_DELAY_MS = 3_000;
+const RECONNECTS_MAX = 100;
 
 interface FeedHandlers {
   readonly onDetail: (detail: SessionDetail) => void;
@@ -27,6 +28,7 @@ function startFeed(sessionId: string, handlers: FeedHandlers): () => void {
   let cancelled = false;
   let source: EventSource | null = null;
   let timer: number | undefined;
+  let reconnects = 0;
   let lastSeq = 0;
   const refresh = async (): Promise<SessionDetail | null> => {
     try {
@@ -47,6 +49,7 @@ function startFeed(sessionId: string, handlers: FeedHandlers): () => void {
       const event = parseEvent(message.data as string);
       if (cancelled || event === null || event.seq <= lastSeq) return;
       lastSeq = event.seq;
+      reconnects = 0;
       handlers.onEvent(event);
       if (event.type !== "session.done") return;
       source?.close();
@@ -54,13 +57,18 @@ function startFeed(sessionId: string, handlers: FeedHandlers): () => void {
     };
     source.onerror = () => {
       if (cancelled || source?.readyState !== EventSource.CLOSED) return;
-      timer = window.setTimeout(connect, RECONNECT_DELAY_MS);
+      reconnect();
     };
+  };
+  const reconnect = (): void => {
+    if (reconnects >= RECONNECTS_MAX) return;
+    reconnects += 1;
+    timer = window.setTimeout(connect, RECONNECT_DELAY_MS);
   };
   const connect = (): void => {
     void refresh().then((detail) => {
       if (cancelled) return;
-      if (detail === null) timer = window.setTimeout(connect, RECONNECT_DELAY_MS);
+      if (detail === null) reconnect();
       else if (isActive(detail.session)) open();
     });
   };

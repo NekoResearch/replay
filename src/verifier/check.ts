@@ -400,8 +400,10 @@ class CheckRuntime {
   }
 
   async start(): Promise<void> {
-    const { paths, manifest, instanceName, modeId } = this.input;
+    const { paths, manifest, instanceName, modeId, signal } = this.input;
+    signal?.throwIfAborted();
     this.revision = (await buildTarget(paths, manifest)).rev;
+    signal?.throwIfAborted();
     this.started = true;
     if (readInstanceState(paths, instanceName) !== null) {
       await downTarget(paths, manifest, { name: instanceName, all: false });
