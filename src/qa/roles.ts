@@ -25,7 +25,7 @@ export const ROLE_LIMITS: Readonly<Record<RoleName, {
 }>> = {
   surveyor: { turnsMax: 40, timeoutMs: 20 * 60_000 },
   investigator: { turnsMax: 60, timeoutMs: 12 * 60_000 },
-  reproducer: { turnsMax: 30, timeoutMs: 5 * 60_000 },
+  reproducer: { turnsMax: 40, timeoutMs: 6 * 60_000 },
   planner: { turnsMax: 12, timeoutMs: 3 * 60_000 },
   editor: { turnsMax: 2, timeoutMs: 60_000 },
 };
@@ -40,6 +40,28 @@ export const finishCharterSchema = z.object({
   outcome: z.string().trim().min(1).max(1_500)
     .describe("Which scenarios you ran, what worked, and what you could not check"),
 });
+function intentProblem(outcome: "confirmed" | "not_a_bug", holds: boolean | null): string | null {
+  if (holds === null) return "test in the application whether this is by design, then answer again";
+  if (holds === (outcome === "not_a_bug")) return null;
+  return holds
+    ? "by design means not_a_bug; if users lose work without warning, set holds to false instead"
+    : "nothing in the application shows that this is by design, so it is confirmed";
+}
+
+export function verdictReason({ reason, intent }: Verdict): string {
+  assert(reason.length > 0, "a verdict needs a reason");
+  if (intent === null) return reason;
+  assert(intent.test.length > 0, "an intent needs a test");
+  return `${reason}\nCould it be by design? ${intent.explanation}\nTested: ${intent.test}`;
+}
+
+const intentSchema = z.object({
+  explanation: z.string().trim().min(1).max(400)
+    .describe("The strongest reason this could work as designed"),
+  test: z.string().trim().min(1).max(400)
+    .describe("What you did in the application to test that reason, and what it showed"),
+  holds: z.boolean().describe("True only if the application itself showed that it is by design"),
+});
 export const verdictSchema = z.object({
   outcome: z.enum(["confirmed", "not_reproduced", "not_a_bug", "blocked"]),
   reason: z.string().trim().min(1).max(800).describe("What you saw that supports this outcome"),
@@ -49,7 +71,14 @@ export const verdictSchema = z.object({
     kind: z.enum(["text_present", "text_absent", "url_contains", "url_absent"]),
     text: z.string().min(1).max(300),
   }).nullable().describe("A check true on the current page only because of the bug, or null"),
+  intent: intentSchema.nullable()
+    .describe("Required for confirmed and not_a_bug, otherwise null"),
+}).superRefine(({ outcome, intent }, context) => {
+  if (outcome !== "confirmed" && outcome !== "not_a_bug") return;
+  const problem = intentProblem(outcome, intent?.holds ?? null);
+  if (problem !== null) context.addIssue({ code: "custom", path: ["intent"], message: problem });
 });
+export type Verdict = z.infer<typeof verdictSchema>;
 export const finishPlanningSchema = z.object({ reason: z.string().trim().min(1).max(800) });
 export const groupsSchema = z.object({
   groups: z.array(z.array(z.string().max(10)).min(2).max(20)).max(48),
@@ -74,6 +103,21 @@ objects this product exists for: create, change, find, move between states, remo
 come with a framework, integrations, help pages and preferences come last.
 Avoid charters about looks, performance, security scanning or missing features.
 List in modifies anything global that a charter changes for other testers, like account settings.`;
+
+const INTENT_ADVICE = `Before you confirm a claim or call it not_a_bug, ask: could this be by
+design? Name the strongest reason a team could have built it this way, then test that reason with
+an action in the application, not in your head:
+- a click that did the opposite may be a toggle or one of several selections: look at what was
+  already selected, click it again, then select a second one
+- a change that was not saved may be saved by the next step: close the menu, leave the field, wait
+- an item that is missing, old or not counted may be in another state: read its label, icon,
+  tooltip and help text, and move it to the other state and back
+It is by design only if the application shows it, through what it says, a visible state, or a step
+that completes the action. The claimed behaviour is not proof of itself: that the application
+accepted something, or did it without an error, shows nothing about intent. Neither does knowing
+the product or others like it. If the test settles nothing, it is not by design. It is always a
+defect when users lose work without warning, when two places disagree about the same fact, or when
+a raw error or broken page appears.`;
 
 const DEFECT_ADVICE = `A defect is behaviour that contradicts what the application says, what it
 does elsewhere, or what any user of such a product would expect. When something surprises you, do
@@ -171,8 +215,11 @@ else would use. Follow the claimed steps, and if the problem does not appear, tr
 with the most likely variation. Judge only what you see yourself.
 - confirmed: you saw the wrong behaviour, and it is wrong for a reasonable user
 - not_reproduced: you did the steps and the application behaved correctly
-- not_a_bug: the behaviour is real but is intended, or is only a preference
+- not_a_bug: the behaviour is real, and the application showed you that it is by design
 - blocked: something outside the claim stopped you from trying
+
+${INTENT_ADVICE}
+
 Finish with submit_verdict while the wrong result is still on screen.`,
     prompt: `${taskSection(brief)}\n\nABOUT THE APPLICATION\n` +
       `${notebook.surfaces ?? "(unknown)"}\n\n` +

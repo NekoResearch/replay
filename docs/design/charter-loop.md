@@ -50,7 +50,11 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
    the survey's login state. It files a suspicion the moment something looks wrong.
 4. **Reproduce.** A different agent receives the claim, not the reasoning, and tries to make it
    happen again in a clean context with its own data. It answers `confirmed`, `not_reproduced`,
-   `not_a_bug` or `blocked`. It never resets or stops the target.
+   `not_a_bug` or `blocked`. It never resets or stops the target. `confirmed` and `not_a_bug`
+   both need a tested answer to "could this be by design?": the strongest explanation, what was
+   done in the application to test it, and whether it held. Only the application counts as proof,
+   not knowledge of the product. The verdict schema refuses an answer that has no test or that
+   contradicts it. An inconclusive test leaves the claim confirmed. The answer is part of `reason`.
 5. **Replan.** When charters run out and time remains, the planner reads the notebook and writes
    more. Investigators may also propose follow-ups.
 6. **Report.** One model call groups duplicates. Every suspicion appears with its outcome and the
@@ -172,7 +176,7 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 | Suspicions per session | 96 |
 | Survey | 40 turns; asked to finish after 15% of the budget (1 to 20 min), stopped at 20 min |
 | Investigation | 60 turns, 12 min |
-| Reproduction | 30 turns, 5 min |
+| Reproduction | 40 turns, 6 min |
 | Planning | 12 turns, 3 min |
 | Grouping duplicates | 2 turns, 1 min |
 | Follow-up charters per charter | 2 |

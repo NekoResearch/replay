@@ -66,6 +66,7 @@ const claim = {
   title: "Total stays at 1", severity: "major", expected: "Total 2", actual: "Total 1",
   steps: ["Click Add item twice"], startPath: "/",
 };
+const intent = { explanation: "It may be a cap", test: "Added a third item", holds: false };
 const survey = (...missions: string[]): ScriptedCall[] => [
   call("add_charters", { charters: missions.map(draft) }),
   call("finish_survey", { surfaces: "One page with items." }),
@@ -119,7 +120,7 @@ const happyPath: Script = ({ role, text, turn }) => {
     if (turn === 0) return addTwice(text);
     return [call("submit_verdict", {
       outcome: "confirmed", reason: "Two items, total 1", steps: ["Click Add item twice"],
-      check: { kind: "text_present", text: "Total 1" },
+      check: { kind: "text_present", text: "Total 1" }, intent,
     })];
   }
   if (role === "planner") {
@@ -189,11 +190,37 @@ suite("mission", () => {
     expect(most).toBe(3);
   }, 60_000);
 
+  test("a verdict must test whether the behaviour is by design", async () => {
+    const answers = [
+      { outcome: "confirmed", intent: null },
+      { outcome: "not_a_bug", intent },
+      { outcome: "confirmed", intent: { ...intent, holds: true } },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true } },
+    ];
+    const replies: string[] = [];
+    const { mission } = setup((turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      replies.push(turn.text);
+      const answer = answers[turn.turn] ?? answers[3];
+      return [call("submit_verdict", { reason: "seen", steps: [], check: null, ...answer })];
+    });
+    const { state } = await mission.run();
+    expect(replies.length).toBe(4);
+    expect(replies[1]).toContain("test in the application whether this is by design");
+    expect(replies[2]).toContain("nothing in the application shows that this is by design");
+    expect(replies[3]).toContain("by design means not_a_bug");
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "not_a_bug",
+      reason: "seen\nCould it be by design? It may be a cap\nTested: Added a third item",
+    });
+  }, 60_000);
+
   test("drops a check that is not true on the final page", async () => {
     const { mission } = setup((turn) =>
       turn.role === "reproducer" && turn.turn > 0
       ? [call("submit_verdict", {
-        outcome: "confirmed", reason: "seen", steps: [], check: { kind: "text_present", text: "?" },
+        outcome: "confirmed", reason: "seen", steps: [], intent,
+        check: { kind: "text_present", text: "?" },
       })]
       : happyPath(turn));
     const { state } = await mission.run();

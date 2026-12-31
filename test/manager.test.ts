@@ -130,6 +130,7 @@ const findOneDefect: Script = ({ role }) => {
       call("submit_verdict", {
         outcome: "confirmed", reason: "It says 1", steps: ["Open the home page"],
         check: { kind: "text_present", text: "Total 1" },
+        intent: { explanation: "It may be a cap", test: "Reloaded the page", holds: false },
       }),
     ];
   }

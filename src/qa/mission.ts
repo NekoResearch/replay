@@ -40,10 +40,12 @@ import {
   reproducerPrompt,
   ROLE_LIMITS,
   surveyorPrompt,
+  verdictReason,
   verdictSchema,
   type MissionBrief,
   type RoleName,
   type RolePrompt,
+  type Verdict,
 } from "./roles.ts";
 import { SecretMask } from "./secrets.ts";
 import { renderPage, sourceTools, Toolbox, type StepEvent } from "./tools.ts";
@@ -556,11 +558,9 @@ export class Mission {
           submit_verdict: {
             description: "Give your verdict on the claim. This ends your work.",
             schema: verdictSchema,
-            run: async (input: {
-              outcome: Reproduction["outcome"]; reason: string; steps: string[];
-              check: OracleSpec | null;
-            }) => {
-              const { outcome, reason, steps, check } = input;
+            run: async (verdict: Verdict) => {
+              const { outcome, steps, check } = verdict;
+              const reason = verdictReason(verdict);
               const oracle = outcome === "confirmed"
                 ? await this.confirmedOracle(browser, toolbox, check)
                 : null;
