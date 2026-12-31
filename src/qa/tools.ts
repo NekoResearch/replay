@@ -201,8 +201,9 @@ export class Toolbox {
   }
 
   private emit(event: StepEvent): void {
+    const longestFirst = [...this.secrets].toSorted((left, right) => right.length - left.length);
     const hide = (text: string): string =>
-      [...this.secrets].reduce((shown, secret) => shown.split(secret).join("***"), text);
+      longestFirst.reduce((shown, secret) => shown.split(secret).join("***"), text);
     const args = Object.fromEntries(Object.entries(event.args).map(([key, value]) =>
       [key, typeof value === "string" ? hide(value) : value]));
     assert(event.action.length > 0, "a step event needs an action");
@@ -247,7 +248,9 @@ export class Toolbox {
       if (this.secrets.size < SECRETS_MAX) this.secrets.add(typed);
     }
     this.emit({
-      action: name, args, ok: outcome.ok, summary: outcome.summary, error: outcome.error,
+      action: name, args: isSecret && "text" in args ? { ...args, text: "***" } : args,
+      ok: outcome.ok, error: outcome.error,
+      summary: isSecret ? `${name} on ${outcome.target?.targetLabel}` : outcome.summary,
       durationMs: outcome.durationMs, screenshot, url: outcome.snapshot?.url ?? null,
     });
     const signals = outcome.signals.map((signal) => `- ${signal}`).join("\n");

@@ -177,7 +177,11 @@ describe("mission", () => {
       if (turn.role !== "reproducer") return happyPath(turn);
       if (turn.turn > 0) return happyPath({ ...turn, turn: turn.turn - 1 });
       const ref = refOf(turn.text, "Password");
-      return [call("type", { ref, text: "hunter2" }), call("navigate", { url: "/?next=hunter2" })];
+      const long = `hunter2${"x".repeat(200)}`;
+      return [
+        call("type", { ref, text: long }), call("type", { ref, text: "hunter2" }),
+        call("navigate", { url: "/?next=hunter2" }),
+      ];
     });
     const { state } = await mission.run();
     expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
