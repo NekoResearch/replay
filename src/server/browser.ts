@@ -105,6 +105,9 @@ function parseTargetUrl(raw: string): URL {
   return parsed;
 }
 
+const NO_WEBRTC_SCRIPT =
+  "delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection;";
+
 export class BrowserDriver implements BrowserCapability, ActionHost {
   readonly descriptor: DriverDescriptor;
   readonly targetUrl: string;
@@ -190,6 +193,9 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     this.options.signal?.throwIfAborted();
     this.lifecycle.activate();
     this.options.signal?.addEventListener("abort", this.onAbort, { once: true });
+    if (this.engine !== "chromium") {
+      await this.context.addInitScript({ content: NO_WEBRTC_SCRIPT });
+    }
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });

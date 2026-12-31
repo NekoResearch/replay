@@ -204,6 +204,12 @@ describe("alternate browser engine contract", () => {
     const observed = await driver.execute("snapshot", {}, 1);
     expect(observed.ok).toBe(true);
     expect(observed.snapshot?.text ?? "").toContain("DATA_OK");
+    const reachable = await driver.page().evaluate(() => {
+      const frame = document.body.appendChild(document.createElement("iframe"));
+      return ["RTCPeerConnection", "webkitRTCPeerConnection"].filter((name) =>
+        name in globalThis || (frame.contentWindow !== null && name in frame.contentWindow));
+    });
+    expect(reachable).toEqual([]);
     const closed = await driver.close();
     expect(closed).toEqual({ video: null, trace: null });
     expect(driver.lifecycleState()).toBe("closed");

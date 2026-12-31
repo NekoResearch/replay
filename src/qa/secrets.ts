@@ -3,12 +3,15 @@ import type { Notebook } from "./notebook.ts";
 
 const SECRETS_MAX = 1_000;
 const SUBSTRING_CHARS_MIN = 4;
-const WORD_PATTERN = /^\p{L}{1,15}$/u;
+const COMMON_WORDS: ReadonlySet<string> = new Set([
+  "admin", "demo", "guest", "login", "pass", "password", "root", "secret", "test", "user",
+]);
+const BEFORE = "(?<![\\p{L}\\p{N}])|(?<=%[0-9A-Fa-f]{2}|\\\\[bfnrt]|\\\\u[0-9A-Fa-f]{4})";
 const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   "job", "role", "id", "action", "state", "channel", "screenshot", "video", "trace",
 ]);
 
-function secretPattern(secret: string): RegExp {
+function secretPattern(secret: string, whole: boolean): RegExp {
   assert(secret.length > 0, "a secret must not be empty");
   const wellFormed = Buffer.from(secret, "utf8").toString("utf8");
   const encoded = [
@@ -25,9 +28,9 @@ function secretPattern(secret: string): RegExp {
     .map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   assert(forms.length <= 14, "a secret has a bounded number of forms");
   const body = `(?:${forms.join("|")})`;
-  return secret.length >= SUBSTRING_CHARS_MIN && !WORD_PATTERN.test(secret)
-    ? new RegExp(body, "g")
-    : new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, "gu");
+  return whole
+    ? new RegExp(`(?:${BEFORE})${body}(?![\\p{L}\\p{N}])`, "gu")
+    : new RegExp(body, "g");
 }
 
 export class SecretMask {
@@ -46,7 +49,8 @@ export class SecretMask {
     if (secret.trim().length === 0 || this.patterns.has(secret)) return;
     const oldest = this.patterns.keys().next().value;
     if (this.patterns.size >= SECRETS_MAX && oldest !== undefined) this.patterns.delete(oldest);
-    this.patterns.set(secret, secretPattern(secret));
+    const whole = secret.length < SUBSTRING_CHARS_MIN || COMMON_WORDS.has(secret.toLowerCase());
+    this.patterns.set(secret, secretPattern(secret, whole));
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
   }
 

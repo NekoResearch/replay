@@ -142,14 +142,16 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 - Requests to other public origins are allowed. Connections to private, local or unresolvable
   hosts are blocked, except the target. A small SOCKS proxy inside the driver resolves each name
   and connects to the address it checked, so redirects, WebSockets and changing DNS answers are
-  covered. Chromium sends no WebRTC traffic outside the proxy. WebKit on macOS never proxies loopback, so there only a redirect to another loopback
-  port still gets through.
+  covered. Chromium sends no WebRTC traffic outside the proxy, and WebRTC is
+  turned off in Firefox and WebKit. WebKit on macOS never proxies loopback, so there only a
+  redirect to another loopback port still gets through.
 - Top-level navigation away from the target is blocked, and a redirect to a public site is undone
   and reported. A page that does this more than 50 times ends the job.
 - A ref that is no longer on the page fails at once instead of waiting for the action timeout.
 - Text typed into a password field, or a field labelled like one, is hidden in every later event,
   in the notebook view and in the report, for all jobs and after a restart. It is kept in
-  `agent-state.json` (mode 0600). A secret that is a plain word is hidden only as a whole word.
+  `agent-state.json` (mode 0600). A secret under 4 characters, or a very common word
+  such as `admin` or `test`, is hidden only as a whole word.
   Not covered: text the model wrote before the value was typed, the Playwright trace of a full
   recording, saved shell output, and passwords given as a prompt answer or by single key presses.
 - Console errors, page errors and failed requests appear as signals on the action that caused

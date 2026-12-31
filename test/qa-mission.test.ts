@@ -145,6 +145,8 @@ test("a secret is hidden in every written form, short ones only as whole words",
   const plain = new SecretMask(["test", "it's!42"]);
   expect(plain.hide("the latest test")).toBe("the latest ***");
   expect(plain.hide("/?p=it%27s%2142")).toBe("/?p=***");
+  expect(plain.hide("a%20test%20b \\ntest\\n")).toBe("a%20***%20b \\n***\\n");
+  expect(new SecretMask(["hunter"]).hide("myhunter, hunter1")).toBe("my***, ***1");
 });
 
 suite("mission", () => {
