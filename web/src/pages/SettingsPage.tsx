@@ -668,7 +668,7 @@ function SettingsGeneral({ navigate }: { readonly navigate: (path: string) => vo
   const lines = [
     "replay run --url http://127.0.0.1:55861 \\",
     '  --instruction "Test the main flow and stubs" \\',
-    "  --directions 3 --wait --json",
+    "  --wait --json",
     "replay list --json",
     "replay show <session-id> --json",
   ];

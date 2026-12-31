@@ -2,7 +2,21 @@ import { existsSync, rmSync } from "node:fs";
 import { assert } from "../src/manifest.ts";
 import { REQUIREMENTS } from "./cases/requirements.ts";
 import { buildHiddenImage, materializeCase } from "./fixtures.ts";
-import { defaultSteps, defaultTimeoutMs, evalApi, type EvalServer } from "./server.ts";
+import { defaultTimeoutMs, evalApi, type EvalServer } from "./server.ts";
+import {
+  armsCheck,
+  armsList,
+  artifactsCheck,
+  asEvalSession,
+  discoveryVerdictPassed,
+  findingsCheck,
+  isRecord,
+  noAssistanceCheck,
+  sessionTotals,
+  statusChecks,
+  timeBudgetFor,
+  type EvalSession,
+} from "./session.ts";
 import type {
   EvalCase,
   EvalCheck,
@@ -13,76 +27,13 @@ import type {
   EvalVariantResult,
 } from "./types.ts";
 
-interface RefereeClaim {
-  readonly claimId: string;
-  readonly required: boolean;
-  readonly outcome: string;
-  readonly reason: string;
-}
-
-interface RefereeShape {
-  readonly claims?: readonly RefereeClaim[];
-  readonly confirmedFindings?: number;
-  readonly quarantinedFindings?: number;
-  readonly detectorIssues?: number;
-  readonly coverageMet?: boolean;
-  readonly budgetExhausted?: boolean;
-  readonly runtimeBlocked?: boolean;
-}
-
-interface SessionShape {
-  readonly id: string;
-  readonly status: string;
-  readonly verdict: string;
-  readonly error: string | null;
-  readonly arm: string | null;
-  readonly referee: RefereeShape | null;
-  readonly artifacts: Readonly<Record<string, unknown>> | null;
-  readonly usage: { readonly totalTokens?: number; readonly costUsd?: number | null } | null;
-  readonly durationMs: number | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function asSession(raw: unknown): SessionShape {
-  assert(isRecord(raw), "session payload must be an object");
-  assert(typeof raw["id"] === "string" && raw["id"].length > 0, "session needs an id");
-  assert(typeof raw["status"] === "string", "session needs a status");
-  assert(typeof raw["verdict"] === "string", "session needs a verdict");
-  const refereeRaw = raw["referee"];
-  const artifactsRaw = raw["artifacts"];
-  const usageRaw = raw["usage"];
-  const session: SessionShape = {
-    id: raw["id"] as string,
-    status: raw["status"] as string,
-    verdict: raw["verdict"] as string,
-    error: typeof raw["error"] === "string" ? raw["error"] : null,
-    arm: typeof raw["arm"] === "string" ? raw["arm"] : null,
-    referee: isRecord(refereeRaw) ? (refereeRaw as unknown as RefereeShape) : null,
-    artifacts: isRecord(artifactsRaw) ? artifactsRaw : null,
-    usage: isRecord(usageRaw)
-      ? {
-          totalTokens: typeof usageRaw["totalTokens"] === "number"
-            ? usageRaw["totalTokens"]
-            : 0,
-          costUsd: typeof usageRaw["costUsd"] === "number" ? usageRaw["costUsd"] : null,
-        }
-      : null,
-    durationMs: typeof raw["durationMs"] === "number" ? raw["durationMs"] : null,
-  };
-  assert(session.id.length > 0, "session id must not be empty");
-  return session;
-}
-
 function sessionIdsFrom(body: Record<string, unknown>): string[] {
   const raw = body["sessions"];
   if (!Array.isArray(raw)) {
     throw new Error("session response must include sessions");
   }
   return raw.map((item) => {
-    const session = asSession(item);
+    const session = asEvalSession(item);
     return session.id;
   });
 }
@@ -91,24 +42,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-async function sessionDetail(server: EvalServer, id: string): Promise<SessionShape> {
+async function sessionDetail(server: EvalServer, id: string): Promise<EvalSession> {
   const response = await evalApi(server, "GET", `/api/sessions/${encodeURIComponent(id)}`);
   if (response.status !== 200) {
     throw new Error(`session detail ${id} returned ${response.status}`);
   }
-  return asSession(response.body["session"]);
+  return asEvalSession(response.body["session"]);
 }
 
 async function waitForTerminal(
   server: EvalServer,
   ids: readonly string[],
   timeoutMs: number,
-): Promise<SessionShape[]> {
+): Promise<EvalSession[]> {
   assert(ids.length >= 1, "wait needs session ids");
-  const terminal = new Set(["completed", "failed", "stopped"]);
+  const terminal = new Set(["completed", "completed_deadline", "failed", "stopped"]);
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const sessions: SessionShape[] = [];
+    const sessions: EvalSession[] = [];
     for (const id of ids) {
       sessions.push(await sessionDetail(server, id));
     }
@@ -122,18 +73,11 @@ async function waitForTerminal(
   }
 }
 
-function discoverySteps(difficulty: EvalCase["difficulty"]): number {
-  if (difficulty === "easy") return 10;
-  if (difficulty === "medium") return 12;
-  if (difficulty === "hard") return 14;
-  return 16;
-}
-
-function armsList(arms: EvalDiscoveryArm): string[] {
-  if (arms === "both") {
-    return ["black-box", "white-box"];
-  }
-  return [arms];
+function timeoutFor(item: EvalCase): number {
+  const timeoutMs = item.timeoutMs ?? defaultTimeoutMs(item.difficulty);
+  assert(timeoutMs > 0, "an eval timeout must be positive");
+  assert(timeoutMs <= 3_600_000, "an eval timeout must stay bounded");
+  return timeoutMs;
 }
 
 function instructionFor(
@@ -147,9 +91,8 @@ function instructionFor(
   let text: string;
   if (mode === "verify") {
     text =
-      `Evaluate "${item.title}". The verification profile already declares every required claim. ` +
-      "Do not read source files, explore additional routes, or duplicate claim checks; " +
-      "call finish now.";
+      `Evaluate "${item.title}". The verification profile already declares every required claim, ` +
+      "and they are checked separately. Explore the same behaviour briefly.";
   } else {
     const requirement = REQUIREMENTS[item.id];
     assert(typeof requirement === "string" && requirement.length > 0, "discovery requirement");
@@ -157,9 +100,7 @@ function instructionFor(
       `Verify this requirement in the running application: ${requirement}`,
       "No verification profile claims or expected oracles are provided. Explore the application " +
         "yourself, decide how to check the requirement, and look for a reproducible violation.",
-      "If you find a violation, call propose_finding with a deterministic typed oracle based on " +
-        "the steps you performed, then call finish. If no violation exists, call finish without " +
-        "proposing a finding.",
+      "Report only violations of this requirement.",
     ];
     if (arms === "black-box") {
       lines.push(
@@ -200,33 +141,13 @@ function sessionRequest(
   const request: Record<string, unknown> = {
     targetId,
     instruction: instructionFor(item, mode, arms),
-    directions: mode === "discover" ? 1 : item.directions ?? 1,
-    maxSteps: item.maxSteps ?? (mode === "discover"
-      ? discoverySteps(item.difficulty)
-      : defaultSteps(item.difficulty)),
+    timeBudgetMs: timeBudgetFor(timeoutFor(item)),
     recording: "fast",
     verification,
   };
   assert(request["targetId"] === targetId, "session request must bind eval target");
-  assert(Number(request["maxSteps"]) >= 1, "session request maxSteps must be positive");
+  assert(Number(request["timeBudgetMs"]) > 0, "session request needs a time budget");
   return request;
-}
-
-function armsCheck(
-  arms: EvalDiscoveryArm,
-  sessions: readonly SessionShape[],
-): EvalCheck {
-  const expected = armsList(arms);
-  const observed = new Set(sessions.map((session) => session.arm));
-  const missing = expected.filter((arm) => !observed.has(arm));
-  const unexpected = [...observed].filter((arm) => arm === null || !expected.includes(arm));
-  return {
-    name: "arms",
-    passed: missing.length === 0 && unexpected.length === 0,
-    detail: missing.length === 0 && unexpected.length === 0
-      ? `observed ${[...observed].join(",")}`
-      : `missing=${missing.join(",") || "none"} unexpected=${unexpected.join(",") || "none"}`,
-  };
 }
 
 function expectedVerdict(
@@ -242,7 +163,7 @@ function expectedVerdict(
 function claimCheck(
   item: EvalCase,
   variant: EvalVariant,
-  claims: readonly RefereeClaim[],
+  claims: readonly EvalClaimResult[],
 ): EvalCheck {
   const expectedFailed = new Set(item.expectedBugFailing);
   const byId = new Map(claims.map((claim) => [claim.claimId, claim]));
@@ -269,160 +190,16 @@ function claimCheck(
   };
 }
 
-function refereeCheck(
-  mode: EvalRunMode,
-  variant: EvalVariant,
-  sessions: readonly SessionShape[],
-): EvalCheck {
-  const problems: string[] = [];
-  let confirmed = 0;
-  for (const session of sessions) {
-    if (session.referee === null) {
-      problems.push(`${session.id}:missing-referee`);
-      continue;
-    }
-    confirmed += session.referee.confirmedFindings ?? 0;
-    if (session.referee.runtimeBlocked === true) {
-      problems.push(`${session.id}:runtime-blocked`);
-    }
-    if (session.referee.budgetExhausted === true) {
-      problems.push(`${session.id}:budget-exhausted`);
-    }
-    if (variant === "clean") {
-      if ((session.referee.confirmedFindings ?? 0) !== 0) {
-        problems.push(`${session.id}:confirmed-findings`);
-      }
-      if (mode === "verify") {
-        if ((session.referee.quarantinedFindings ?? 0) !== 0) {
-          problems.push(`${session.id}:quarantined-findings`);
-        }
-        if ((session.referee.detectorIssues ?? 0) !== 0) {
-          problems.push(`${session.id}:detector-issues`);
-        }
-        if (session.referee.coverageMet !== true) {
-          problems.push(`${session.id}:coverage-unmet`);
-        }
-      }
-    }
-  }
-  if (mode === "discover" && variant === "bug" && confirmed < 1) {
-    problems.push("no-confirmed-finding");
-  }
-  return {
-    name: "referee",
-    passed: problems.length === 0,
-    detail: problems.length === 0
-      ? `referee report matched (confirmed=${confirmed})`
-      : problems.join(", "),
-  };
-}
-
-function verdictCheck(
-  item: EvalCase,
+function verdictPassed(
   variant: EvalVariant,
   mode: EvalRunMode,
-  sessions: readonly SessionShape[],
-  arms: EvalDiscoveryArm,
-): readonly EvalCheck[] {
-  const expected = expectedVerdict(variant, mode);
-  const verdicts = sessions.map((session) => session.verdict);
-  const completed = sessions.every((session) => session.status === "completed");
-  const verdictPassed = mode === "discover"
-    ? variant === "clean"
-      ? verdicts.length > 0 && verdicts.every((verdict) => verdict === "inconclusive")
-      : verdicts.includes("failed") &&
-          verdicts.every((verdict) => verdict === "failed" || verdict === "inconclusive")
-    : variant === "clean"
-      ? verdicts.every((verdict) => verdict === "passed")
-      : verdicts.includes("failed") &&
-          verdicts.every((verdict) => verdict === "passed" || verdict === "failed");
-  const expectedDirections = mode === "discover"
-    ? (arms === "both" ? 2 : 1)
-    : item.expectedDirections;
-  const directionsPassed = expectedDirections !== undefined
-    ? sessions.length === expectedDirections
-    : item.directions === "auto"
-      ? sessions.length >= 1
-      : true;
-  return [
-    {
-      name: "completed",
-      passed: completed,
-      detail: sessions.map((session) => `${session.id}:${session.status}`).join(", "),
-    },
-    {
-      name: "directions",
-      passed: directionsPassed,
-      detail: `${sessions.length} session(s)`,
-    },
-    ...(mode === "discover" ? [armsCheck(arms, sessions)] : []),
-    {
-      name: "verdict",
-      passed: verdictPassed,
-      detail: `expected ${expected}, observed ${verdicts.join(",")}`,
-    },
-    {
-      name: "errors",
-      passed: sessions.every((session) => session.error === null),
-      detail: sessions.map((session) => session.error ?? "none").join(" | "),
-    },
-  ];
-}
-
-async function artifactCheck(
-  server: EvalServer,
-  session: SessionShape,
-): Promise<EvalCheck> {
-  const requiredRefs = [
-    "plan",
-    "scenario",
-    "report",
-    "coverage",
-    "states",
-    "directions",
-  ] as const;
-  const problems: string[] = [];
-  for (const key of requiredRefs) {
-    const value = session.artifacts?.[key];
-    if (typeof value !== "string" || value.length === 0) {
-      problems.push(`${key}:missing-ref`);
-    }
-  }
-  const response = await evalApi(server, "GET", `/api/sessions/${session.id}/artifacts`);
-  if (response.status !== 200) {
-    problems.push(`manifest-status:${response.status}`);
-  } else {
-    const entries = response.body["artifacts"];
-    if (!Array.isArray(entries)) {
-      problems.push("manifest:invalid");
-    } else {
-      const paths = new Set(
-        entries
-          .filter((entry): entry is Record<string, unknown> => isRecord(entry))
-          .map((entry) => String(entry["path"])),
-      );
-      const requiredFiles = [
-        "plan.json",
-        "scenario.json",
-        "report.json",
-        "coverage.json",
-        "states.json",
-        "directions.json",
-      ];
-      for (const file of requiredFiles) {
-        if (!paths.has(file)) {
-          problems.push(`${file}:missing`);
-        }
-      }
-    }
-  }
-  return {
-    name: `artifacts:${session.id}`,
-    passed: problems.length === 0,
-    detail: problems.length === 0
-      ? "plan, scenario, report, coverage, states and directions present"
-      : problems.join(", "),
-  };
+  sessions: readonly EvalSession[],
+): boolean {
+  assert(sessions.length >= 1, "a verdict check needs sessions");
+  if (mode === "discover") return discoveryVerdictPassed(variant, sessions);
+  const wanted = expectedVerdict(variant, mode);
+  assert(wanted !== "inconclusive", "a verify run expects a definite verdict");
+  return sessions[0]?.verdict === wanted;
 }
 
 async function cleanupCheck(server: EvalServer, targetId: string): Promise<EvalCheck> {
@@ -457,21 +234,6 @@ async function cleanupCheck(server: EvalServer, targetId: string): Promise<EvalC
   };
 }
 
-function aggregateClaims(sessions: readonly SessionShape[]): EvalClaimResult[] {
-  const claims: EvalClaimResult[] = [];
-  for (const session of sessions) {
-    for (const claim of session.referee?.claims ?? []) {
-      claims.push({
-        claimId: claim.claimId,
-        outcome: claim.outcome,
-        required: claim.required,
-        reason: claim.reason,
-      });
-    }
-  }
-  return claims;
-}
-
 async function cleanupTarget(server: EvalServer, targetId: string | null): Promise<void> {
   if (targetId === null || targetId.length === 0) {
     return;
@@ -494,7 +256,7 @@ interface VariantState {
   targetId: string | null;
   repoRoot: string;
   ids: string[];
-  sessions: SessionShape[];
+  sessions: EvalSession[];
   checks: EvalCheck[];
   error: string | null;
 }
@@ -536,22 +298,19 @@ async function executeVariant(
       throw new Error(`session start failed: ${startedRun.status} ${detail}`);
     }
     state.ids = sessionIdsFrom(startedRun.body);
-    const timeout = item.timeoutMs ?? defaultTimeoutMs(item.difficulty, mode);
-    state.sessions = await waitForTerminal(server, state.ids, timeout);
-    const claims = aggregateClaims(state.sessions);
-    state.checks.push(...verdictCheck(item, variant, mode, state.sessions, arms));
+    state.sessions = await waitForTerminal(server, state.ids, timeoutFor(item));
+    const { sessions } = state;
+    const passed = verdictPassed(variant, mode, sessions);
+    state.checks.push(...statusChecks(sessions, expectedVerdict(variant, mode), passed));
     if (mode === "verify") {
-      state.checks.push(claimCheck(item, variant, claims));
+      state.checks.push(claimCheck(item, variant, sessions.flatMap((session) => session.claims)));
     } else {
-      state.checks.push({
-        name: "no-assistance",
-        passed: claims.length === 0,
-        detail: `${claims.length} profile claims supplied`,
-      });
+      state.checks.push(armsCheck(arms, sessions), noAssistanceCheck(sessions));
     }
-    state.checks.push(refereeCheck(mode, variant, state.sessions));
-    for (const session of state.sessions) {
-      state.checks.push(await artifactCheck(server, session));
+    state.checks.push(findingsCheck(variant, sessions, mode === "discover"));
+    for (const { id } of sessions) {
+      const response = await evalApi(server, "GET", `/api/sessions/${id}/artifacts`);
+      state.checks.push(artifactsCheck(id, response));
     }
     if (state.targetId !== null) {
       state.checks.push(await cleanupCheck(server, state.targetId));
@@ -566,50 +325,6 @@ async function executeVariant(
       state.checks.push(await cleanupCheck(server, state.targetId));
     }
   }
-}
-
-interface SessionTotals {
-  readonly claims: readonly EvalClaimResult[];
-  readonly tokens: number;
-  readonly costUsd: number | null;
-  readonly observed: string;
-  readonly confirmedFindings: number;
-  readonly quarantinedFindings: number;
-}
-
-function sessionTotals(sessions: readonly SessionShape[]): SessionTotals {
-  assert(sessions.length <= 16, "session totals must stay bounded");
-  const claims = aggregateClaims(sessions);
-  const tokens = sessions.reduce(
-    (sum, session) => sum + (session.usage?.totalTokens ?? 0),
-    0,
-  );
-  const costs = sessions
-    .map((session) => session.usage?.costUsd)
-    .filter((cost): cost is number => typeof cost === "number");
-  const costUsd = costs.length === sessions.length && costs.length > 0
-    ? costs.reduce((sum, cost) => sum + cost, 0)
-    : null;
-  const observed = sessions.length === 0
-    ? "none"
-    : [...new Set(sessions.map((session) => session.verdict))].join(",");
-  const totals: SessionTotals = {
-    claims,
-    tokens,
-    costUsd,
-    observed,
-    confirmedFindings: sessions.reduce(
-      (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
-      0,
-    ),
-    quarantinedFindings: sessions.reduce(
-      (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
-      0,
-    ),
-  };
-  assert(totals.observed.length > 0, "observed verdict summary must not be empty");
-  assert(totals.tokens >= 0 && totals.confirmedFindings >= 0, "session totals bounded");
-  return totals;
 }
 
 export async function runVariant(
@@ -655,9 +370,9 @@ export async function runVariant(
     passed,
     checks: state.checks,
     sessions: state.ids,
-    claims: totals.claims,
-    confirmedFindings: totals.confirmedFindings,
-    quarantinedFindings: totals.quarantinedFindings,
+    claims: state.sessions.flatMap((session) => session.claims),
+    confirmedFindings: totals.confirmed,
+    quarantinedFindings: totals.unverified,
     durationMs: Date.now() - started,
     tokens: totals.tokens,
     costUsd: totals.costUsd,

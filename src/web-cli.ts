@@ -461,6 +461,11 @@ function parseVerificationFlags(args: readonly string[]): Record<string, unknown
 }
 
 async function commandRun(args: readonly string[]): Promise<number> {
+  for (const flag of REMOVED_RUN_FLAGS) {
+    if (!hasFlag(args, flag)) continue;
+    const instead = "use --parallel, --time-budget-ms or --max-cost-usd";
+    throw new CliError(`${flag} was removed; ${instead}`, 2);
+  }
   const url = flagValue(args, "--url");
   const targetRoot = flagValue(args, "--target-root");
   const instruction = flagValue(args, "--instruction");
@@ -471,10 +476,6 @@ async function commandRun(args: readonly string[]): Promise<number> {
     targetRoot !== null;
   if (instruction === null || (url === null && !freshRun)) {
     throw new CliError("run needs --instruction and either --url or fresh --target-root", 2);
-  }
-  for (const flag of REMOVED_RUN_FLAGS) {
-    if (!hasFlag(args, flag)) continue;
-    throw new CliError(`${flag} was removed; use --parallel, --time-budget-ms or --max-cost-usd`, 2);
   }
   const parallel = parsePositiveInt(
     flagValue(args, "--parallel"), "--parallel", 1, PARALLEL_MAX,

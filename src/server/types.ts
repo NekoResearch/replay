@@ -1,6 +1,5 @@
 import type { DiscoveryArm } from "../core/arms.ts";
 import type { VerificationKind } from "../core/verification.ts";
-import type { Notebook } from "../qa/notebook.ts";
 import type { CheckResult } from "../verifier/check.ts";
 import type { ShellBackend } from "../verifier/contracts.ts";
 import type { FindingSeverity } from "../verifier/verdict.ts";
@@ -210,10 +209,6 @@ export interface StartSessionRequest {
 export interface StartSessionsResponse {
   readonly sessions: readonly SessionRecord[];
   readonly groupId: string | null;
-}
-
-export interface SessionNotebook {
-  readonly notebook: Notebook | null;
 }
 
 export interface SessionDetail {

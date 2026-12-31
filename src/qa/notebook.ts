@@ -232,6 +232,35 @@ export function recoverNotebook(notebook: Notebook): Notebook {
   return { ...notebook, charters };
 }
 
+export interface NotebookView {
+  readonly charters: readonly Charter[];
+  readonly suspicions: readonly SuspicionView[];
+  readonly replans: number;
+}
+
+export interface SuspicionView {
+  readonly id: string;
+  readonly charterId: string;
+  readonly title: string;
+  readonly severity: FindingSeverity;
+  readonly outcome: ReproductionOutcome | null;
+  readonly reason: string | null;
+}
+
+export function viewNotebook(notebook: Notebook): NotebookView {
+  assertNotebook(notebook);
+  const suspicions = notebook.suspicions.map((item) => ({
+    id: item.id,
+    charterId: item.charterId,
+    title: item.title,
+    severity: item.severity,
+    outcome: item.reproduction?.outcome ?? null,
+    reason: item.reproduction?.reason ?? null,
+  }));
+  assert(suspicions.length === notebook.suspicions.length, "the view lists every suspicion");
+  return { charters: notebook.charters, suspicions, replans: notebook.replans };
+}
+
 export function renderNotebook(notebook: Notebook): string {
   assertNotebook(notebook);
   const charters = notebook.charters.map((charter) =>

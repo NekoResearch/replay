@@ -33,7 +33,7 @@ export function SessionDetailPage({
             variant="outline"
           >
             <Columns2 />
-            Compare directions
+            Compare with the other approach
           </Button>
         ) : null}
       </div>

@@ -18,17 +18,19 @@ import type {
 } from "../types.ts";
 import { REAL_CASES, validateRealCases, type RealCase, type RealRepo } from "./cases.ts";
 import {
+  armsCheck,
   armsList,
-  artifactManifestProblems,
-  artifactRefProblems,
+  artifactsCheck,
   asEvalSession,
-  claimResults,
-  isEvalRecord,
+  discoveryVerdictPassed,
+  findingsCheck,
+  isRecord,
   noAssistanceCheck,
-  refereeCheck,
-  verdictChecks,
-  type EvalSessionShape,
-} from "./checks.ts";
+  sessionTotals,
+  statusChecks,
+  timeBudgetFor,
+  type EvalSession,
+} from "../session.ts";
 import {
   materializeRealCase,
   realInstruction,
@@ -49,7 +51,7 @@ const CLEANUP_WAIT_MS = 10_000;
 const ACTIVE_WAIT_MS = 60_000;
 const API_TIMEOUT_MS = 20_000;
 const MAX_POLL_ERRORS = 5;
-const SESSION_TERMINAL = new Set(["completed", "failed", "stopped"]);
+const SESSION_TERMINAL = new Set(["completed", "completed_deadline", "failed", "stopped"]);
 const USAGE = `bun run evals:real:persist -- [options]
 
 Options:
@@ -97,7 +99,6 @@ interface Job {
   readonly category: EvalCategory;
   readonly difficulty: EvalDifficulty;
   readonly variant: EvalVariant;
-  readonly maxSteps: number;
   readonly timeoutMs: number;
 }
 
@@ -201,7 +202,6 @@ function buildJobs(options: PersistOptions): Job[] {
         category: item.category,
         difficulty: item.difficulty,
         variant,
-        maxSteps: item.maxSteps ?? (item.repo === "linkding" ? 20 : 16),
         timeoutMs: options.timeoutMs ?? item.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       });
     }
@@ -244,10 +244,10 @@ async function api(
       parsed = { raw: text.slice(0, 500) };
     }
   }
-  if (!isEvalRecord(parsed)) {
+  if (!isRecord(parsed)) {
     throw new Error(`persist API ${path} returned a non-object response`);
   }
-  assert(isEvalRecord(parsed), "persist API response must be an object");
+  assert(isRecord(parsed), "persist API response must be an object");
   return { status: response.status, body: parsed };
 }
 
@@ -255,11 +255,11 @@ async function readSession(
   options: PersistOptions,
   token: string | null,
   id: string,
-): Promise<EvalSessionShape | null> {
+): Promise<EvalSession | null> {
   const response = await api(options, token, "GET", `/api/sessions/${encodeURIComponent(id)}`);
   if (response.status !== 200) return null;
   const raw = response.body["session"];
-  if (!isEvalRecord(raw)) {
+  if (!isRecord(raw)) {
     throw new Error(`persist session ${id} payload must be an object`);
   }
   return asEvalSession(raw);
@@ -287,14 +287,14 @@ async function waitForSessions(
   token: string | null,
   ids: readonly string[],
   timeoutMs: number,
-): Promise<EvalSessionShape[]> {
+): Promise<EvalSession[]> {
   assert(ids.length >= 1, "persist wait needs session ids");
   assert(timeoutMs >= 1, "persist wait needs a positive timeout");
   const deadline = Date.now() + timeoutMs;
   let errors = 0;
   for (;;) {
     try {
-      const sessions: EvalSessionShape[] = [];
+      const sessions: EvalSession[] = [];
       for (const id of ids) {
         const session = await readSession(options, token, id);
         if (session === null) throw new Error(`session ${id} disappeared`);
@@ -336,7 +336,7 @@ async function createTarget(
     repoRoot,
   });
   const target = response.body["target"];
-  if (response.status !== 201 || !isEvalRecord(target) || typeof target["id"] !== "string") {
+  if (response.status !== 201 || !isRecord(target) || typeof target["id"] !== "string") {
     throw new Error(`target create failed: ${response.status}`);
   }
   const id = target["id"];
@@ -350,7 +350,7 @@ async function startSessions(
   job: Job,
   targetId: string,
   label: string,
-): Promise<EvalSessionShape[]> {
+): Promise<EvalSession[]> {
   assert(targetId.length > 0, "session start needs target id");
   const deadline = Date.now() + ACTIVE_WAIT_MS;
   for (;;) {
@@ -358,8 +358,7 @@ async function startSessions(
       label,
       targetId,
       instruction: realInstruction(),
-      directions: 1,
-      maxSteps: job.maxSteps,
+      timeBudgetMs: timeBudgetFor(job.timeoutMs),
       model: options.model,
       recording: "fast",
       verification: {
@@ -386,31 +385,11 @@ async function startSessions(
 async function artifactChecks(
   options: PersistOptions,
   token: string | null,
-  session: EvalSessionShape,
+  session: EvalSession,
 ): Promise<EvalCheck> {
-  const problems = artifactRefProblems(session);
-  const response = await api(
-    options,
-    token,
-    "GET",
-    `/api/sessions/${encodeURIComponent(session.id)}/artifacts`,
-  );
-  if (response.status !== 200) {
-    problems.push(`manifest-status:${response.status}`);
-  } else {
-    const entries = response.body["artifacts"];
-    const paths = Array.isArray(entries)
-      ? entries
-          .filter((entry): entry is Record<string, unknown> => isEvalRecord(entry))
-          .map((entry) => String(entry["path"]))
-      : null;
-    problems.push(...artifactManifestProblems(paths));
-  }
-  return {
-    name: `artifacts:${session.id}`,
-    passed: problems.length === 0,
-    detail: problems.length === 0 ? "artifacts present" : problems.join(", "),
-  };
+  assert(session.id.length > 0, "an artifact check needs a session");
+  const path = `/api/sessions/${encodeURIComponent(session.id)}/artifacts`;
+  return artifactsCheck(session.id, await api(options, token, "GET", path));
 }
 
 async function cleanupTarget(
@@ -456,29 +435,12 @@ async function relabelTarget(
 function evalResult(
   job: Job,
   arms: EvalDiscoveryArm,
-  sessions: readonly EvalSessionShape[],
+  sessions: readonly EvalSession[],
   checks: readonly EvalCheck[],
   durationMs: number,
   error: string | null,
 ): EvalVariantResult {
-  const tokens = sessions.reduce((sum, session) => sum + (session.usage?.totalTokens ?? 0), 0);
-  const costs = sessions
-    .map((session) => session.usage?.costUsd)
-    .filter((cost): cost is number => typeof cost === "number");
-  const costUsd = costs.length === sessions.length && costs.length > 0
-    ? costs.reduce((sum, cost) => sum + cost, 0)
-    : null;
-  const confirmed = sessions.reduce(
-    (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
-    0,
-  );
-  const quarantined = sessions.reduce(
-    (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
-    0,
-  );
-  const observed = sessions.length === 0
-    ? "none"
-    : [...new Set(sessions.map((session) => session.verdict))].join(",");
+  const totals = sessionTotals(sessions);
   const passed = error === null && checks.length > 0 && checks.every((check) => check.passed);
   const result: EvalVariantResult = {
     caseId: job.caseId,
@@ -489,16 +451,16 @@ function evalResult(
     mode: "discover",
     discoveryArms: arms,
     expectedVerdict: job.variant === "clean" ? "inconclusive" : "failed",
-    observedVerdict: observed,
+    observedVerdict: totals.observed,
     passed,
     checks,
     sessions: sessions.map((session) => session.id),
-    claims: claimResults(sessions),
-    confirmedFindings: confirmed,
-    quarantinedFindings: quarantined,
+    claims: sessions.flatMap((session) => session.claims),
+    confirmedFindings: totals.confirmed,
+    quarantinedFindings: totals.unverified,
     durationMs,
-    tokens,
-    costUsd,
+    tokens: totals.tokens,
+    costUsd: totals.costUsd,
     error,
   };
   assert(result.sessions.length <= 2, "persist result sessions bounded");
@@ -510,12 +472,17 @@ async function markChecks(
   options: PersistOptions,
   token: string | null,
   job: Job,
-  sessions: readonly EvalSessionShape[],
+  sessions: readonly EvalSession[],
 ): Promise<EvalCheck[]> {
   const checks: EvalCheck[] = [
-    ...verdictChecks(job.variant, sessions, options.arms),
+    ...statusChecks(
+      sessions,
+      job.variant === "clean" ? "inconclusive" : "failed",
+      discoveryVerdictPassed(job.variant, sessions),
+    ),
+    armsCheck(options.arms, sessions),
     noAssistanceCheck(sessions),
-    refereeCheck(job.variant, sessions),
+    findingsCheck(job.variant, sessions, true),
   ];
   for (const session of sessions) {
     checks.push(await artifactChecks(options, token, session));
@@ -537,7 +504,7 @@ async function runJob(
   mkdirSync(jobDir, { recursive: true });
   const repoRoot = materializeRealCase(job.item, job.variant, jobDir);
   let targetId: string | null = null;
-  let sessions: EvalSessionShape[] = [];
+  let sessions: EvalSession[] = [];
   const checks: EvalCheck[] = [];
   let error: string | null = null;
   try {

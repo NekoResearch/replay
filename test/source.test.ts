@@ -9,6 +9,7 @@ import {
   collectSourceContext,
   normalizeRepoRootPath,
   readSourceFile,
+  searchSource,
   SourceContextError,
 } from "../src/server/source.ts";
 
@@ -69,6 +70,28 @@ describe("branch source context", () => {
     expect(() => readSourceFile(context, ".git/config")).toThrow(SourceContextError);
     expect(() => readSourceFile(context, "/etc/passwd")).toThrow(SourceContextError);
     expect(() => normalizeRepoRootPath("relative/path")).toThrow(SourceContextError);
+  });
+});
+
+describe("source search", () => {
+  test("finds bounded matches with line numbers and rejects escapes", async () => {
+    const context = await collectSourceContext(makeFeatureRepo("repo-search"));
+    expect(await searchSource(context, "FEATURE|absent", null)).toBe(
+      "app.txt:1:broken feature behavior",
+    );
+    expect(await searchSource(context, "nowhere", "app.txt")).toBe("No matches.");
+    expect(await searchSource(context, "--help", null)).toBe("No matches.");
+    await expect(searchSource(context, "x", "../outside")).rejects.toThrow(SourceContextError);
+    await expect(searchSource(context, "(", null)).rejects.toThrow("source search failed");
+  });
+
+  test("uses the requested base and shows uncommitted changes", async () => {
+    const dir = makeFeatureRepo("repo-base");
+    writeFileSync(join(dir, "app.txt"), "uncommitted edit\n");
+    const context = await collectSourceContext(dir, "HEAD");
+    expect(context.baseBranch).toBe("HEAD");
+    expect(context.diff).toContain("+uncommitted edit");
+    expect(context.diff).not.toContain("healthy");
   });
 });
 

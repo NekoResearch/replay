@@ -215,17 +215,8 @@ export async function evalApi(
   return { status: response.status, body: parsed as Record<string, unknown> };
 }
 
-export function defaultSteps(difficulty: EvalDifficulty): number {
-  if (difficulty === "easy") return 4;
-  if (difficulty === "medium") return 5;
-  if (difficulty === "hard") return 6;
-  return 8;
-}
-
-export function defaultTimeoutMs(difficulty: EvalDifficulty, mode = "verify"): number {
-  if (mode === "discover") {
-    return difficulty === "easy" || difficulty === "medium" ? 150_000 : 210_000;
-  }
-  if (difficulty === "easy" || difficulty === "medium") return 180_000;
-  return 240_000;
+export function defaultTimeoutMs(difficulty: EvalDifficulty): number {
+  const isShort = difficulty === "easy" || difficulty === "medium";
+  assert(difficulty.length > 0, "an eval timeout needs a difficulty");
+  return isShort ? 300_000 : 420_000;
 }

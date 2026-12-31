@@ -107,7 +107,11 @@ export async function resolveElement(
   if (typeof ref !== "string" || !REF_PATTERN.test(ref)) {
     throw new Error(`${refKey} must be an element ref from the latest page state, like e12`);
   }
-  if (refMode === "snapshot") return page.getByRef(ref);
+  if (refMode === "snapshot") {
+    const locator = page.getByRef(ref);
+    if (await locator.count() > 0) return locator;
+    throw new Error(`${ref} is no longer on the page; use a ref from the latest page state`);
+  }
   const position = Number(/(\d+)$/.exec(ref)?.[1] ?? "0");
   if (position < 1) throw new Error("positional ref starts at e1");
   assert(Number.isInteger(position), "element position must be an integer");

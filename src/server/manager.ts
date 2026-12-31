@@ -1,6 +1,6 @@
 import { resolveDiscoveryArms, ArmPolicyError, type DiscoveryArm } from "../core/arms.ts";
 import { assert } from "../manifest.ts";
-import type { Notebook } from "../qa/notebook.ts";
+import { viewNotebook, type NotebookView } from "../qa/notebook.ts";
 import { PauseGate } from "../verifier/human-control.ts";
 import {
   FreshTargetOrchestrator,
@@ -280,9 +280,10 @@ export class SessionManager {
     return session === null ? null : { session, events: this.store.readEvents(id) };
   }
 
-  notebook(id: string): Notebook | null {
+  notebook(id: string): NotebookView | null {
     assert(id.length > 0, "a notebook needs a session id");
-    return readMissionState(this.store, id)?.notebook ?? null;
+    const state = readMissionState(this.store, id);
+    return state === null ? null : viewNotebook(state.notebook);
   }
 
   async start(raw: unknown): Promise<StartSessionsResponse> {

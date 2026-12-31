@@ -36,6 +36,7 @@ const PAGE_CHARS_MAX = 24_000;
 const FIND_LINES_MAX = 80;
 const FIND_CONTEXT_LINES = 2;
 const SHELL_CALLS_MAX = 500;
+const SECRETS_MAX = 50;
 const SECRET_LABEL_PATTERN = /passw|passcode|secret|token|api.?key/i;
 
 const ref = z.string().max(20).describe("Element ref from the latest page state, like e12");
@@ -169,6 +170,7 @@ export function renderPage(snapshot: BrowserSnapshot, needle: string | null): st
 export class Toolbox {
   readonly steps: ScenarioStep[] = [];
   readonly screenshots: string[] = [];
+  private readonly secrets = new Set<string>();
   private stepSeq = 0;
   private shellCalls = 0;
   private shell: ShellCapability | null = null;
@@ -191,6 +193,24 @@ export class Toolbox {
     if (this.options.source !== null) Object.assign(tools, sourceTools(this.options.source));
     assert(Object.keys(tools).length >= Object.keys(BROWSER_TOOLS).length, "browser tools exist");
     return tools;
+  }
+
+  get typedSecret(): boolean {
+    assert(this.secrets.size <= SECRETS_MAX, "remembered secrets must stay bounded");
+    return this.secrets.size > 0;
+  }
+
+  private emit(event: StepEvent): void {
+    const hide = (text: string): string =>
+      [...this.secrets].reduce((shown, secret) => shown.split(secret).join("***"), text);
+    const args = Object.fromEntries(Object.entries(event.args).map(([key, value]) =>
+      [key, typeof value === "string" ? hide(value) : value]));
+    assert(event.action.length > 0, "a step event needs an action");
+    this.options.onStep({
+      ...event, args, summary: hide(event.summary),
+      url: event.url === null ? null : hide(event.url),
+      error: event.error === null ? null : hide(event.error),
+    });
   }
 
   private record(step: ScenarioStep): void {
@@ -221,11 +241,13 @@ export class Toolbox {
         driver: "browser", action: verb, args: stepArgs as ScenarioStep["args"], evidence: [],
       });
     }
-    const secret = SECRET_LABEL_PATTERN.test(outcome.target?.targetLabel ?? "");
-    const shownArgs = secret && "text" in args ? { ...args, text: "***" } : args;
-    const summary = secret ? `typed a secret into ${outcome.target?.targetLabel}` : outcome.summary;
-    this.options.onStep({
-      action: name, args: shownArgs, ok: outcome.ok, summary, error: outcome.error,
+    const typed = args["text"];
+    const isSecret = SECRET_LABEL_PATTERN.test(outcome.target?.targetLabel ?? "");
+    if (isSecret && typeof typed === "string" && typed.length > 0) {
+      if (this.secrets.size < SECRETS_MAX) this.secrets.add(typed);
+    }
+    this.emit({
+      action: name, args, ok: outcome.ok, summary: outcome.summary, error: outcome.error,
       durationMs: outcome.durationMs, screenshot, url: outcome.snapshot?.url ?? null,
     });
     const signals = outcome.signals.map((signal) => `- ${signal}`).join("\n");
@@ -262,7 +284,7 @@ export class Toolbox {
         );
         const ok = result.exitCode === 0;
         this.record({ driver: "shell", action: "exec", args: { ...input }, evidence: [], ok });
-        this.options.onStep({
+        this.emit({
           action: "run_command", args: { ...input }, ok, summary: `exit ${result.exitCode}`,
           error: result.error, durationMs: result.durationMs, screenshot: null, url: null,
         });

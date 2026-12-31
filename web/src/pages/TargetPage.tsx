@@ -164,8 +164,8 @@ function TargetFields({ form }: { readonly form: TargetFormState }) {
           value={form.repoRoot}
         />
         <p className="text-xs text-muted-foreground">
-          Absolute path to the Git checkout. Runs inspect the current branch diff and derive
-          invariants for the affected flows.
+          Absolute path to the Git checkout. White-box runs read the current branch and its
+          changes.
         </p>
       </div>
       <div className="space-y-1.5">

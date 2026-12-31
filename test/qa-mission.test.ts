@@ -10,7 +10,7 @@ import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
 const PAGE = `<!doctype html><title>Items</title>
-<label>Name <input id=name></label><button id=add>Add item</button>
+<label>Name <input id=name></label><label>Password <input id=secret type=password></label><button id=add>Add item</button>
 <p id=total>Total 0</p><ul id=list></ul>
 <script>
   let count = 0;
@@ -170,6 +170,21 @@ describe("mission", () => {
     expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
       outcome: "confirmed", oracle: null, scenario: [],
     });
+  }, 60_000);
+
+  test("never emits or saves a typed secret", async () => {
+    const { mission, observed } = setup((turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      if (turn.turn > 0) return happyPath({ ...turn, turn: turn.turn - 1 });
+      const ref = refOf(turn.text, "Password");
+      return [call("type", { ref, text: "hunter2" }), call("navigate", { url: "/?next=hunter2" })];
+    });
+    const { state } = await mission.run();
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "confirmed", scenario: [], oracle: null,
+    });
+    expect(observed.events.some((event) => event.data["action"] === "type")).toBe(true);
+    expect(JSON.stringify(observed.events)).not.toContain("hunter2");
   }, 60_000);
 
   test("asks the surveyor again, then reports a failed survey", async () => {

@@ -5,14 +5,14 @@ import { ClaudeIcon, CodexIcon, CursorIcon } from "@/platform/components/agent-i
 import { CopyButton, MonoText } from "@/platform/components/copy-button";
 
 const CLI_COMMAND =
-  "replay run --url <target-url> --instruction \"Verify the invariants for the feature branch.\" " +
-  "--directions 3 --wait --json";
+  "replay run --url <target-url> --instruction \"Test the feature branch and report real defects.\" " +
+  "--wait --json";
 
 const SETUP_PROMPT = [
   "Use the Replay CLI (`replay`) to verify the deployed target at <target-url>.",
-  "Start runs with `replay run --url <target-url> --instruction \"Verify the invariants for the " +
-  "feature branch.\"`",
-  "--directions 3 --wait --json` and inspect results with `replay show <id> --json`.",
+  "Start runs with `replay run --url <target-url> --instruction \"Test the feature branch " +
+  "and report real defects.\"`",
+  "--wait --json` and inspect results with `replay show <id> --json`.",
   "Use `--fast` for quick exploration. Report only findings returned by the sessions;",
   "never invent test results. The Replay server is at http://127.0.0.1:4174.",
 ].join(" ");

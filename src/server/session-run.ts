@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { assert } from "../manifest.ts";
-import { createNotebook, recoverNotebook, type Notebook } from "../qa/notebook.ts";
+import { createNotebook, recoverNotebook, viewNotebook, type Notebook } from "../qa/notebook.ts";
 import { Mission, missionSchedule, type MissionResult, type MissionState } from "../qa/mission.ts";
 import { buildReport, regressionsFrom, type QaReport } from "../qa/report.ts";
 import { UsageMeter, type UsageTotals } from "../qa/usage.ts";
@@ -300,7 +300,8 @@ class SessionRun {
     });
     writeFileSync(
       this.options.store.artifactPath(id, "report.json"),
-      `${JSON.stringify({ ...report, checks, notebook }, null, 2)}\n`,
+      `${JSON.stringify({ ...report, checks, notebook: viewNotebook(notebook) }, null, 2)}\n`,
+      { mode: 0o600 },
     );
     this.saveRegressions(notebook);
     assert(this.record.summary !== null, "a concluded session has a summary");

@@ -489,7 +489,8 @@ export class Mission {
     toolbox: Toolbox,
     oracle: OracleSpec | null,
   ): Promise<OracleSpec | null> {
-    if (oracle === null || toolbox.steps.some((step) => step.action === "drag")) return null;
+    if (oracle === null || toolbox.typedSecret) return null;
+    if (toolbox.steps.some((step) => step.action === "drag")) return null;
     const seen = await browser.execute("snapshot", {}, toolbox.steps.length + 1_000);
     assert(oracle.kind.length > 0, "a regression check needs a kind");
     const evaluation = await evaluateOracle(oracle, {
