@@ -1,6 +1,6 @@
 {
   "name": "@nekoresearch/replay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Replay CLI and local verification app for disposable targets and agent-driven browser runs.",
   "license": "MIT",
   "type": "module",
