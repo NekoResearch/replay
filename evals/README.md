@@ -28,21 +28,21 @@ in the `dev` split.
 | `database` | Seed/schema/migrations, unique constraints, cascade delete, rollback, persistence, SQL injection, reopen, index plan, tenant isolation |
 | `fullstack` | UI + API + SQLite together: add/delete/filter/login/reload persistence, snapshot reset, endpoint reset, combined flow |
 | `distributed` | Docker Compose API + worker + Redis: async job, cache, heartbeat, dedupe, eventual consistency, retry/backoff, FIFO order, recovery |
-| `combined` | Snapshot, endpoint reset, proxy faults, named fault plans, auth roles, mode parity, base-vs-head differential, auto directions |
+| `combined` | Snapshot, endpoint reset, proxy faults, named fault plans, auth roles, mode parity, base-vs-head differential |
 
 Each case materializes a fresh repository with a target manifest and a stub
 Docker/Compose definition. In default **discover** mode the deterministic
 application is built into a hidden local Docker image and is not present in the
 source repository; the verification profile contains no claims or expected
 oracles. The agent receives only a natural-language requirement and must
-explore the running application, choose its own steps and typed oracle, call
-`propose_finding`, and let the referee replay from fresh state. The bug variant
+explore the running application and find the defect. A separate reproducer agent
+confirms it from a clean browser. The bug variant
 changes runtime application behavior; clean and bug runs receive identical
 requirements and empty profiles.
 
 In optional `--mode verify` mode, the profile contains pre-authored claims and
-the application source is materialized normally. That mode measures referee
-and claim verification, while default discover mode measures Replay finding
+the application source is materialized normally. That mode measures claim
+verification, while default discover mode measures Replay finding
 defects on its own without answer assistance.
 
 ## What runs
@@ -54,19 +54,16 @@ and runs every selected variant through the product surface:
 2. In discover mode it builds the hidden runtime image from fixture files outside
    the repo, emits a Dockerfile that only extends that image, and removes all
    claims/oracles from `verify.json`.
-3. `POST /api/sessions` starts fresh-target verification with requirement-based
-   instruction, one discovery direction per requested arm (black-box, white-box or
-   both), action/timeout budgets and options. Black-box sessions receive no source
-   context or `read_file`; white-box sessions receive the repository, branch diff
-   and scoped risk hypotheses when the fixture provides a feature-branch change.
-4. Replay runs its real planner, fresh target build/boot, browser/shell agent
-   loop, `propose_finding` submission, independent referee replay, evidence
-   hashing and artifact writers.
-5. The runner verifies verdict, arm separation, claim/no-assistance state, referee
-   finding confirmation or clean non-confirmation, plan/scenario/report/coverage/
-   states/directions artifacts, artifact manifest and cleanup (`instances=0`,
-   `activeSessions=0`).
-5. The runner removes the target, any remaining instances and the fixture.
+3. `POST /api/sessions` starts a fresh-target session per requested arm with the
+   requirement as instruction and a time budget. Black-box sessions receive no
+   source context. White-box sessions receive the repository and the branch diff
+   when the fixture has a feature branch.
+4. Replay builds and boots the target and runs the charter loop, or the checks in
+   verify mode.
+5. The runner checks the verdict, the arms, that no claims were supplied in
+   discover mode, confirmed findings on bug variants and none on clean ones, the
+   report artifact, and cleanup (`instances=0`, `activeSessions=0`).
+6. The runner removes the target, any remaining instances and the fixture.
 
 For local development, fixtures can be kept with `--keep-work`.
 
@@ -119,7 +116,7 @@ bun run evals:self -- --mode discovery --report workingdocs/selfqa-discovery.jso
 ```
 
 `evals:self` uses `opencode/deepseek-v4.1-flash` by default. The claims layer
-must pass all required claims with `coverageMet` and no findings. The discovery
+must pass all required claims. The discovery
 layer explores a temporary inner Replay copy with an empty profile and reports
 confirmed findings and artifacts. See [self/README.md](self/README.md).
 
@@ -134,8 +131,7 @@ category, by difficulty and by split:
 - `avgDurationMs`, `totalTokens`
 
 The runner also checks hard safety conditions: required artifact references and
-manifest files, exact claim outcomes, no unexpected referee findings/budget
-exhaustion on clean runs, and zero leaked target instances or active sessions.
+manifest files, exact claim outcomes, no confirmed findings on clean runs, and zero leaked target instances or active sessions.
 
 ## Hillclimbing protocol
 
@@ -149,9 +145,7 @@ exhaustion on clean runs, and zero leaked target instances or active sessions.
 6. Compare clean pass rate and bug pass rate together: a design that fails
    fewer bugs but breaks clean targets is not an improvement.
 
-The first baseline should be the current verifier before testing prompt/plan
-injection, stateful claim grouping, oracle coverage tightening, direction
-policy changes or reproduction policy changes. Keep one eval number per
+Keep one eval number per
 scenario/slot and compare reports from `data/evals/eval-NNNN/<arm>/report.json`;
 `data/` is gitignored, so copy a report into `workingdocs/` only when a
 human-readable summary is needed.

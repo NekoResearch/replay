@@ -4,7 +4,7 @@ Core target runtime code under `src/` outside `src/server/` has zero npm depende
 
 ## Runtime requirements
 
-- **Bun 1.1+**: runs the TypeScript CLI directly and provides `Bun.spawn`, `Bun.spawnSync` and `bun:test`. Chosen over adding a build step or node runner dependency.
+- **Bun 1.5+**: runs the TypeScript CLI directly and provides `Bun.spawn`, `Bun.spawnSync` and `bun:test`. Chosen over adding a build step or node runner dependency.
 - **Docker Engine with Compose v2**: the target runtime for container and compose targets. Required by design for the first runtime; a remote or microVM runtime will replace it behind the target contract.
 - **OpenCode CLI**: not required for Replay web runs. Web agents execute directly in Replay with the Vercel AI SDK and Replay-managed provider keys. OpenCode is only one of the external coding-agent harnesses that can call the `replay` CLI through the HTTP API.
 - **git**: optional, used to tag dockerfile images by short revision. Missing git falls back to the `nogit` tag.

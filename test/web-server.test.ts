@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseAgentCheckpoint, runAgent, SessionStoppedError } from "../src/server/agent.ts";
 import { seedSelfHostTarget, TargetInputError, TargetStore } from "../src/server/targets.ts";
 import { createHandler } from "../src/server/server.ts";
 import {
@@ -15,6 +14,7 @@ import {
   validateModelValue,
 } from "../src/server/settings.ts";
 import { SessionStore } from "../src/server/store.ts";
+import { sessionRecord } from "./support/session-record.ts";
 
 const root = mkdtempSync(join(tmpdir(), "replay-server-"));
 
@@ -143,42 +143,16 @@ describe("targets API", () => {
     expect(badModel.status).toBe(400);
   });
 
-  test("takeover requires an active paused session and validates missing ids", async () => {
+  test("pause and resume report the state of a session that is not running", async () => {
     const { handler, store } = makeHandler();
-    const missing = await call(handler, "POST", "/api/sessions/s-test-12345678/takeover", {
-      action: "snapshot",
-      args: {},
-    });
+    const missing = await call(handler, "POST", "/api/sessions/s-test-12345670/pause", {});
     expect(missing.status).toBe(404);
     const id = "s-test-12345679";
-    store.create({
-      id,
-      instruction: "Paused session takeover.",
-      targetUrl: "http://127.0.0.1:50700/",
-      maxSteps: 10,
-      targetRoot: null,
-      targetInstance: null,
-      model: "zai/glm-4.7",
-      status: "completed",
-      verdict: "unknown",
-      summary: "ok",
-      findings: [],
-      error: null,
-      startedAt: 1,
-      finishedAt: 2,
-      durationMs: 1,
-      stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null },
-    });
-    const inactive = await call(handler, "POST", `/api/sessions/${id}/takeover`, {
-      action: "snapshot",
-      args: {},
-    });
-    expect(inactive.status).toBe(409);
-    expect(String(inactive.body["error"])).toContain("not running");
-    const noResume = await call(handler, "POST", `/api/sessions/${id}/resume`, {});
-    expect(noResume.status).toBe(200);
-    expect(noResume.body["paused"]).toBe(false);
+    store.create(sessionRecord({ id, status: "completed", finishedAt: 2 }));
+    const resumed = await call(handler, "POST", `/api/sessions/${id}/resume`, {});
+    expect(resumed.body["paused"]).toBe(false);
+    const notebook = await call(handler, "GET", `/api/sessions/${id}/notebook`);
+    expect(notebook.body).toEqual({ notebook: null });
   });
 });
 
@@ -186,25 +160,7 @@ describe("artifact byte ranges", () => {
   test("serves video byte ranges for seeking", async () => {
     const { handler, store } = makeHandler();
     const id = "s-test-12345678";
-    store.create({
-      id,
-      instruction: "Verify the invariants for the feature branch.",
-      targetUrl: "http://127.0.0.1:50700/",
-      maxSteps: 40,
-      targetRoot: null,
-      targetInstance: null,
-      model: "zai/glm-4.7",
-      status: "completed",
-      verdict: "passed",
-      summary: "ok",
-      findings: [],
-      error: null,
-      startedAt: 1,
-      finishedAt: 2,
-      durationMs: 1,
-      stepCount: 0,
-      artifacts: { video: "video.webm", trace: null, telemetry: null },
-    });
+    store.create(sessionRecord({ id, status: "completed", finishedAt: 2 }));
     mkdirSync(store.artifactsDir(id), { recursive: true });
     writeFileSync(store.artifactPath(id, "video.webm"), "0123456789");
     const path = `http://127.0.0.1:4174/api/sessions/${id}/artifacts/video.webm`;
@@ -235,61 +191,6 @@ describe("artifact byte ranges", () => {
   });
 });
 
-describe("stopped agent preflight", () => {
-  test("does not call the browser or model when already stopped", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    await expect(runAgent({
-      sessionId: "s-test-12345678",
-      instruction: "Verify the invariants for the feature branch.",
-      targetUrl: "http://127.0.0.1:50700/",
-      targetName: null,
-      targetDescription: null,
-      source: null,
-      maxSteps: 1,
-      model: "zai/glm-4.7",
-      signal: controller.signal,
-      browser: null,
-      initialSnapshot: { url: "http://127.0.0.1:50700/", title: "", elements: [], text: "" },
-      state: { load: () => null, save: () => {} },
-      onEvent: () => {},
-    } as never)).rejects.toBeInstanceOf(SessionStoppedError);
-  });
-});
-
-describe("session checkpoints", () => {
-  test("stores and reads agent checkpoints per session", () => {
-    const store = new SessionStore(join(root, "state-sessions"));
-    const id = "s-test-12345678";
-    const state = {
-      version: 1,
-      messages: [{ role: "user", content: "hi" }],
-      actions: 1,
-      finish: null,
-    };
-    store.writeAgentState(id, state);
-    expect(store.readAgentState(id)).toEqual(state);
-    expect(store.readAgentState("s-miss-12345678")).toBeNull();
-    const parsed = parseAgentCheckpoint({
-      version: 1,
-      messages: [{ role: "user", content: "hi" }],
-      actions: 1,
-      sourceReads: 2,
-      finish: { verdict: "passed", summary: "ok", findings: [] },
-    });
-    expect(parsed?.finish?.verdict).toBe("passed");
-    expect(parsed?.finish?.summary).toBe("ok");
-    expect(parsed?.sourceReads).toBe(2);
-    const legacy = parseAgentCheckpoint({
-      version: 1,
-      messages: [{ role: "user", content: "hi" }],
-      actions: 0,
-      finish: null,
-    });
-    expect(legacy?.sourceReads).toBe(0);
-  });
-});
-
 describe("model settings", () => {
   test("accepts provider/model ids with slashes and variants", () => {
     expect(parseModelParts("zai/glm-4.7")).toEqual({
@@ -305,6 +206,11 @@ describe("model settings", () => {
     expect(parseModelParts("opencode/deepseek-v4.1-flash")).toEqual({
       providerId: "opencode",
       modelId: "deepseek-v4.1-flash",
+      variant: null,
+    });
+    expect(parseModelParts("vercel/deepseek/deepseek-v4.1-flash")).toEqual({
+      providerId: "vercel",
+      modelId: "deepseek/deepseek-v4.1-flash",
       variant: null,
     });
     expect(parseModelParts("bad")).toBeNull();
@@ -334,7 +240,7 @@ describe("model settings", () => {
 });
 
 describe("API-first orchestration surface", () => {
-  test("exposes profile, regressions and plan preview for client orchestration", async () => {
+  test("reads and writes the verification profile and lists regressions", async () => {
     const { handler, targets } = makeHandler();
     const root = mkdtempSync(join(tmpdir(), "replay-api-plan-"));
     mkdirSync(join(root, ".replay", "target"), { recursive: true });
@@ -422,23 +328,6 @@ describe("API-first orchestration surface", () => {
     const regressions = await call(handler, "GET", `/api/targets/${target.id}/regressions`);
     expect(regressions.status).toBe(200);
     expect(regressions.body["regressions"]).toEqual([]);
-    const planned = await call(handler, "POST", "/api/plans", {
-      targetId: target.id,
-      directions: "auto",
-      verification: { kind: "bootstrap", freshTargets: true },
-    });
-    expect(planned.status).toBe(200);
-    const plan = planned.body["plan"] as {
-      directions: Array<{ id: string; claimIds: string[] }>;
-      maxParallel: number;
-    };
-    expect(plan.directions.length).toBe(2);
-    expect(plan.directions.flatMap((direction) => direction.claimIds).sort()).toEqual([
-      "claim-one",
-      "claim-two",
-    ]);
-    expect(plan.maxParallel).toBeGreaterThanOrEqual(1);
-    expect((planned.body["source"] as { revision: string }).revision.length).toBeGreaterThan(0);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -462,25 +351,7 @@ describe("API-first orchestration surface", () => {
     );
     expect(missingTarget.status).toBe(404);
     const id = "s-api-12345678";
-    store.create({
-      id,
-      instruction: "Artifact manifest test.",
-      targetUrl: "http://127.0.0.1:50700/",
-      maxSteps: 2,
-      targetRoot: null,
-      targetInstance: null,
-      model: "zai/glm-4.7",
-      status: "completed",
-      verdict: "inconclusive",
-      summary: null,
-      findings: [],
-      error: null,
-      startedAt: 1,
-      finishedAt: 2,
-      durationMs: 1,
-      stepCount: 0,
-      artifacts: { video: null, trace: null, telemetry: null },
-    });
+    store.create(sessionRecord({ id, status: "completed", finishedAt: 2 }));
     mkdirSync(join(store.artifactsDir(id), "steps"), { recursive: true });
     writeFileSync(join(store.artifactsDir(id), "report.json"), "{}");
     writeFileSync(join(store.artifactsDir(id), "steps", "0000.png"), "png");

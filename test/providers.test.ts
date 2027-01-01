@@ -1,0 +1,87 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { generateText } from "ai";
+import { createLanguageModel, ModelCatalog, pricingForModel } from "../src/server/providers.ts";
+import { PROVIDER_IDS, updateProviderKey } from "../src/server/settings.ts";
+import { isFatalProviderError, rateLimitDelayMs } from "../src/qa/turn-loop.ts";
+
+const root = mkdtempSync(join(tmpdir(), "replay-providers-"));
+const realFetch = globalThis.fetch;
+const realEnv = { ...process.env };
+const requests: { url: string; key: string | null; body: string }[] = [];
+let windowSpent = false;
+
+const price = { input: "0.0000003", output: "0.0000012", input_cache_read: "0.000000007" };
+const models = [
+  { id: "deepseek/deepseek-v4.1-flash", type: "language", tags: ["tool-use"], pricing: price },
+  { id: "vendor/no-tools", type: "language", tags: ["vision"], pricing: price },
+  { id: "vendor/pictures", type: "image", tags: ["tool-use"], pricing: {} },
+];
+
+function reply(url: string): Response {
+  if (url.endsWith("/models")) return Response.json({ data: models });
+  if (windowSpent) {
+    const message = "Your Vercel Token Pass 5-hour limit is used up.";
+    return Response.json({ error: { message, type: "rate_limit_exceeded" } },
+      { status: 429, headers: { "retry-after": "9000" } });
+  }
+  return Response.json({
+    id: "1", created: 1, model: "deepseek/deepseek-v4.1-flash",
+    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    usage: {
+      prompt_tokens: 100, completion_tokens: 5, total_tokens: 105,
+      prompt_tokens_details: { cached_tokens: 90 },
+    },
+  });
+}
+
+beforeAll(() => {
+  for (const name of Object.keys(process.env)) {
+    if (name.endsWith("_API_KEY")) delete process.env[name];
+  }
+  process.env["REPLAY_WEB_SETTINGS_FILE"] = join(root, "settings.json");
+  process.env["REPLAY_WEB_MODEL_CACHE_FILE"] = join(root, "models.json");
+  const fake = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    const key = new Headers(init?.headers).get("authorization");
+    requests.push({ url, key, body: String(init?.body ?? "") });
+    return reply(url);
+  };
+  globalThis.fetch = Object.assign(fake, { preconnect: realFetch.preconnect });
+  updateProviderKey("vercel", "test-key-vercel");
+});
+
+afterAll(() => {
+  globalThis.fetch = realFetch;
+  process.env = realEnv;
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("Vercel lists tool-capable chat models with their cached price", async () => {
+  const catalog = await new ModelCatalog().snapshot(true);
+  expect(catalog.providers.length).toBe(PROVIDER_IDS.length);
+  expect(catalog.defaultModel).toBe("vercel/deepseek/deepseek-v4.1-flash");
+  expect(catalog.models.filter((model) => model.providerId === "vercel").map((model) => model.id))
+    .toEqual(["vercel/deepseek/deepseek-v4.1-flash"]);
+  expect(pricingForModel("vercel/deepseek/deepseek-v4.1-flash")).toEqual({
+    inputPerToken: 3e-7, outputPerToken: 1.2e-6, cachedInputPerToken: 7e-9,
+  });
+});
+
+test("Vercel runs go to the gateway and a spent window is fatal", async () => {
+  const model = createLanguageModel("vercel/deepseek/deepseek-v4.1-flash");
+  const { text, usage } = await generateText({ model, prompt: "hi", maxRetries: 0 });
+  expect(text).toBe("ok");
+  expect(usage.inputTokenDetails.cacheReadTokens).toBe(90);
+  const sent = requests.at(-1);
+  expect(sent?.url).toBe("https://ai-gateway.vercel.sh/v1/chat/completions");
+  expect(sent?.key).toBe("Bearer test-key-vercel");
+  expect(JSON.parse(sent?.body ?? "{}").model).toBe("deepseek/deepseek-v4.1-flash");
+  windowSpent = true;
+  const error = await generateText({ model, prompt: "hi", maxRetries: 0 })
+    .catch((caught: unknown) => caught);
+  expect(isFatalProviderError(error)).toBe(true);
+  expect(rateLimitDelayMs(error)).toBeNull();
+});

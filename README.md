@@ -10,28 +10,27 @@
 
 </div>
 
-Replay boots an application in a disposable, hermetic deployment, drives it in a real browser and an optional target shell with an agent, and records reproducible evidence. Every run becomes a session with derived verdicts, typed claims, regression scenarios, screenshots, logs and optional video.
+Replay runs your application, tests it with a team of agents in real browsers, and reports the defects that a second agent could reproduce. It keeps the steps, screenshots and recordings for each one.
 
 ## How it works
 
-Replay has two layers:
-
-- **Target runtime** — `replay` builds, boots, resets, observes and destroys a *target*: an application behind one loopback URL, defined by `.replay/target.json` and files under `.replay/target/`.
-- **Verification web app** — stores named targets, runs verifier sessions with browser and shell drivers, and records each run as a session. For `bootstrap`, `commit` and `pr` runs it uses the target runtime to build once per revision and allocate a fresh isolated target instance per direction.
-
 ```text
-  .replay/target.json
-          │
-          ▼
-  ┌──────────────────┐   fresh target per    ┌──────────────────────────┐
-  │  Target runtime  │ ────────────────────▶ │  Verifier session        │
-  │  build/up/reset  │ ◀──────────────────── │  browser + shell drivers │
-  └──────────────────┘   build, bind, clean   │  explorer → referee      │
-                                              │  evidence + scenarios    │
-                                              └──────────────────────────┘
+survey ──▶ charters ──▶ investigators (in parallel) ──▶ suspected defects ──▶ reproducers ──▶ report
+              ▲                                                                    │
+              └───────────────── plan more when the queue runs dry ◀──────────────┘
 ```
 
-A target can also define an optional `.replay/target/verify.json` with allowed shell services and deterministic claims. The acting agent proposes findings with typed oracles; a referee replays each candidate from fresh target state and derives `passed`, `failed`, `blocked` or `inconclusive`.
+1. A **surveyor** signs in, walks the app and writes test charters. A charter is one area, one question and a few concrete scenarios for this app.
+2. **Investigators** each take a charter in their own browser and file anything that looks wrong.
+3. A **reproducer** gets the claim but not the reasoning, starts from a clean browser and tries to make it happen again.
+4. The **report** lists confirmed, unverified and dismissed findings, each with the reason.
+
+Two layers support this:
+
+- **Target runtime.** `replay` builds, boots, resets and destroys a *target*: your app behind one local URL, defined by `.replay/target.json`.
+- **Deterministic checks.** `replay check` runs the claims in `.replay/target/verify.json` and the saved regressions without a model. Confirmed findings with a typed check become regressions.
+
+A black-box run sees only the running app. A white-box run also reads the diff and the source, and still has to show each defect in the app. The design is in [docs/design/charter-loop.md](docs/design/charter-loop.md).
 
 A target can be a single Dockerfile container or a full Docker Compose stack with a database, API, frontend, cache, worker or stubs. Modes switch services and environment variables over the same stack, so one target can run a `full` stack and a `mock` backend.
 
@@ -39,7 +38,7 @@ A target can be a single Dockerfile container or a full Docker Compose stack wit
 
 ### Requirements
 
-- Bun 1.1 or newer
+- Bun 1.5 or newer
 - Docker Engine with Compose v2 (for target commands)
 - Git
 - Chromium (for browser runs; `replay run` offers to install it)
@@ -99,7 +98,7 @@ replay check     --root . --json
 
 `replay verify` runs the full proof loop: build, boot, health probe, reset, health probe, destroy. It reports timings for each step and whether everything was cleaned up.
 
-`replay check` runs `.replay/target/verify.json` claims and the stored regression pack through the same referee and evidence pipeline without a model or web server. It boots one fresh target, evaluates every selected claim and regression from fresh state, writes `plan.json`, `scenario.json`, `report.json`, `coverage.json`, `states.json` and exports under `.replay/.state/verify/checks/<id>/`, then destroys the target. Exit codes are `0` passed, `1` failed or cleanup failure, `2` usage error, `3` blocked and `4` inconclusive. Use `--claim` and `--regression` with comma-separated ids to rerun a subset.
+`replay check` runs the claims in `.replay/target/verify.json` and the saved regressions without a model or web server. It boots one fresh target, runs every check from fresh state, writes `report.json`, evidence and exports under `.replay/.state/verify/checks/<id>/`, then destroys the target. Exit codes are `0` passed, `1` failed or cleanup failure, `2` usage error, `3` blocked and `4` inconclusive. Use `--claim` and `--regression` with comma-separated ids to rerun a subset.
 
 Source checkouts store sessions and traces under `<repo>/data`. Installed packages use `~/.replay/data`. Environment variables override both; see the [technical reference](docs/technical-reference.md#web-server-configuration).
 
@@ -107,26 +106,26 @@ Source checkouts store sessions and traces under `<repo>/data`. Installed packag
 
 Start the app with `replay web` from an installed package, or `bun run web` from a source checkout. It listens on `http://127.0.0.1:4174` by default.
 
-1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenCode, OpenRouter or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
+1. Open **Settings** and add an API key for OpenAI, Anthropic, Google, OpenCode, OpenRouter, Vercel AI Gateway or Z.AI. Keys are saved to `web-settings.json` in the data root with mode `0600` and are never returned by the API. Environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `AI_GATEWAY_API_KEY` and `ZAI_API_KEY` also work as fallbacks.
 2. Add a running target URL on **Targets**, or store a target with an absolute `repoRoot` for fresh verification. For fresh targets, add optional `.replay/target/verify.json` with allowed shell services, reset strategy and deterministic claims.
-3. Start a run on **Agent**. Choose shared exploration, bootstrap, commit or PR verification; set revision/base/mode, browser engine, shell driver, fault plan, discovery arms and automatic or explicit directions (1–12). Black-box arms receive no repository, diff or `read_file`; white-box arms receive the attached repository, diff and bounded `read_file`. For discovery on a branch with changed files, a risk planner proposes bounded typed directions from the diff before the explorer sessions start. The verifier planner chooses the final direction count from host capacity, partitions selected claims/regressions or arm directions across sessions, and queues directions above active-session capacity. The same form accepts a target root so the backend agent gets the same branch/diff/source context as CLI runs. Fresh verification builds the checked-out revision and gives every direction its own isolated target instance.
-4. Inspect the session: derived verdict, driver descriptors, fresh target binding, referee claim coverage and reproduction results, confirmed and quarantined findings with evidence links, shell steps, screenshots, page snapshots, console and network logs, optional video, Playwright trace, `scenario.json`, `plan.json`, `report.json`, `coverage.json` and Playwright/pytest regression exports. Running sessions can be paused and resumed from the session page or CLI. Sessions live under the data root.
+3. Start a run on **Agent**. Pick the target and model, say what to test, and set the time limit and how many testers work at once. Choose black-box, white-box or both, and whether to test the given URL or a fresh build of the branch.
+4. Watch the session. It shows findings first, then checks, charters, live screens, steps, timing, logs and recordings. A run can be paused, resumed or stopped.
 
 Browser runs need Chromium. When it is missing, `replay run` checks server health first. On an interactive local terminal it offers to install Chromium for the server's Playwright version. Non-interactive runs and remote servers exit with the exact install command.
 
 ## Drive Replay from a coding agent
 
-The HTTP API is the complete orchestration surface. Any coding agent or client can connect to `REPLAY_WEB_URL`, manage targets, read or write profiles and regressions, preview plans, start and control sessions, stream events, download artifacts and drive target runtime lifecycle operations. The Web UI and `replay` session commands are clients over that API. Set `REPLAY_API_TOKEN` on the server to require `Authorization: Bearer <token>` on every `/api/*` route.
+The HTTP API is the complete orchestration surface. Any coding agent or client can connect to `REPLAY_WEB_URL`, manage targets, read or write profiles and regressions, start and control sessions, stream events, download artifacts and drive target runtime lifecycle operations. The Web UI and `replay` session commands are clients over that API. Set `REPLAY_API_TOKEN` on the server to require `Authorization: Bearer <token>` on every `/api/*` route.
 
 The session commands call the same HTTP API on `REPLAY_WEB_URL`:
 
 ```sh
 replay run --url http://127.0.0.1:55861 \
-  --instruction "Verify the invariants for the feature branch." \
-  --directions 3 --arms both --wait --json
+  --instruction "Test creating, editing and searching bookmarks." \
+  --time-budget-ms 1200000 --parallel 4 --wait --json
 
 replay run --target-root /path/to/repo --kind commit \
-  --instruction "Verify this commit." --directions 2 --arms white-box --wait --json
+  --instruction "Test what this commit changes." --arms white-box --wait --json
 
 replay list --json
 replay show <session-id> --json
@@ -138,20 +137,11 @@ replay health
 
 Use `--fast` to skip video and trace encoding. Use `--target-root DIR --target-instance NAME` to attach target telemetry to a shared-URL session. Fresh verification flags include `--kind bootstrap|commit|pr|explore`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium|firefox|webkit`, `--shell|--no-shell` and `--arms black-box|white-box|both`. Default arms are black-box for bootstrap/explore, white-box for commit and both for pr; an explicit white-box arm requires an attached repository. `REPLAY_WEB_URL` overrides the server URL (default `http://127.0.0.1:4174`).
 
-Preview the planner and write a profile directly over HTTP when building a custom client:
-
-```sh
-curl -sS http://127.0.0.1:4174/api/targets/$TARGET_ID/profile
-curl -sS -X POST http://127.0.0.1:4174/api/plans \
-  -H 'content-type: application/json' \
-  -d '{"targetId":"'$TARGET_ID'","verification":{"kind":"commit","freshTargets":true},"directions":"auto"}'
-```
-
-The [technical reference](docs/technical-reference.md#http-api) lists every target, profile, plan, session, artifact and runtime endpoint.
+The [technical reference](docs/technical-reference.md#http-api) lists every target, profile, session, artifact and runtime endpoint.
 
 ## Evals and hillclimbing
 
-The repository includes a 70-case verifier benchmark under `evals/` spanning backend, frontend, CLI, database, full-stack, distributed and combined targets. Every case has a clean and seeded-bug variant, runs through the real Replay server/session/planner/referee/artifact pipeline, and carries an `easy` to `super-hard` difficulty label. Default discovery mode supplies only a requirement with no verification claims or source hints, so Replay must find and confirm defects itself.
+The repository includes a 70-case verifier benchmark under `evals/` spanning backend, frontend, CLI, database, full-stack, distributed and combined targets. Every case has a clean and seeded-bug variant, runs through the real Replay server and session pipeline, and carries an `easy` to `super-hard` difficulty label. Default discovery mode supplies only a requirement with no verification claims or source hints, so Replay must find and confirm defects itself.
 
 ```sh
 bun run evals:check
@@ -197,11 +187,12 @@ empty profile and confirms findings from fresh state. See
 
 | Document | What it covers |
 | --- | --- |
-| [Architecture](docs/architecture.md) | How the target runtime, drivers, referee and web app fit together, and the trade-offs behind their design. |
+| [Documentation index](docs/README.md) | Every document and when to read it. |
+| [Architecture](docs/architecture.md) | How the target runtime, exploration engine, check lane and web app fit together. |
 | [Technical reference](docs/technical-reference.md) | Manifest schema, verification profile, CLI commands, HTTP API, providers, storage and limits. |
 | [Evals](evals/README.md) | Verifier benchmark corpus, difficulty and splits, full-product e2e runner and hillclimbing protocol. |
-| [Deterministic check runner](docs/design/check-runner.md) | Model-free claims and regressions through the shared referee, artifacts and exit codes. |
-| [Verifier v2 design](docs/design/verifier-v2.md) | Diagnosis, proposed verifier architecture, limits, fault model and phased plan. |
+| [Deterministic check runner](docs/design/check-runner.md) | Model-free claims and regressions, artifacts and exit codes. |
+| [Charter loop](docs/design/charter-loop.md) | Design of the exploration engine, its evidence, limits and fault model. |
 | [Target skill](skills/replay-target/SKILL.md) | How an agent analyzes a repository and authors a target. |
 | [Development](DEVELOPMENT.md) | Local setup, skill installation and checks. |
 

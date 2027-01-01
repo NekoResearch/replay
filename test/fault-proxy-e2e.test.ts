@@ -6,9 +6,8 @@ import { chromiumStatus } from "../src/server/chromium.ts";
 import { listInstanceNames, readInstanceState, readManifest, targetPaths } from "../src/state.ts";
 import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
 import { FaultProxyServer, type ProxyFaultEntry } from "../src/verifier/fault-proxy.ts";
-import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
-import { runReferee } from "../src/verifier/referee.ts";
+import { runCheckLane } from "../src/verifier/scenario-runner.ts";
 
 const dockerProbe = Bun.spawnSync(["docker", "info", "--format", "{{.ServerVersion}}"], {
   stdout: "pipe",
@@ -138,26 +137,23 @@ describe("target-side fault proxy Docker and referee e2e", () => {
     });
     try {
       const proxyUrl = await proxy.start();
-      const result = await runReferee({
-        sessionId: "s-proxy-12345678",
-        artifactsDir: join(fixtureRoot, "artifacts"),
-        mode: "verified",
-        target: { root: fixtureRoot, instance: up.state.name },
+      const result = await runCheckLane({
+        shellEnabled: true,
+        paths: loadPaths(fixtureRoot),
+        manifest: readManifest(targetPaths(fixtureRoot)),
+        instance: up.state.name,
         profile,
-        scenario: [],
-        scenarioOverflow: false,
-        candidates: [],
-        legacyFindings: [],
-        detectors: emptyDetectors(),
-        budgetExhausted: false,
+        claims: profile.claims,
+        regressions: [],
+        artifactsDir: join(fixtureRoot, "artifacts"),
         proxyUrl,
-        signal: new AbortController().signal,
+        timeoutMs: 120_000,
       });
-      expect(result.report.claims.map((claim) => claim.outcome)).toEqual([
+      expect(result.claims.map((claim) => claim.outcome)).toEqual([
         "failed",
         "passed",
       ]);
-      expect(result.report.claims[0]?.reason).toContain("HTTP status 503");
+      expect(result.claims[0]?.reason).toContain("HTTP status 503");
       expect(result.verdict).toBe("failed");
       expect(proxy.entries()).toEqual(entries);
       expect(proxy.entries().length).toBe(1);

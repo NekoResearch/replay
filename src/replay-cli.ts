@@ -2,8 +2,6 @@ import { isTargetCommand, main as runTargetCommand } from "./cli.ts";
 import { TargetError, CliError, UsageError } from "./errors.ts";
 import { runSkillCommand, runWebCommand } from "./local-cli.ts";
 import { assert, ManifestError } from "./manifest.ts";
-import { InvariantProfileError } from "./core/invariants/profile.ts";
-import { InvariantProfileFileError } from "./server/invariant-profile.ts";
 import { isWebCommand, main as runSessionCommand } from "./web-cli.ts";
 
 const MAX_ARGV_TOKENS = 256;
@@ -22,7 +20,6 @@ Target commands:
   exec      Run a command inside the instance: replay exec -- <cmd...>
   verify    Build, boot, probe, reset, probe, destroy and report timings
   check     Run deterministic claims and regressions from fresh state, without an agent
-  invariant-profile  Read or write the target invariant profile
 
 Session commands:
   health    Show server and model status
@@ -32,7 +29,6 @@ Session commands:
   stop <id> Stop a running session
   pause <id>   Pause a running session
   resume <id>  Resume a paused session
-  takeover <id> <action>  Run one audited action while paused
   settings  Show model provider settings
 
 Target flags:
@@ -63,8 +59,9 @@ Check flags:
 Session flags:
   --url URL                URL of the target application
   --instruction TEXT       Instruction for the agent
-  --directions auto|1..12  Planned exploration directions (default auto)
-  --max-steps 1..60        Agent action budget
+  --parallel 1..8          Testers working at the same time (default 4)
+  --time-budget-ms N       Session time budget, 120000 to 14400000 (default 1800000)
+  --max-tokens N --max-cost-usd N  Spending limits
   --fast                   Skip video and trace recording
   --target-root DIR        Target root for telemetry or fresh verification
   --target-instance NAME   Target instance for telemetry attachment
@@ -76,7 +73,7 @@ Session flags:
   --arms black-box|white-box|both  Discovery arms
                                    (default: explore/bootstrap black-box, commit white-box, pr both)
   --wait                   Wait for sessions to finish
-  --timeout seconds        Wait timeout, 1 to 900
+  --timeout seconds        Wait timeout, 1 to 15000 (default: budget plus 10 min)
   --id <session-id>        Session id for stop
   --json                   Machine-readable output
   --help                   Show this help
@@ -104,8 +101,7 @@ function reportError(error: unknown): number {
     process.stderr.write(`error: ${error.message}\n\n${USAGE}`);
     return 2;
   }
-  if (error instanceof ManifestError || error instanceof TargetError ||
-    error instanceof InvariantProfileError || error instanceof InvariantProfileFileError) {
+  if (error instanceof ManifestError || error instanceof TargetError) {
     process.stderr.write(`error: ${error.message}\n`);
     return 1;
   }

@@ -6,9 +6,8 @@ import { chromiumStatus } from "../src/server/chromium.ts";
 import { listInstanceNames, readInstanceState, readManifest, targetPaths } from "../src/state.ts";
 import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
 import { BaseTargetProbe } from "../src/verifier/base-probe.ts";
-import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
-import { runReferee } from "../src/verifier/referee.ts";
+import { runCheckLane } from "../src/verifier/scenario-runner.ts";
 
 const dockerProbe = Bun.spawnSync(["docker", "info", "--format", "{{.ServerVersion}}"], {
   stdout: "pipe",
@@ -147,25 +146,22 @@ function claimsProfile(mode: "pass" | "fail"): ReturnType<typeof parseVerificati
 }
 
 async function evaluateDifferential(
-  sessionId: string,
+  runId: string,
   instanceName: string,
   probe: BaseTargetProbe,
   profile: ReturnType<typeof parseVerificationProfile>,
-): Promise<Awaited<ReturnType<typeof runReferee>>> {
-  return runReferee({
-    sessionId,
-    artifactsDir: join(fixtureRoot, `artifacts-${sessionId}`),
-    mode: "verified",
-    target: { root: fixtureRoot, instance: instanceName },
+): Promise<Awaited<ReturnType<typeof runCheckLane>>> {
+  return runCheckLane({
+    shellEnabled: true,
+    paths: loadPaths(fixtureRoot),
+    manifest: readManifest(targetPaths(fixtureRoot)),
+    instance: instanceName,
     profile,
-    scenario: [],
-    scenarioOverflow: false,
-    candidates: [],
-    legacyFindings: [],
-    detectors: emptyDetectors(),
-    budgetExhausted: false,
+    claims: profile.claims,
+    regressions: [],
+    artifactsDir: join(fixtureRoot, `artifacts-${runId}`),
     probeBase: (path) => probe.fetchBase(path),
-    signal: new AbortController().signal,
+    timeoutMs: 120_000,
   });
 }
 
@@ -199,7 +195,7 @@ describe("differential base-versus-head oracle e2e", () => {
         claimsProfile("pass"),
       );
       expect(passed.verdict).toBe("passed");
-      expect(passed.report.claims.map((claim) => claim.outcome)).toEqual(["passed", "passed"]);
+      expect(passed.claims.map((claim) => claim.outcome)).toEqual(["passed", "passed"]);
       const failed = await evaluateDifferential(
         "s-diff-12345679",
         up.state.name,
@@ -207,7 +203,7 @@ describe("differential base-versus-head oracle e2e", () => {
         claimsProfile("fail"),
       );
       expect(failed.verdict).toBe("failed");
-      expect(failed.report.claims[0]?.outcome).toBe("failed");
+      expect(failed.claims[0]?.outcome).toBe("failed");
     } finally {
       await probe.close();
       await downTarget(paths, manifest, { name: up.state.name, all: false });

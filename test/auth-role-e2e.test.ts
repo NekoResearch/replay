@@ -5,9 +5,8 @@ import { join } from "node:path";
 import { chromiumStatus } from "../src/server/chromium.ts";
 import { readManifest, targetPaths } from "../src/state.ts";
 import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
-import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
-import { runReferee } from "../src/verifier/referee.ts";
+import { runCheckLane } from "../src/verifier/scenario-runner.ts";
 
 const dockerProbe = Bun.spawnSync(["docker", "info", "--format", "{{.ServerVersion}}"], {
   stdout: "pipe",
@@ -180,45 +179,38 @@ describe("auth profile role e2e", () => {
     process.env["REPLAY_TEST_ADMIN_PASSWORD"] = SECRET;
     const artifactsDir = join(fixtureRoot, "artifacts-pass");
     try {
-      const passed = await runReferee({
-        sessionId: "s-auth-12345678",
-        artifactsDir,
-        mode: "verified",
-        target: { root: fixtureRoot, instance: up.state.name },
+      const passed = await runCheckLane({
+        shellEnabled: true,
+        paths: loadPaths(fixtureRoot),
+        manifest: readManifest(targetPaths(fixtureRoot)),
+        instance: up.state.name,
         profile,
-        scenario: [],
-        scenarioOverflow: false,
-        candidates: [],
-        legacyFindings: [],
-        detectors: emptyDetectors(),
-        budgetExhausted: false,
-        signal: new AbortController().signal,
+        claims: profile.claims,
+        regressions: [],
+        artifactsDir,
+        timeoutMs: 120_000,
       });
       expect(passed.verdict).toBe("passed");
-      expect(passed.report.claims.map((claim) => claim.outcome)).toEqual(["passed"]);
-      expect(JSON.stringify(passed.report)).not.toContain(SECRET);
-      expect(passed.scenarioJson).not.toContain(SECRET);
+      expect(passed.claims.map((claim) => claim.outcome)).toEqual(["passed"]);
+      expect(JSON.stringify(passed)).not.toContain(SECRET);
       const replayDir = join(artifactsDir, "repro", "claim-admin-dashboard");
-      expect(existsSync(join(replayDir, "steps", "role-login.png"))).toBe(true);
+      expect(existsSync(join(replayDir, "steps", "0000.jpg"))).toBe(true);
       delete process.env["REPLAY_TEST_ADMIN_PASSWORD"];
-      const blocked = await runReferee({
-        sessionId: "s-auth-12345679",
-        artifactsDir: join(fixtureRoot, "artifacts-blocked"),
-        mode: "verified",
-        target: { root: fixtureRoot, instance: up.state.name },
+      const blocked = await runCheckLane({
+        shellEnabled: true,
+        paths: loadPaths(fixtureRoot),
+        manifest: readManifest(targetPaths(fixtureRoot)),
+        instance: up.state.name,
         profile,
-        scenario: [],
-        scenarioOverflow: false,
-        candidates: [],
-        legacyFindings: [],
-        detectors: emptyDetectors(),
-        budgetExhausted: false,
-        signal: new AbortController().signal,
+        claims: profile.claims,
+        regressions: [],
+        artifactsDir: join(fixtureRoot, "artifacts-blocked"),
+        timeoutMs: 120_000,
       });
       expect(blocked.verdict).toBe("blocked");
-      expect(blocked.report.claims[0]?.outcome).toBe("blocked");
-      expect(blocked.report.claims[0]?.reason).toContain("credentials are not configured");
-      expect(JSON.stringify(blocked.report)).not.toContain(SECRET);
+      expect(blocked.claims[0]?.outcome).toBe("blocked");
+      expect(blocked.claims[0]?.reason).toContain("credentials are not configured");
+      expect(JSON.stringify(blocked)).not.toContain(SECRET);
     } finally {
       await downTarget(paths, manifest, { name: up.state.name, all: false });
     }

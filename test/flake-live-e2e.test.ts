@@ -10,9 +10,8 @@ import {
   targetPaths,
 } from "../src/state.ts";
 import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
-import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
-import { runReferee } from "../src/verifier/referee.ts";
+import { runCheckLane } from "../src/verifier/scenario-runner.ts";
 import {
   createRegressionScenario,
   type RegressionScenario,
@@ -148,24 +147,20 @@ function profile() {
 }
 
 async function evaluate(
-  sessionId: string,
+  runId: string,
   instanceName: string,
   regressions: readonly RegressionScenario[],
-): Promise<Awaited<ReturnType<typeof runReferee>>> {
-  return runReferee({
-    sessionId,
-    artifactsDir: join(fixtureRoot, `artifacts-${sessionId}`),
-    mode: "verified",
-    target: { root: fixtureRoot, instance: instanceName },
+): Promise<Awaited<ReturnType<typeof runCheckLane>>> {
+  return runCheckLane({
+    shellEnabled: true,
+    paths: loadPaths(fixtureRoot),
+    manifest: readManifest(targetPaths(fixtureRoot)),
+    instance: instanceName,
     profile: profile(),
-    scenario: [],
-    scenarioOverflow: false,
-    candidates: [],
-    legacyFindings: [],
-    detectors: emptyDetectors(),
-    budgetExhausted: false,
-    regressionScenarios: regressions,
-    signal: new AbortController().signal,
+    claims: profile().claims,
+    regressions,
+    artifactsDir: join(fixtureRoot, `artifacts-${runId}`),
+    timeoutMs: 120_000,
   });
 }
 
@@ -201,32 +196,28 @@ describe("INV-FLAKE-1 live regression classification e2e", () => {
         [flaky, fixed],
       );
       const byId = new Map(
-        quarantinedRun.report.candidates.map((candidate) => [candidate.candidateId, candidate]),
+        quarantinedRun.regressions.map((item) => [item.regressionId, item]),
       );
       const flakyOutcome = byId.get(flaky.id);
-      expect(flakyOutcome?.outcome).toBe("unverified");
+      expect(flakyOutcome?.outcome).toBe("inconclusive");
       expect(flakyOutcome?.attempts).toBe(2);
       expect(flakyOutcome?.reproduced).toBe(1);
-      expect(flakyOutcome?.deterministic).toBe(false);
       const fixedOutcome = byId.get(fixed.id);
       expect(fixedOutcome?.outcome).toBe("passed");
       expect(fixedOutcome?.attempts).toBe(2);
       expect(fixedOutcome?.reproduced).toBe(0);
-      expect(fixedOutcome?.deterministic).toBe(true);
-      expect(quarantinedRun.report.confirmedFindings).toBe(0);
       expect(quarantinedRun.verdict).toBe("inconclusive");
       const confirmedRun = await evaluate(
         "s-flake-12345679",
         up.state.name,
         [fixed, bug],
       );
-      const bugOutcome = confirmedRun.report.candidates.find(
-        (candidate) => candidate.candidateId === bug.id,
+      const bugOutcome = confirmedRun.regressions.find(
+        (item) => item.regressionId === bug.id,
       );
-      expect(bugOutcome?.outcome).toBe("confirmed");
+      expect(bugOutcome?.outcome).toBe("failed");
       expect(bugOutcome?.attempts).toBe(2);
       expect(bugOutcome?.reproduced).toBe(2);
-      expect(bugOutcome?.deterministic).toBe(true);
       expect(confirmedRun.verdict).toBe("failed");
     } finally {
       await downTarget(paths, manifest, { name: up.state.name, all: false });

@@ -8,17 +8,19 @@ import type {
   EvalVariantResult,
 } from "../types.ts";
 import {
+  armsCheck,
   armsList,
-  artifactManifestProblems,
-  artifactRefProblems,
+  artifactsCheck,
   asEvalSession,
-  claimResults,
-  isEvalRecord,
+  discoveryVerdictPassed,
+  findingsCheck,
+  isRecord,
   noAssistanceCheck,
-  refereeCheck,
-  verdictChecks,
-  type EvalSessionShape as SessionShape,
-} from "./checks.ts";
+  sessionTotals,
+  statusChecks,
+  timeBudgetFor,
+  type EvalSession,
+} from "../session.ts";
 import type { RealCase } from "./cases.ts";
 import {
   materializeRealCase,
@@ -31,7 +33,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-async function sessionDetail(server: EvalServer, id: string): Promise<SessionShape> {
+async function sessionDetail(server: EvalServer, id: string): Promise<EvalSession> {
   const response = await evalApi(server, "GET", `/api/sessions/${encodeURIComponent(id)}`);
   if (response.status !== 200) {
     throw new Error(`real session detail ${id} returned ${response.status}`);
@@ -43,12 +45,12 @@ async function waitForTerminal(
   server: EvalServer,
   ids: readonly string[],
   timeoutMs: number,
-): Promise<SessionShape[]> {
+): Promise<EvalSession[]> {
   assert(ids.length >= 1, "real wait needs session ids");
-  const terminal = new Set(["completed", "failed", "stopped"]);
+  const terminal = new Set(["completed", "completed_deadline", "failed", "stopped"]);
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const sessions: SessionShape[] = [];
+    const sessions: EvalSession[] = [];
     for (const id of ids) {
       sessions.push(await sessionDetail(server, id));
     }
@@ -62,6 +64,13 @@ async function waitForTerminal(
   }
 }
 
+function timeoutFor(item: RealCase): number {
+  const timeoutMs = item.timeoutMs ?? (item.repo === "linkding" ? 420_000 : 600_000);
+  assert(timeoutMs > 0, "a real eval timeout must be positive");
+  assert(timeoutMs <= 3_600_000, "a real eval timeout must stay bounded");
+  return timeoutMs;
+}
+
 function sessionRequest(
   item: RealCase,
   targetId: string,
@@ -70,8 +79,7 @@ function sessionRequest(
   const request: Record<string, unknown> = {
     targetId,
     instruction: realInstruction(),
-    directions: 1,
-    maxSteps: item.maxSteps ?? (item.repo === "linkding" ? 20 : 16),
+    timeBudgetMs: timeBudgetFor(timeoutFor(item)),
     recording: "fast",
     verification: {
       kind: "bootstrap",
@@ -80,33 +88,12 @@ function sessionRequest(
     },
   };
   assert(request["targetId"] === targetId, "real request binds target");
-  assert(Number(request["maxSteps"]) >= 1, "real request maxSteps positive");
+  assert(Number(request["timeBudgetMs"]) > 0, "real request needs a time budget");
   return request;
 }
 
 function expectedVerdict(variant: EvalVariant): "inconclusive" | "failed" {
   return variant === "clean" ? "inconclusive" : "failed";
-}
-
-async function artifactCheck(server: EvalServer, session: SessionShape): Promise<EvalCheck> {
-  const problems = artifactRefProblems(session);
-  const response = await evalApi(server, "GET", `/api/sessions/${session.id}/artifacts`);
-  if (response.status !== 200) {
-    problems.push(`manifest-status:${response.status}`);
-  } else {
-    const entries = response.body["artifacts"];
-    const paths = Array.isArray(entries)
-      ? entries
-          .filter((entry): entry is Record<string, unknown> => isEvalRecord(entry))
-          .map((entry) => String(entry["path"]))
-      : null;
-    problems.push(...artifactManifestProblems(paths));
-  }
-  return {
-    name: `artifacts:${session.id}`,
-    passed: problems.length === 0,
-    detail: problems.length === 0 ? "artifacts present" : problems.join(", "),
-  };
 }
 
 async function cleanupCheck(server: EvalServer, targetId: string): Promise<EvalCheck> {
@@ -152,7 +139,7 @@ interface RealState {
   targetId: string | null;
   repoRoot: string;
   ids: string[];
-  sessions: SessionShape[];
+  sessions: EvalSession[];
   checks: EvalCheck[];
   error: string | null;
 }
@@ -173,7 +160,7 @@ async function executeRealVariant(
       description: realTargetDescription(item),
       repoRoot: state.repoRoot,
     });
-    if (target.status !== 201 || !isEvalRecord(target.body["target"])) {
+    if (target.status !== 201 || !isRecord(target.body["target"])) {
       throw new Error(`real target create failed: ${target.status}`);
     }
     state.targetId = String(target.body["target"]["id"] ?? "");
@@ -188,13 +175,18 @@ async function executeRealVariant(
       throw new Error(`real session start failed: ${started.status}`);
     }
     state.ids = (started.body["sessions"] as unknown[]).map((raw) => asEvalSession(raw).id);
-    const timeout = item.timeoutMs ?? (item.repo === "linkding" ? 420_000 : 600_000);
-    state.sessions = await waitForTerminal(server, state.ids, timeout);
-    state.checks.push(...verdictChecks(variant, state.sessions, arms));
-    state.checks.push(noAssistanceCheck(state.sessions));
-    state.checks.push(refereeCheck(variant, state.sessions));
-    for (const session of state.sessions) {
-      state.checks.push(await artifactCheck(server, session));
+    state.sessions = await waitForTerminal(server, state.ids, timeoutFor(item));
+    state.checks.push(
+      ...statusChecks(
+        state.sessions, expectedVerdict(variant), discoveryVerdictPassed(variant, state.sessions),
+      ),
+      armsCheck(arms, state.sessions),
+      noAssistanceCheck(state.sessions),
+      findingsCheck(variant, state.sessions, true),
+    );
+    for (const { id } of state.sessions) {
+      const response = await evalApi(server, "GET", `/api/sessions/${id}/artifacts`);
+      state.checks.push(artifactsCheck(id, response));
     }
     if (state.targetId !== null) {
       state.checks.push(await cleanupCheck(server, state.targetId));
@@ -205,47 +197,6 @@ async function executeRealVariant(
     if (state.ids.length > 0) await stopSessions(server, state.ids);
     if (state.targetId !== null) state.checks.push(await cleanupCheck(server, state.targetId));
   }
-}
-
-interface RealTotals {
-  readonly tokens: number;
-  readonly costUsd: number | null;
-  readonly confirmed: number;
-  readonly quarantined: number;
-  readonly observed: string;
-}
-
-function realSessionTotals(sessions: readonly SessionShape[]): RealTotals {
-  assert(sessions.length <= 16, "real session totals must stay bounded");
-  const tokens = sessions.reduce(
-    (sum, session) => sum + (session.usage?.totalTokens ?? 0),
-    0,
-  );
-  const costValues = sessions
-    .map((session) => session.usage?.costUsd)
-    .filter((cost): cost is number => typeof cost === "number");
-  const costUsd = costValues.length === sessions.length && costValues.length > 0
-    ? costValues.reduce((sum, cost) => sum + cost, 0)
-    : null;
-  const observed = sessions.length === 0
-    ? "none"
-    : [...new Set(sessions.map((session) => session.verdict))].join(",");
-  const totals: RealTotals = {
-    tokens,
-    costUsd,
-    confirmed: sessions.reduce(
-      (sum, session) => sum + (session.referee?.confirmedFindings ?? 0),
-      0,
-    ),
-    quarantined: sessions.reduce(
-      (sum, session) => sum + (session.referee?.quarantinedFindings ?? 0),
-      0,
-    ),
-    observed,
-  };
-  assert(totals.observed.length > 0, "real observed verdict must not be empty");
-  assert(totals.tokens >= 0 && totals.confirmed >= 0, "real totals bounded");
-  return totals;
 }
 
 export async function runRealVariant(
@@ -272,7 +223,7 @@ export async function runRealVariant(
       rmSync(state.repoRoot, { recursive: true, force: true });
     }
   }
-  const totals = realSessionTotals(state.sessions);
+  const totals = sessionTotals(state.sessions);
   const passed = state.error === null && state.checks.length > 0 &&
     state.checks.every((check) => check.passed);
   assert(totals.observed.length > 0, "real observed verdict must not be empty");
@@ -290,9 +241,9 @@ export async function runRealVariant(
     passed,
     checks: state.checks,
     sessions: state.ids,
-    claims: claimResults(state.sessions),
+    claims: state.sessions.flatMap((session) => session.claims),
     confirmedFindings: totals.confirmed,
-    quarantinedFindings: totals.quarantined,
+    quarantinedFindings: totals.unverified,
     durationMs: Date.now() - started,
     tokens: totals.tokens,
     costUsd: totals.costUsd,

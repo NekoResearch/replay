@@ -1,0 +1,410 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { APICallError } from "ai";
+import { createNotebook, type Notebook } from "../src/qa/notebook.ts";
+import { Mission, missionSchedule, type MissionOptions } from "../src/qa/mission.ts";
+import { SecretMask } from "../src/qa/secrets.ts";
+import { UsageMeter } from "../src/qa/usage.ts";
+import { acquireBrowser } from "../src/server/browser-pool.ts";
+import { closeSharedBrowsers } from "../src/server/browser.ts";
+import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
+
+const suite = describe.concurrent ?? describe;
+
+const PAGE = `<!doctype html><title>Items</title>
+<label>Name <input id=name></label>
+<label>Password <input id=secret type=password></label>
+<label>Old password <input type=password readonly></label>
+<button id=add>Add item</button>
+<p id=total>Total 0</p><ul id=list></ul>
+<script>
+  let count = 0;
+  document.querySelector("#add").onclick = () => {
+    const item = document.createElement("li");
+    item.textContent = document.querySelector("#name").value || "untitled";
+    document.querySelector("#list").append(item);
+    count = Math.min(count + 1, 1);
+    document.querySelector("#total").textContent = "Total " + count;
+  };
+</script>`;
+
+const directories: string[] = [];
+
+const servers: ReturnType<typeof Bun.serve>[] = [];
+
+function startApp(host: string) {
+  const app = { url: "", healthy: true };
+  const server = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      if (!app.healthy) return new Response("down", { status: 503 });
+      const headers = new Headers({ "content-type": "text/html" });
+      if (new URL(request.url).pathname === "/login") headers.set("set-cookie", "session=survey");
+      const who = request.headers.get("cookie") ?? "nobody";
+      return new Response(`${PAGE}<p>Signed in as ${who}</p>`, { headers });
+    },
+  });
+  servers.push(server);
+  app.url = `http://${host}:${server.port}/`;
+  return app;
+}
+
+afterAll(async () => {
+  await closeSharedBrowsers();
+  await Promise.all(servers.map((server) => server.stop(true)));
+  for (const directory of directories) rmSync(directory, { recursive: true, force: true });
+});
+
+const call = (tool: string, input: Record<string, unknown> = {}): ScriptedCall => ({ tool, input });
+const draft = (mission: string) => ({
+  area: "Items", mission, scenarios: ["Add two items, expect total 2"], risks: [],
+  startPath: "/", modifies: [],
+});
+const claim = {
+  title: "Total stays at 1", severity: "major", expected: "Total 2", actual: "Total 1",
+  steps: ["Click Add item twice"], startPath: "/",
+};
+const intent = { explanation: "It may be a cap", test: "Added a third item", holds: false };
+const survey = (...missions: string[]): ScriptedCall[] => [
+  call("add_charters", { charters: missions.map(draft) }),
+  call("finish_survey", { surfaces: "One page with items." }),
+];
+const finish = [call("finish_charter", { outcome: "Checked." })];
+
+const addTwice = (text: string): ScriptedCall[] => {
+  const ref = refOf(text, 'button \\\\?"Add item\\\\?"');
+  return [call("click", { ref }), call("click", { ref })];
+};
+
+interface Observed {
+  readonly events: { readonly type: string; readonly data: Record<string, unknown> }[];
+  readonly states: Notebook[];
+}
+
+function setup(script: Script, extra: Partial<MissionOptions> = {}, host = "127.0.0.1") {
+  const artifactsDir = mkdtempSync(join(tmpdir(), "replay-mission-"));
+  directories.push(artifactsDir);
+  const app = startApp(host);
+  const observed: Observed = { events: [], states: [] };
+  const usage = new UsageMeter(null, { tokens: 10_000_000, costUsd: 10 });
+  const model = scriptedModel(script);
+  const mission = new Mission({
+    brief: {
+      instruction: "Test the items page", targetUrl: app.url,
+      arm: "black-box", source: null,
+    },
+    state: { notebook: createNotebook(), login: null, secrets: [] },
+    session: { model, usage, acceptsImages: true },
+    artifactsDir, parallel: 3, schedule: missionSchedule(600_000, Date.now() + 600_000),
+    signal: AbortSignal.timeout(60_000), recording: "fast", engine: "chromium", faults: [],
+    shell: null, beforeTurn: async () => undefined, retryDelayMs: 1,
+    onState: (state) => observed.states.push(state.notebook),
+    onEvent: (type, data) => observed.events.push({ type, data }),
+    ...extra,
+  });
+  return { mission, observed, model, artifactsDir, app };
+}
+
+const happyPath: Script = ({ role, text, turn }) => {
+  if (role === "surveyor") {
+    return turn === 0 ? [call("navigate", { url: "/login" })] : survey("Totals", "Names");
+  }
+  if (role === "investigator") {
+    if (!text.includes("YOUR CHARTER C1")) return finish;
+    if (turn === 0) return addTwice(text);
+    return turn === 1 ? [call("file_suspicion", claim)] : finish;
+  }
+  if (role === "reproducer") {
+    if (turn === 0) return addTwice(text);
+    return [call("submit_verdict", {
+      outcome: "confirmed", reason: "Two items, total 1", steps: ["Click Add item twice"],
+      check: { kind: "text_present", text: "Total 1" }, intent,
+    })];
+  }
+  if (role === "planner") {
+    const again = text.includes("C3");
+    const more = again ? [] : [call("add_charters", { charters: [draft("Long names")] })];
+    return [...more, call("finish_planning", { reason: "Covered" })];
+  }
+  return [];
+};
+
+test("a secret is hidden in every written form, short ones only as whole words", () => {
+  const mask = new SecretMask(["p@ss \"wörd\"", "42"]);
+  const secret = "p@ss \"wörd\"";
+  const form = new URLSearchParams({ v: secret }).toString();
+  const shown = [
+    secret, form, form.toLowerCase(), encodeURIComponent(secret), encodeURI(secret),
+    JSON.stringify({ secret }),
+  ].map((text) => mask.hide(text)).join(" ");
+  expect(shown).not.toMatch(/ss|rd/);
+  expect(mask.hide("pin 42, total 1420")).toBe("pin ***, total 1420");
+  expect(mask.isIn([{ args: { url: `/?${form}` } }])).toBe(true);
+  expect(mask.isIn([{ args: { url: "/" } }])).toBe(false);
+  const plain = new SecretMask(["test", "it's!42"]);
+  expect(plain.hide("the latest test")).toBe("the latest ***");
+  expect(plain.hide("/?p=it%27s%2142")).toBe("/?p=***");
+  expect(plain.hide("a%20test%20b \\ntest\\n")).toBe("a%20***%20b \\n***\\n");
+  expect(new SecretMask(["hunter"]).hide("myhunter, hunter1")).toBe("my***, ***1");
+});
+
+suite("mission", () => {
+  test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
+    const { mission, observed, model, artifactsDir } = setup(happyPath);
+    const { end, state } = await mission.run();
+    expect(end).toBe("completed");
+    expect(state.notebook.charters.map((item) => [item.origin, item.status])).toEqual([
+      ["survey", "done"], ["survey", "done"], ["replan", "done"],
+    ]);
+    const reproduction = state.notebook.suspicions[0]?.reproduction;
+    expect(reproduction?.outcome).toBe("confirmed");
+    expect(reproduction?.oracle).toEqual({ kind: "text_present", text: "Total 1" });
+    const add = { targetRole: "button", targetLabel: "Add item", targetIndex: 0 };
+    expect(reproduction?.scenario.map((step) => step.args)).toEqual([{ url: "/" }, add, add]);
+    for (const file of reproduction?.evidence ?? []) {
+      expect(existsSync(join(artifactsDir, file))).toBe(true);
+    }
+    const prompts = model.doGenerateCalls.map((options) => JSON.stringify(options.prompt));
+    const promptOf = (role: string) => prompts.find((prompt) => prompt.includes(role)) ?? "";
+    expect(promptOf("You are an investigator")).toContain("Signed in as session=survey");
+    expect(promptOf("You are the reproducer")).toContain("Signed in as nobody");
+    expect(promptOf("You are the reproducer")).not.toContain("YOUR CHARTER");
+    expect(observed.events.filter((event) => event.type === "recording").length).toBe(5);
+  }, 60_000);
+
+  test("runs investigators in parallel", async () => {
+    let running = 0;
+    let most = 0;
+    const { mission } = setup(async ({ role }) => {
+      if (role === "surveyor") return survey("One", "Two", "Three");
+      if (role !== "investigator") return [call("finish_planning", { reason: "Done" })];
+      running += 1;
+      most = Math.max(most, running);
+      await Bun.sleep(1_500);
+      running -= 1;
+      return finish;
+    });
+    await mission.run();
+    expect(most).toBe(3);
+  }, 60_000);
+
+  test("a verdict must test whether the behaviour is by design", async () => {
+    const answers = [
+      { outcome: "confirmed", intent: null },
+      { outcome: "not_a_bug", intent },
+      { outcome: "confirmed", intent: { ...intent, holds: true } },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true } },
+    ];
+    const replies: string[] = [];
+    const { mission } = setup((turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      replies.push(turn.text);
+      const answer = answers[turn.turn] ?? answers[3];
+      return [call("submit_verdict", { reason: "seen", steps: [], check: null, ...answer })];
+    });
+    const { state } = await mission.run();
+    expect(replies.length).toBe(4);
+    expect(replies[1]).toContain("test in the application whether this is by design");
+    expect(replies[2]).toContain("nothing in the application shows that this is by design");
+    expect(replies[3]).toContain("by design means not_a_bug");
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "not_a_bug",
+      reason: "seen\nCould it be by design? It may be a cap\nTested: Added a third item",
+    });
+  }, 60_000);
+
+  test("drops a check that is not true on the final page", async () => {
+    const { mission } = setup((turn) =>
+      turn.role === "reproducer" && turn.turn > 0
+      ? [call("submit_verdict", {
+        outcome: "confirmed", reason: "seen", steps: [], intent,
+        check: { kind: "text_present", text: "?" },
+      })]
+      : happyPath(turn));
+    const { state } = await mission.run();
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "confirmed", oracle: null, scenario: [],
+    });
+  }, 60_000);
+
+  test("never emits or saves a typed secret", async () => {
+    const { mission, observed } = setup((turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      if (turn.turn > 0) return happyPath({ ...turn, turn: turn.turn - 1 });
+      const ref = refOf(turn.text, "Password");
+      const long = `hunter2${"x".repeat(600)}`;
+      const locked = refOf(turn.text, "Old password");
+      return [
+        call("type", { ref: locked, text: long }), call("type", { ref, text: long }),
+         call("type", { ref, text: "hunter2" }),
+        call("navigate", { url: "/?next=hunter2" }),
+      ];
+    });
+    const { state } = await mission.run();
+    expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
+      outcome: "confirmed", scenario: [], oracle: null,
+    });
+    expect(observed.events.some((event) => event.data["action"] === "type")).toBe(true);
+    expect(JSON.stringify(observed.events)).not.toContain("hunter2");
+  }, 60_000);
+
+  test("a secret typed by one tester is hidden everywhere, also after a restart", async () => {
+    const { mission, observed } = setup((turn) => {
+      if (turn.role === "investigator" && turn.text.includes("YOUR CHARTER C1")) {
+        if (turn.turn === 0) {
+          return [call("type", { ref: refOf(turn.text, "Password"), text: "p@ss word" })];
+        }
+        if (turn.turn === 1) {
+          return [call("file_suspicion", { ...claim, title: "Login fails for p@ss word" })];
+        }
+      }
+      return happyPath(turn);
+    });
+    const { state } = await mission.run();
+    expect(state.secrets).toEqual(["p@ss word"]);
+    expect(JSON.stringify(observed.events)).not.toContain("p@ss");
+    const shown = new SecretMask(state.secrets).hideNotebook(state.notebook);
+    expect(shown.suspicions[0]?.title).toBe("Login fails for ***");
+    expect(shown.suspicions[0]?.severity).toBe("major");
+  }, 60_000);
+
+  test("a crashed browser interrupts the charter, which then runs again", async () => {
+    let crashes = 0;
+    const { mission, observed, app } = setup(async (turn) => {
+      if (turn.role === "surveyor") return survey("One");
+      if (turn.role !== "investigator") return [call("finish_planning", { reason: "Done" })];
+      if (crashes > 0) return finish;
+      crashes += 1;
+      const contexts = (await acquireBrowser("chromium")).contexts();
+      await Promise.all(contexts.filter((context) =>
+        context.pages().some((page) => page.url().startsWith(app.url)))
+        .map((context) => context.close()));
+      return [call("navigate", { url: "/" })];
+    }, { parallel: 1 }, "localhost");
+    const { state, end } = await mission.run();
+    expect(end).toBe("completed");
+    expect(observed.events.filter((event) => event.data["state"] === "failed").length).toBe(1);
+    expect(state.notebook.charters[0]?.status).toBe("done");
+  }, 60_000);
+
+  test("a regression replays from the page where the claim starts", async () => {
+    const { mission } = setup(async (turn) => (await happyPath(turn)).map((step) =>
+      step.tool === "file_suspicion" ? call(step.tool, { ...claim, startPath: "/items?tab=2" })
+        : step));
+    const { state } = await mission.run();
+    const scenario = state.notebook.suspicions[0]?.reproduction?.scenario;
+    expect(scenario?.[0]).toMatchObject({ action: "navigate", args: { url: "/items?tab=2" } });
+  }, 60_000);
+
+  test("planning is tried again after the planner fails", async () => {
+    let plans = 0;
+    const { mission } = setup((turn) => {
+      if (turn.role !== "planner") return happyPath(turn);
+      plans += 1;
+      if (plans <= 3) throw new APICallError({
+        message: "bad request", statusCode: 400, url: "http://model", requestBodyValues: {},
+      });
+      return happyPath(turn);
+    });
+    const { state } = await mission.run();
+    expect(state.notebook.charters.some((item) => item.origin === "replan")).toBe(true);
+  }, 60_000);
+
+  test("odd groupings of findings cannot fail a finished session", async () => {
+    const { mission } = setup((turn) => {
+      if (turn.role === "investigator" && turn.text.includes("YOUR CHARTER C1")) {
+        return turn.turn === 0 ? [
+          call("file_suspicion", claim), call("file_suspicion", { ...claim, title: "Name lost" }),
+        ] : finish;
+      }
+      if (turn.role !== "editor") {
+        return turn.role === "reproducer" ? [call("submit_verdict", {
+          outcome: "confirmed", reason: "seen", steps: ["Look"], check: null,
+        })] : happyPath(turn);
+      }
+      const pair = ["S1", "S2"];
+      return [call("submit_groups", { groups: [["S1"], ["S9"], pair, pair, pair] })];
+    });
+    const { end, groups, state } = await mission.run();
+    expect(end).toBe("completed");
+    expect(state.notebook.suspicions.length).toBe(2);
+    expect(groups.length).toBeLessThanOrEqual(2);
+  }, 60_000);
+
+  test("asks the surveyor again, then reports a failed survey", async () => {
+    const { mission, observed } = setup(() => []);
+    const { end, detail } = await mission.run();
+    expect(end).toBe("survey_failed");
+    expect(detail).toContain("no charters");
+    expect(observed.events.filter((event) =>
+      event.type === "job" && event.data["state"] === "failed").length).toBe(2);
+  }, 60_000);
+
+  test("a quota failure stops every job and keeps the notebook", async () => {
+    const { mission, model } = setup((turn) => {
+      if (turn.role === "surveyor") return happyPath(turn);
+      throw new APICallError({
+        message: "Insufficient balance", statusCode: 402, url: "http://model",
+        requestBodyValues: {},
+      });
+    });
+    const { end, detail, state } = await mission.run();
+    expect([end, detail]).toEqual(["provider", "Insufficient balance"]);
+    expect(state.notebook.charters.every((item) => item.status === "queued")).toBe(true);
+    expect(model.doGenerateCalls.length).toBeLessThanOrEqual(5);
+  }, 60_000);
+
+  test("stops as blocked when the target stays down", async () => {
+    const { mission, app } = setup((turn) => {
+      if (turn.role === "surveyor" && turn.turn > 0) return survey("One", "Two", "Three");
+      if (turn.role === "surveyor") return happyPath(turn);
+      app.healthy = false;
+      throw new Error("model lost the page");
+    }, { parallel: 1 });
+    expect((await mission.run()).end).toBe("target_unavailable");
+  }, 60_000);
+
+  test("the deadline ends hanging jobs and leaves open claims for the report", async () => {
+    const { mission } = setup(async (turn) => {
+      if (turn.role !== "reproducer") return happyPath(turn);
+      const signal = turn.options.abortSignal;
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason as Error)));
+    }, {
+      parallel: 2,
+      schedule: {
+        surveyMs: 5_000, charterStopAtMs: Date.now() + 20_000,
+        finalizeAtMs: Date.now() + 21_000, deadlineAtMs: Date.now() + 22_000,
+      },
+    });
+    const { end, state } = await mission.run();
+    expect(end).toBe("deadline");
+    expect(state.notebook.suspicions[0]?.reproduction).toBeNull();
+  }, 60_000);
+
+  test("continues from a saved notebook without another survey", async () => {
+    const first = setup(happyPath);
+    const { state } = await first.mission.run();
+    const charters = state.notebook.charters.map((item) =>
+      item.id === "C2" ? { ...item, status: "queued" as const } : item);
+    const roles = new Set<string>();
+    const second = setup((turn) => {
+      roles.add(turn.role);
+      return happyPath(turn);
+    }, { state: { ...state, notebook: { ...state.notebook, charters, replans: 8 } } });
+    expect((await second.mission.run()).end).toBe("completed");
+    expect([...roles]).toEqual(["investigator"]);
+  }, 60_000);
+
+  test("the schedule leaves time to reproduce and to finish", () => {
+    const half = missionSchedule(1_800_000, 1_800_000);
+    expect(half).toEqual({
+      surveyMs: 270_000, charterStopAtMs: 1_530_000, finalizeAtMs: 1_746_000,
+      deadlineAtMs: 1_800_000,
+    });
+    const short = missionSchedule(120_000, 120_000);
+    expect(short).toMatchObject({ charterStopAtMs: 60_000, finalizeAtMs: 110_000 });
+  });
+});

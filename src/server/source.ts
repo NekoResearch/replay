@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   readFileSync,
@@ -32,17 +33,20 @@ const MAX_ERROR_DETAIL_CHARS = 300;
 const MAX_BRANCH_CHARS = 200;
 const MAX_REVISION_CHARS = 64;
 const MAX_REPO_ROOT_CHARS = 500;
-const MAX_CHANGED_FILES = 30;
-const MAX_DIFF_CHARS = 12_000;
+const MAX_CHANGED_FILES = 60;
+const MAX_DIFF_CHARS = 40_000;
 const MAX_DIFF_STAT_CHARS = 2_000;
 const MAX_PATH_CHARS = 400;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_SOURCE_FILE_BYTES = 512_000;
-const MAX_SOURCE_LINES = 240;
+const MAX_SOURCE_LINES = 400;
 const MAX_SOURCE_OFFSET = 100_000;
 const MAX_SOURCE_LINE_CHARS = 500;
-const MAX_SOURCE_CONTENT_CHARS = 12_000;
-const BASE_BRANCHES = ["master", "main"] as const;
+const MAX_SOURCE_CONTENT_CHARS = 24_000;
+const SEARCH_TIMEOUT_MS = 10_000;
+const SEARCH_MATCHES_MAX = 60;
+const SEARCH_LINE_CHARS_MAX = 240;
+const BASE_BRANCHES = ["main", "master"] as const;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 function truncateText(value: string, limit: number): string {
@@ -98,21 +102,14 @@ function resolveDirectory(rawRoot: string): string {
   return realRoot;
 }
 
-async function runGit(root: string, args: readonly string[]) {
+async function runGit(root: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS) {
   assert(root.length > 0, "git needs a repository root");
   assert(args.length > 0 && args.length <= GIT_ARGS_LIMIT, "git args must stay bounded");
-  return runCapture(
-    ["git", "-C", root, "-c", "core.quotepath=false", ...args],
-    {
-      cwd: root,
-      env: {
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_PAGER: "cat",
-        GIT_TERMINAL_PROMPT: "0",
-      },
-      timeoutMs: GIT_TIMEOUT_MS,
-    },
-  );
+  return runCapture(["git", "-C", root, "-c", "core.quotepath=false", ...args], {
+    cwd: root,
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_PAGER: "cat", GIT_TERMINAL_PROMPT: "0" },
+    timeoutMs,
+  });
 }
 
 async function gitOutput(
@@ -180,30 +177,16 @@ async function readBranch(root: string, revision: string): Promise<string> {
 
 async function detectBaseBranch(root: string): Promise<string | null> {
   assert(root.length > 0, "base branch lookup needs a repository root");
-  assert(BASE_BRANCHES.length > 0, "base branch candidates must exist");
+  const remote = await gitOptional(
+    root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+  );
+  if (remote !== null) return firstLine(remote, "base branch", MAX_BRANCH_CHARS);
   for (const name of BASE_BRANCHES) {
-    const found = await gitOptional(root, [
-      "show-ref",
-      "--verify",
-      "--quiet",
-      `refs/heads/${name}`,
-    ]);
-    if (found !== null) {
-      return name;
-    }
+    const ref = `refs/heads/${name}`;
+    if (await gitOptional(root, ["show-ref", "--verify", "--quiet", ref]) !== null) return name;
   }
-  const remote = await gitOptional(root, [
-    "symbolic-ref",
-    "--quiet",
-    "--short",
-    "refs/remotes/origin/HEAD",
-  ]);
-  if (remote === null) {
-    return null;
-  }
-  const name = firstLine(remote, "base branch", MAX_BRANCH_CHARS);
-  assert(name.length > 0, "detected base branch must not be empty");
-  return name;
+  assert(BASE_BRANCHES.length > 0, "base branch candidates must exist");
+  return null;
 }
 
 function parseChangedFiles(raw: string): { files: string[]; truncated: boolean } {
@@ -229,15 +212,20 @@ function parseChangedFiles(raw: string): { files: string[]; truncated: boolean }
   return { files, truncated };
 }
 
-async function readRange(root: string, baseBranch: string | null): Promise<string> {
+async function readRange(
+  root: string,
+  baseBranch: string | null,
+  dirty: boolean,
+): Promise<string> {
   assert(root.length > 0, "diff range lookup needs a repository root");
-  if (baseBranch === null) {
-    return "HEAD";
-  }
-  const raw = await gitOutput(root, ["merge-base", baseBranch, "HEAD"], "merge base");
+  const base = baseBranch ?? "HEAD";
+  const raw = await gitOutput(root, ["merge-base", base, "HEAD"], "merge base");
   const mergeBase = firstLine(raw, "merge base", MAX_REVISION_CHARS);
-  assert(mergeBase.length > 0, "merge base must not be empty");
-  return mergeBase;
+  const head = firstLine(await gitOutput(root, ["rev-parse", "HEAD"], "head"), "head", 64);
+  assert(mergeBase.length > 0 && head.length > 0, "diff range needs revisions");
+  if (mergeBase !== head || dirty) return mergeBase;
+  const parent = await gitOptional(root, ["rev-parse", "--verify", "--quiet", "HEAD~1"]);
+  return parent === null ? head : firstLine(parent, "parent", MAX_REVISION_CHARS);
 }
 
 function cleanGitDiff(raw: string): string {
@@ -250,7 +238,10 @@ function cleanGitDiff(raw: string): string {
   return truncateText(trimmed, MAX_DIFF_CHARS);
 }
 
-export async function collectSourceContext(rawRepoRoot: string): Promise<SourceContext> {
+export async function collectSourceContext(
+  rawRepoRoot: string,
+  requestedBase: string | null = null,
+): Promise<SourceContext> {
   assert(rawRepoRoot.length > 0, "source context needs a repository root");
   const root = resolveDirectory(rawRepoRoot);
   await verifyWorktreeRoot(root);
@@ -260,13 +251,11 @@ export async function collectSourceContext(rawRepoRoot: string): Promise<SourceC
     MAX_REVISION_CHARS,
   );
   const branch = await readBranch(root, revision);
-  const baseBranch = await detectBaseBranch(root);
-  const range = await readRange(root, baseBranch);
+  const baseBranch = requestedBase ?? await detectBaseBranch(root);
   const status = await gitOutput(
-    root,
-    ["status", "--porcelain", "--untracked-files=no"],
-    "status",
+    root, ["status", "--porcelain", "--untracked-files=no"], "status",
   );
+  const range = await readRange(root, baseBranch, status.trim().length > 0);
   const changedRaw = await gitOutput(root, ["diff", "--name-status", range], "changed files");
   const parsed = parseChangedFiles(changedRaw);
   const statRaw = await gitOutput(root, ["diff", "--stat", "--no-color", range], "diff stat");
@@ -314,13 +303,23 @@ function sourceSegments(rawPath: string): string[] {
     if (segment.length === 0 || segment === "." || segment === "..") {
       throw new SourceContextError("source path must not contain empty or dot segments");
     }
-    if (segment === ".git") {
+    if (segment.toLowerCase() === ".git") {
       throw new SourceContextError("source path must not access .git");
     }
   }
   assert(segments.length > 0, "source path must have segments");
   assert(segments.every((segment) => segment.length > 0), "source segments must be non-empty");
   return segments;
+}
+
+function isTracked(root: string, relative: string): boolean {
+  assert(root.length > 0, "a tracked file needs a repository");
+  assert(relative.length > 0 && !relative.startsWith("/"), "a tracked file needs a relative path");
+  const args = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative];
+  const found = spawnSync("git", ["-C", root, ...args], {
+    timeout: GIT_TIMEOUT_MS, stdio: "ignore",
+  });
+  return found.status === 0;
 }
 
 function resolveSourceFile(context: SourceContext, rawPath: string): {
@@ -345,6 +344,9 @@ function resolveSourceFile(context: SourceContext, rawPath: string): {
   }
   if (!realFile.startsWith(root + sep)) {
     throw new SourceContextError("source symlink must stay inside the repository root");
+  }
+  if (!isTracked(root, realFile.slice(root.length + 1))) {
+    throw new SourceContextError(`source file is not tracked by Git: ${segments.join("/")}`);
   }
   if (!statSync(realFile).isFile()) {
     throw new SourceContextError(`source path is not a file: ${segments.join("/")}`);
@@ -412,43 +414,29 @@ export function readSourceFile(
   };
 }
 
-export async function listSourceFiles(
-  source: SourceContext,
-  limit = 400,
-): Promise<string[]> {
-  assert(source.repoRoot.length > 0, "source file list needs a repository root");
-  assert(Number.isInteger(limit) && limit >= 1 && limit <= 2_000, "source file list bounded");
-  const files: string[] = [];
-  try {
-    const raw = await gitOptional(source.repoRoot, ["ls-files"]);
-    if (raw !== null) {
-      for (const line of raw.split(/\r?\n/)) {
-        const path = line.trim();
-        if (path.length === 0 || path.length > MAX_PATH_CHARS || CONTROL_CHARS.test(path)) {
-          continue;
-        }
-        const segments = path.split("/");
-        if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
-          continue;
-        }
-        files.push(path);
-        if (files.length >= limit) {
-          break;
-        }
-      }
-    }
-  } catch {
-    void source;
+export async function searchSource(
+  context: SourceContext,
+  pattern: string,
+  pathPrefix: string | null,
+): Promise<string> {
+  assert(context.repoRoot.length > 0, "source search needs a repository root");
+  if (pattern.trim().length === 0 || pattern.length > 200) {
+    throw new SourceContextError("search pattern must be 1 to 200 characters");
   }
-  for (const changed of source.changedFiles) {
-    if (files.length >= limit) {
-      break;
-    }
-    if (!files.includes(changed)) {
-      files.push(changed);
-    }
+  const scope = pathPrefix === null ? [] : [sourceSegments(pathPrefix).join("/")];
+  const result = await runGit(context.repoRoot, [
+    "grep", "-n", "-I", "-i", "-E", "--max-count=8", "-e", pattern, "--", ...scope,
+  ], SEARCH_TIMEOUT_MS);
+  if (result.timedOut) throw new SourceContextError("source search timed out");
+  if (result.code > 1) {
+    const reason = truncateText(result.stderr.trim(), 200);
+    throw new SourceContextError(`source search failed: ${reason}`);
   }
-  assert(files.length <= limit, "source file list must stay bounded");
-  assert(files.every((path) => path.length > 0), "source file list entries non-empty");
-  return files;
+  const lines = result.stdout.split("\n").filter((item) => item.length > 0);
+  if (lines.length === 0) return "No matches.";
+  const shown = lines.slice(0, SEARCH_MATCHES_MAX)
+    .map((item) => truncateText(item, SEARCH_LINE_CHARS_MAX));
+  assert(shown.length <= SEARCH_MATCHES_MAX, "source matches must stay bounded");
+  const more = lines.length > shown.length ? `\n(${lines.length - shown.length} more matches)` : "";
+  return `${shown.join("\n")}${more}`;
 }

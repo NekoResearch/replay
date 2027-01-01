@@ -10,7 +10,7 @@
   },
   "homepage": "https://github.com/NekoResearch/replay#readme",
   "engines": {
-    "bun": ">=1.1.0"
+    "bun": ">=1.5.0"
   },
   "bin": {
     "replay": "./bin/replay"
@@ -24,9 +24,7 @@
     "docs/README.md",
     "docs/architecture.md",
     "docs/technical-reference.md",
-    "docs/design/verifier-v2.md",
-    "docs/design/check-runner.md",
-    "docs/design/invariant-model.md",
+    "docs/design",
     "README.md",
     "LICENSE",
     "evals"
@@ -43,7 +41,6 @@
     "web:dev": "vite --config web/vite.config.ts",
     "build:web": "vite build --config web/vite.config.ts",
     "test": "bun test",
-    "verify:invariants": "bun test test/invariants.test.ts",
     "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p web/tsconfig.json",
     "evals": "bun run evals/cli.ts",
     "evals:check": "bun run evals/check.ts",
@@ -51,9 +48,7 @@
     "evals:real:persist": "bun run evals/real/persist.ts",
     "evals:real:compare": "bun run evals/real/compare.ts",
     "evals:self": "bun run evals/self/run.ts",
-    "evals:audit": "bun run evals/audit.ts",
-    "calibrate:invariants": "bun run evals/invariant-calibration.ts",
-    "calibrate:invariant-targets": "bun run evals/invariant-target-calibration.ts"
+    "evals:audit": "bun run evals/audit.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.128",

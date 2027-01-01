@@ -16,7 +16,6 @@ export interface RealCase {
   readonly difficulty: EvalDifficulty;
   readonly title: string;
   readonly patch: RealPatch;
-  readonly maxSteps?: number;
   readonly timeoutMs?: number;
 }
 

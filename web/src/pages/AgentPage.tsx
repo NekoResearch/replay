@@ -1,14 +1,5 @@
-import {
-  Bot,
-  CircleAlert,
-  Clock,
-  Folder,
-  Globe,
-  ListChecks,
-  Loader2,
-  Play,
-} from "lucide-react";
-import { useState } from "react";
+import { Folder, Loader2, Play } from "lucide-react";
+import { useState, type ReactNode } from "react";
 
 import {
   apiPost,
@@ -16,46 +7,37 @@ import {
   fetchModels,
   fetchSessions,
   fetchSettings,
-  previewPlan,
 } from "@/api";
 import { useCachedQuery } from "@/cache";
 import { useTargetsQuery } from "@/targets";
 import { ArmBadge } from "@/components/arm-badge";
 import { CompareGrid } from "@/components/CompareGrid";
-import { PlanPreviewCard } from "@/components/DirectionBoard";
 import { ModelPicker } from "@/components/ModelPicker";
 import { ResourceSwitcher } from "@/components/resource-switcher";
 import { SessionView } from "@/components/SessionView";
+import { Disclosure } from "@/components/session/disclosure";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { formatDate, formatDuration, truncate } from "@/format";
+import { formatDate, formatDuration, statusLabel, truncate } from "@/format";
 import type {
   Target,
   Health,
   ModelsResponse,
-  PlanPreviewResponse,
   PublicSettings,
   SessionRecord,
 } from "@/types";
 
-const DEFAULT_INSTRUCTION = "Verify the invariants for the feature branch.";
-const DIRECTION_OPTIONS = [
-  "auto", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
-] as const;
-const DISCOVERY_ARM_OPTIONS = ["auto", "black-box", "white-box", "both"] as const;
-const BROWSER_ENGINE_OPTIONS = ["chromium", "firefox", "webkit"] as const;
-const SHELL_CHOICES = ["default", "target-exec", "remote-http", "off"] as const;
+const PARALLEL_DEFAULT = "4";
 const TEXTAREA_CLASS =
-  "min-h-32 w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm " +
+  "min-h-24 w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm " +
   "outline-none transition-colors placeholder:text-muted-foreground " +
   "focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
 const TARGET_SWITCHER_CLASS =
@@ -108,454 +90,204 @@ function useRecentSessions(): [SessionRecord[], () => Promise<void>] {
   return [query.data?.sessions ?? [], query.refresh];
 }
 
-function VerificationModeField({
-  kind,
-  setKind,
-}: {
-  readonly kind: RunFormState["verificationKind"];
-  readonly setKind: (value: RunFormState["verificationKind"]) => void;
+interface RunForm {
+  readonly instruction: string;
+  readonly kind: "explore" | "bootstrap" | "commit" | "pr";
+  readonly arms: "auto" | "black-box" | "white-box" | "both";
+  readonly minutes: string;
+  readonly parallel: string;
+  readonly fast: boolean;
+  readonly targetRoot: string;
+  readonly targetInstance: string;
+  readonly engine: string;
+  readonly shell: string;
+  readonly mode: string;
+  readonly revision: string;
+  readonly base: string;
+  readonly faultPlan: string;
+}
+
+type TextField = {
+  [Key in keyof RunForm]: RunForm[Key] extends string ? Key : never;
+}[keyof RunForm];
+
+interface FormProps {
+  readonly form: RunForm;
+  readonly setField: (key: keyof RunForm, value: string | boolean) => void;
+}
+
+const DEFAULT_FORM: RunForm = {
+  instruction: "Test this app and report real defects.",
+  kind: "explore",
+  arms: "auto",
+  minutes: "30",
+  parallel: PARALLEL_DEFAULT,
+  fast: false,
+  targetRoot: "",
+  targetInstance: "",
+  engine: "chromium",
+  shell: "default",
+  mode: "",
+  revision: "",
+  base: "",
+  faultPlan: "",
+};
+const KIND_OPTIONS = {
+  explore: "Use the running app",
+  bootstrap: "Build a fresh app",
+  commit: "Build and test a commit",
+  pr: "Build and test a pull request",
+};
+const ARM_OPTIONS = {
+  auto: "Automatic",
+  "black-box": "Black-box",
+  "white-box": "White-box",
+  both: "Both",
+};
+const ENGINE_OPTIONS = { chromium: "Chromium", firefox: "Firefox", webkit: "WebKit" };
+const SHELL_OPTIONS = {
+  default: "From verify.json",
+  "target-exec": "In the target",
+  "remote-http": "Remote over HTTP",
+  off: "Off",
+};
+
+function SelectField({
+  form,
+  setField,
+  name,
+  label,
+  options,
+}: FormProps & {
+  readonly name: TextField;
+  readonly label: string;
+  readonly options: Readonly<Record<string, string>>;
 }) {
   return (
     <div className="space-y-1.5">
-      <Label htmlFor="verification-kind">Verification mode</Label>
+      <Label htmlFor={`run-${name}`}>{label}</Label>
       <select
         className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
-        id="verification-kind"
-        onChange={(event) => setKind(event.target.value as RunFormState["verificationKind"])}
-        value={kind}
+        id={`run-${name}`}
+        onChange={(event) => setField(name, event.target.value)}
+        value={form[name]}
       >
-        <option value="explore">Explore shared target URL</option>
-        <option value="bootstrap">Bootstrap fresh isolated targets</option>
-        <option value="commit">Verify commit on fresh isolated targets</option>
-        <option value="pr">Verify PR / base-vs-head on fresh targets</option>
-      </select>
-      {kind !== "explore" ? (
-        <p className="text-xs text-muted-foreground">
-          Builds the target from the selected repository revision and allocates one fresh target
-          per direction. The target must have a repoRoot or a target root path below.
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-function TargetContextFields({
-  targetRoot,
-  setTargetRoot,
-  targetInstance,
-  setTargetInstance,
-  showInstance,
-}: {
-  readonly targetRoot: string;
-  readonly setTargetRoot: (value: string) => void;
-  readonly targetInstance: string;
-  readonly setTargetInstance: (value: string) => void;
-  readonly showInstance: boolean;
-}) {
-  return (
-    <div className="space-y-3 rounded-lg border border-border px-3 py-3">
-      <div className="space-y-1">
-        <Label className="text-xs font-medium" htmlFor="target-root">
-          Target root / repo path (optional for URL explore)
-        </Label>
-        <Input
-          id="target-root"
-          onChange={(event) => setTargetRoot(event.target.value)}
-          placeholder="/path/to/repo"
-          value={targetRoot}
-        />
-        <p className="text-[11px] leading-snug text-muted-foreground">
-          Same source context as the CLI. White-box arms receive branch, diff, changed files and
-          bounded read_file access; black-box arms never receive source context.
-        </p>
-      </div>
-      {showInstance ? (
-        <div className="space-y-1">
-          <Label className="text-xs font-medium" htmlFor="target-instance">
-            Target instance name (optional)
-          </Label>
-          <Input
-            id="target-instance"
-            onChange={(event) => setTargetInstance(event.target.value)}
-            placeholder="default"
-            value={targetInstance}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function OptionsSelect({
-  id,
-  label,
-  value,
-  onChange,
-  options,
-}: {
-  readonly id: string;
-  readonly label: string;
-  readonly value: string;
-  readonly onChange: (value: string) => void;
-  readonly options: readonly { readonly value: string; readonly label: string }[];
-}) {
-  return (
-    <div className="space-y-1">
-      <Label className="text-xs font-medium" htmlFor={id}>
-        {label}
-      </Label>
-      <select
-        className="h-8 w-full rounded-lg border border-input bg-background px-2 text-sm"
-        id={id}
-        onChange={(event) => onChange(event.target.value)}
-        value={value}
-      >
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
+        {Object.entries(options).map(([value, text]) => (
+          <option key={value} value={value}>{text}</option>
         ))}
       </select>
     </div>
   );
 }
 
-function LabeledInput({
-  id,
+function InputField({
+  form,
+  setField,
+  name,
   label,
-  value,
-  onChange,
-  placeholder,
-  className = "",
-}: {
-  readonly id: string;
+  placeholder = "",
+  type = "text",
+  hint,
+}: FormProps & {
+  readonly name: TextField;
   readonly label: string;
-  readonly value: string;
-  readonly onChange: (value: string) => void;
-  readonly placeholder: string;
-  readonly className?: string;
+  readonly placeholder?: string;
+  readonly type?: "text" | "number";
+  readonly hint?: ReactNode;
 }) {
   return (
-    <div className={`space-y-1 ${className}`}>
-      <Label className="text-xs font-medium" htmlFor={id}>
-        {label}
-      </Label>
+    <div className="space-y-1.5">
+      <Label htmlFor={`run-${name}`}>{label}</Label>
       <Input
-        id={id}
-        onChange={(event) => onChange(event.target.value)}
+        id={`run-${name}`}
+        min={type === "number" ? 1 : undefined}
+        onChange={(event) => setField(name, event.target.value)}
         placeholder={placeholder}
-        value={value}
+        type={type}
+        value={form[name]}
       />
+      {hint !== undefined ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   );
 }
 
-const DIRECTION_SELECT_OPTIONS = DIRECTION_OPTIONS.map((option) => ({
-  value: option,
-  label: option === "auto" ? "Auto (planner chooses)" : option,
-}));
-const BROWSER_SELECT_OPTIONS = BROWSER_ENGINE_OPTIONS.map((engine) => ({
-  value: engine,
-  label: engine,
-}));
-const ARM_SELECT_OPTIONS = DISCOVERY_ARM_OPTIONS.map((option) => ({
-  value: option,
-  label: option === "auto" ? "Auto (by verification mode)" : option,
-}));
-const SHELL_SELECT_OPTIONS = SHELL_CHOICES.map((choice) => ({
-  value: choice,
-  label: choice === "default"
-    ? "Default (from verify.json)"
-    : choice === "off"
-      ? "Disabled"
-      : choice,
-}));
-
-function VerificationOptionsFields({ form }: { readonly form: RunFormState }) {
+function AdvancedFields(props: FormProps) {
+  const { form } = props;
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-      <OptionsSelect
-        id="run-directions"
-        label="Directions (auto = planner capacity)"
-        onChange={form.setDirections}
-        options={DIRECTION_SELECT_OPTIONS}
-        value={form.directions}
-      />
-      <LabeledInput
-        id="run-time-budget"
-        label="Time budget (seconds)"
-        onChange={form.setTimeBudgetSeconds}
-        placeholder="900"
-        value={form.timeBudgetSeconds}
-      />
-      <OptionsSelect
-        id="run-arms"
-        label="Discovery arms"
-        onChange={form.setDiscoveryArms}
-        options={ARM_SELECT_OPTIONS}
-        value={form.discoveryArms}
-      />
-      <OptionsSelect
-        id="run-browser-engine"
-        label="Browser engine"
-        onChange={form.setBrowserEngine}
-        options={BROWSER_SELECT_OPTIONS}
-        value={form.browserEngine}
-      />
-      <OptionsSelect
-        id="run-shell"
-        label="Shell driver"
-        onChange={form.setShellChoice}
-        options={SHELL_SELECT_OPTIONS}
-        value={form.shellChoice}
-      />
-      <LabeledInput
-        id="run-mode"
-        label="Target mode (optional)"
-        onChange={form.setMode}
-        placeholder="full / mock / default"
-        value={form.mode}
-      />
-      <LabeledInput
-        id="run-revision"
-        label="Revision (optional)"
-        onChange={form.setRevision}
-        placeholder="HEAD or checked-out commit"
-        value={form.revision}
-      />
-      <LabeledInput
-        id="run-base"
-        label="Base ref (optional)"
-        onChange={form.setBase}
-        placeholder="main"
-        value={form.base}
-      />
-      <LabeledInput
-        className="sm:col-span-2"
-        id="run-fault-plan"
-        label="Fault plan (optional)"
-        onChange={form.setFaultPlan}
-        placeholder="named plan from verify.json, e.g. degraded"
-        value={form.faultPlan}
-      />
-    </div>
+    <Disclosure summary={<span>More options</span>}>
+      <div className="space-y-3">
+        <SelectField {...props} label="Browser" name="engine" options={ENGINE_OPTIONS} />
+        <SelectField {...props} label="Shell access" name="shell" options={SHELL_OPTIONS} />
+        <InputField {...props} label="Target mode" name="mode" placeholder="full" />
+        <InputField {...props} label="Fault plan" name="faultPlan" placeholder="degraded" />
+        {form.kind === "explore" ? (
+          <InputField
+            {...props}
+            label="Target instance"
+            name="targetInstance"
+            placeholder="default"
+          />
+        ) : (
+          <>
+            <InputField {...props} label="Revision" name="revision" placeholder="HEAD" />
+            <InputField {...props} label="Compare with" name="base" placeholder="main" />
+          </>
+        )}
+        <label className="flex cursor-pointer items-center gap-2 text-sm">
+          <input
+            checked={form.fast}
+            className="size-4 accent-foreground"
+            onChange={(event) => props.setField("fast", event.target.checked)}
+            type="checkbox"
+          />
+          Skip video and trace recording
+        </label>
+      </div>
+    </Disclosure>
   );
 }
-interface RunFormState {
-  readonly instruction: string;
-  readonly setInstruction: (value: string) => void;
-  readonly fast: boolean;
-  readonly setFast: (value: boolean) => void;
-  readonly targetRoot: string;
-  readonly setTargetRoot: (value: string) => void;
-  readonly targetInstance: string;
-  readonly setTargetInstance: (value: string) => void;
-  readonly verificationKind: "explore" | "bootstrap" | "commit" | "pr";
-  readonly setVerificationKind: (value: "explore" | "bootstrap" | "commit" | "pr") => void;
-  readonly directions: string;
-  readonly setDirections: (value: string) => void;
-  readonly timeBudgetSeconds: string;
-  readonly setTimeBudgetSeconds: (value: string) => void;
-  readonly discoveryArms: string;
-  readonly setDiscoveryArms: (value: string) => void;
-  readonly browserEngine: string;
-  readonly setBrowserEngine: (value: string) => void;
-  readonly shellChoice: string;
-  readonly setShellChoice: (value: string) => void;
-  readonly mode: string;
-  readonly setMode: (value: string) => void;
-  readonly revision: string;
-  readonly setRevision: (value: string) => void;
-  readonly base: string;
-  readonly setBase: (value: string) => void;
-  readonly faultPlan: string;
-  readonly setFaultPlan: (value: string) => void;
-  readonly busy: boolean;
-  readonly previewing: boolean;
-  readonly previewError: string | null;
-  readonly error: string | null;
-  readonly submit: () => Promise<void>;
-  readonly preview: () => Promise<void>;
-}
 
-function buildDriverConfig(form: VerificationFormValues): Record<string, unknown> {
-  const driverConfig: Record<string, unknown> = {};
-  if (form.browserEngine !== "chromium") {
-    driverConfig["browser"] = { driver: "playwright", engine: form.browserEngine };
+function driverConfig(form: RunForm): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  if (form.engine !== DEFAULT_FORM.engine) {
+    config["browser"] = { driver: "playwright", engine: form.engine };
   }
-  if (form.shellChoice !== "default") {
-    driverConfig["shell"] = form.shellChoice === "off"
-      ? { driver: "target-exec", enabled: false }
-      : { driver: form.shellChoice, enabled: true };
+  if (form.shell === "off") {
+    config["shell"] = { driver: "target-exec", enabled: false };
+  } else if (form.shell !== DEFAULT_FORM.shell) {
+    config["shell"] = { driver: form.shell, enabled: true };
   }
   if (form.faultPlan.trim().length > 0) {
-    driverConfig["faults"] = { plan: form.faultPlan.trim() };
+    config["faults"] = { plan: form.faultPlan.trim() };
   }
-  return driverConfig;
+  return config;
 }
 
-interface VerificationFormValues {
-  readonly verificationKind: string;
-  readonly discoveryArms: string;
-  readonly browserEngine: string;
-  readonly shellChoice: string;
-  readonly mode: string;
-  readonly revision: string;
-  readonly base: string;
-  readonly faultPlan: string;
-}
-
-function buildVerificationRequest(
-  form: VerificationFormValues,
-): Record<string, unknown> | undefined {
-  const driverConfig = buildDriverConfig(form);
-  const hasDriverConfig = Object.keys(driverConfig).length > 0;
-  const hasExtras =
-    form.verificationKind !== "explore" ||
-    form.discoveryArms !== "auto" ||
-    form.mode.trim().length > 0 ||
-    form.revision.trim().length > 0 ||
-    form.base.trim().length > 0 ||
-    hasDriverConfig;
-  if (!hasExtras) {
-    return undefined;
-  }
-  return {
-    kind: form.verificationKind,
-    freshTargets: form.verificationKind !== "explore",
+function runRequest(form: RunForm, targetId: string, model: string): Record<string, unknown> {
+  const driver = driverConfig(form);
+  const arms = form.arms === "both" ? ["black-box", "white-box"] : [form.arms];
+  const verification = {
+    kind: form.kind,
+    freshTargets: form.kind !== "explore",
     mode: form.mode.trim() || null,
     revision: form.revision.trim() || null,
     base: form.base.trim() || null,
-    discoveryArms: form.discoveryArms === "auto"
-      ? undefined
-      : form.discoveryArms === "both"
-        ? ["black-box", "white-box"]
-        : [form.discoveryArms],
-    driverConfig: hasDriverConfig ? driverConfig : undefined,
+    ...(form.arms === "auto" ? {} : { discoveryArms: arms }),
+    ...(Object.keys(driver).length === 0 ? {} : { driverConfig: driver }),
   };
-}
-
-function validationMessage(targetId: string | null, model: string): string | null {
-  if (targetId === null) {
-    return "Select a target";
-  }
-  if (model.length === 0) {
-    return "Select a model";
-  }
-  return null;
-}
-
-function useRunActions(
-  selectedTargetId: string | null,
-  model: string,
-  buildRequest: () => Record<string, unknown>,
-  onStarted: (sessions: SessionRecord[]) => void,
-  onPreview: (preview: PlanPreviewResponse) => void,
-): {
-  readonly busy: boolean;
-  readonly previewing: boolean;
-  readonly error: string | null;
-  readonly previewError: string | null;
-  readonly submit: () => Promise<void>;
-  readonly preview: () => Promise<void>;
-} {
-  const [busy, setBusy] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const validation = validationMessage(selectedTargetId, model);
-  const submit = async (): Promise<void> => {
-    setError(null);
-    if (validation !== null) {
-      setError(`${validation} before starting a run.`);
-      return;
-    }
-    setBusy(true);
-    try {
-      const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", buildRequest());
-      onStarted(result.sessions);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const preview = async (): Promise<void> => {
-    setPreviewError(null);
-    if (validation !== null) {
-      setPreviewError(`${validation} before previewing a plan.`);
-      return;
-    }
-    setPreviewing(true);
-    try {
-      onPreview(await previewPlan(buildRequest()));
-    } catch (caught) {
-      setPreviewError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setPreviewing(false);
-    }
-  };
-  return { busy, previewing, error, previewError, submit, preview };
-}
-
-function useRunForm(
-  selectedTargetId: string | null,
-  model: string,
-  onStarted: (sessions: SessionRecord[]) => void,
-  onPreview: (preview: PlanPreviewResponse) => void,
-): RunFormState {
-  const [instruction, setInstruction] = useState(DEFAULT_INSTRUCTION);
-  const [fast, setFast] = useState(false);
-  const [targetRoot, setTargetRoot] = useState("");
-  const [targetInstance, setTargetInstance] = useState("");
-  const [verificationKind, setVerificationKind] = useState<
-    "explore" | "bootstrap" | "commit" | "pr"
-  >("explore");
-  const [directions, setDirections] = useState("auto");
-  const [timeBudgetSeconds, setTimeBudgetSeconds] = useState("900");
-  const [discoveryArms, setDiscoveryArms] = useState("auto");
-  const [browserEngine, setBrowserEngine] = useState("chromium");
-  const [shellChoice, setShellChoice] = useState("default");
-  const [mode, setMode] = useState("");
-  const [revision, setRevision] = useState("");
-  const [base, setBase] = useState("");
-  const [faultPlan, setFaultPlan] = useState("");
-  const buildRequest = (): Record<string, unknown> => {
-    const verification = buildVerificationRequest({
-      verificationKind,
-      discoveryArms,
-      browserEngine,
-      shellChoice,
-      mode,
-      revision,
-      base,
-      faultPlan,
-    });
-    return {
-      instruction: instruction.trim(),
-      targetId: selectedTargetId,
-      model,
-      directions: directions === "auto" ? "auto" : Number(directions),
-      timeBudgetMs: Number(timeBudgetSeconds) * 1_000,
-      recording: fast ? "fast" : "full",
-      targetRoot: targetRoot.trim() || null,
-      targetInstance: verification === undefined ? targetInstance.trim() || null : null,
-      verification,
-    };
-  };
-  const actions = useRunActions(selectedTargetId, model, buildRequest, onStarted, onPreview);
   return {
-    instruction, setInstruction, fast, setFast, targetRoot, setTargetRoot,
-    targetInstance, setTargetInstance, verificationKind, setVerificationKind,
-    directions, setDirections, timeBudgetSeconds, setTimeBudgetSeconds,
-    discoveryArms, setDiscoveryArms,
-    browserEngine, setBrowserEngine,
-    shellChoice, setShellChoice, mode, setMode, revision, setRevision,
-    base, setBase, faultPlan, setFaultPlan,
-    busy: actions.busy, previewing: actions.previewing, previewError: actions.previewError,
-    error: actions.error, submit: actions.submit, preview: actions.preview,
+    targetId,
+    model,
+    instruction: form.instruction.trim(),
+    timeBudgetMs: Math.round(Number(form.minutes) * 60_000),
+    parallel: Number(form.parallel),
+    recording: form.fast ? "fast" : "full",
+    targetRoot: form.targetRoot.trim() || null,
+    targetInstance: form.kind === "explore" ? form.targetInstance.trim() || null : null,
+    verification,
   };
 }
+
 function TargetField({
   targets,
   selectedTargetId,
@@ -634,7 +366,7 @@ function InstructionField({
 }) {
   return (
     <div className="space-y-1.5">
-      <Label htmlFor="instruction">Instruction</Label>
+      <Label htmlFor="instruction">What to test</Label>
       <textarea
         className={TEXTAREA_CLASS}
         id="instruction"
@@ -643,135 +375,6 @@ function InstructionField({
         value={value}
       />
     </div>
-  );
-}
-
-function FastModeField({
-  fast,
-  setFast,
-}: {
-  readonly fast: boolean;
-  readonly setFast: (value: boolean) => void;
-}) {
-  return (
-    <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-      <input
-        checked={fast}
-        className="size-3.5 accent-foreground"
-        onChange={(event) => setFast(event.target.checked)}
-        type="checkbox"
-      />
-      Fast mode (screenshots and steps, no video or trace)
-    </label>
-  );
-}
-
-function SubmitRow({
-  form,
-  health,
-}: {
-  readonly form: RunFormState;
-  readonly health: Health | null;
-}) {
-  return (
-    <>
-      {form.error !== null ? <p className="text-xs text-destructive">{form.error}</p> : null}
-      {form.previewError !== null ? (
-        <p className="text-xs text-destructive">{form.previewError}</p>
-      ) : null}
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <Button
-          disabled={form.busy || form.previewing}
-          onClick={() => void form.preview()}
-          size="lg"
-          type="button"
-          variant="outline"
-        >
-          {form.previewing ? <Loader2 className="animate-spin" /> : <ListChecks />}
-          {form.previewing ? "Planning…" : "Preview plan"}
-        </Button>
-        <Button className="w-full" disabled={form.busy || form.previewing} size="lg" type="submit">
-          {form.busy ? <Loader2 className="animate-spin" /> : <Play />}
-          {form.busy ? "Starting session" : "Start agent"}
-        </Button>
-      </div>
-      {health !== null && !health.modelConfigured ? (
-        <p className="text-xs text-destructive">
-          {health.error ?? "Set up a model provider in Settings to enable the agent."}
-        </p>
-      ) : null}
-      {health?.chromium?.installed === false ? (
-        <p className="text-xs text-destructive">
-          Chromium is not installed. Run{" "}
-          <span className="font-mono">{health.chromium.installCommand}</span>.
-        </p>
-      ) : null}
-    </>
-  );
-}
-
-function RunFormFields({
-  form,
-  targets,
-  selectedTargetId,
-  onSelectTargetId,
-  navigate,
-  models,
-  providers,
-  model,
-  setModel,
-  modelLoading,
-  modelError,
-  health,
-}: {
-  readonly form: RunFormState;
-  readonly targets: readonly Target[];
-  readonly selectedTargetId: string | null;
-  readonly onSelectTargetId: (id: string) => void;
-  readonly navigate: (path: string) => void;
-  readonly models: ModelsResponse["models"];
-  readonly providers: ModelsResponse["providers"];
-  readonly model: string;
-  readonly setModel: (id: string) => void;
-  readonly modelLoading: boolean;
-  readonly modelError: string | null;
-  readonly health: Health | null;
-}) {
-  return (
-    <form
-      className="space-y-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void form.submit();
-      }}
-    >
-      <TargetField
-        targets={targets}
-        navigate={navigate}
-        onSelectTargetId={onSelectTargetId}
-        selectedTargetId={selectedTargetId}
-      />
-      <ModelField
-        error={modelError}
-        loading={modelLoading}
-        models={models}
-        model={model}
-        providers={providers}
-        setModel={setModel}
-      />
-      <InstructionField onChange={form.setInstruction} value={form.instruction} />
-      <VerificationModeField kind={form.verificationKind} setKind={form.setVerificationKind} />
-      <TargetContextFields
-        setTargetInstance={form.setTargetInstance}
-        setTargetRoot={form.setTargetRoot}
-        showInstance={form.verificationKind === "explore"}
-        targetInstance={form.targetInstance}
-        targetRoot={form.targetRoot}
-      />
-      <VerificationOptionsFields form={form} />
-      <FastModeField fast={form.fast} setFast={form.setFast} />
-      <SubmitRow form={form} health={health} />
-    </form>
   );
 }
 
@@ -795,63 +398,131 @@ function chooseModel(
   onSelect(id);
 }
 
-function NewRunForm({
-  health,
-  targets,
-  selectedTargetId,
-  onSelectTargetId,
-  models,
-  providers,
-  defaultModel,
-  modelLoading,
-  modelError,
-  navigate,
-  onStarted,
-  onPreview,
-}: {
+function HealthNotice({ health }: { readonly health: Health | null }) {
+  if (health !== null && !health.modelConfigured) {
+    return (
+      <p className="text-sm text-destructive">
+        {health.error ?? "Connect a model provider in Settings before you start a run."}
+      </p>
+    );
+  }
+  if (health?.chromium?.installed === false) {
+    return (
+      <p className="text-sm text-destructive">
+        Chromium is not installed. Run{" "}
+        <span className="font-mono">{health.chromium.installCommand}</span>.
+      </p>
+    );
+  }
+  return null;
+}
+
+function useRunForm(
+  selectedTargetId: string | null,
+  defaultModel: string | null,
+  onStarted: (sessions: SessionRecord[]) => void,
+) {
+  const [override, setOverride] = useState<string | null>(null);
+  const [form, setForm] = useState(DEFAULT_FORM);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const model = override ?? defaultModel ?? "";
+  const props: FormProps = {
+    form, setField: (key, value) => setForm((previous) => ({ ...previous, [key]: value })),
+  };
+  const submit = async (): Promise<void> => {
+    if (selectedTargetId === null || model.length === 0) {
+      setError(selectedTargetId === null ? "Select a target." : "Select a model.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const request = runRequest(form, selectedTargetId, model);
+      const result = await apiPost<{ sessions: SessionRecord[] }>("/api/sessions", request);
+      onStarted(result.sessions);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { form, props, model, setOverride, busy, error, submit };
+}
+
+interface NewRunFormProps {
   readonly health: Health | null;
-  readonly targets: readonly Target[];
   readonly selectedTargetId: string | null;
   readonly onSelectTargetId: (id: string) => void;
-  readonly models: ModelsResponse["models"];
-  readonly providers: ModelsResponse["providers"];
-  readonly defaultModel: string | null;
-  readonly modelLoading: boolean;
-  readonly modelError: string | null;
   readonly navigate: (path: string) => void;
   readonly onStarted: (sessions: SessionRecord[]) => void;
-  readonly onPreview: (preview: PlanPreviewResponse) => void;
-}) {
-  const [modelOverride, setModelOverride] = useState<string | null>(null);
-  const model = modelOverride ?? defaultModel ?? "";
-  const form = useRunForm(selectedTargetId, model, onStarted, onPreview);
-  const selectModel = (id: string): void => {
-    chooseModel(models, providers, id, navigate, setModelOverride);
-  };
+}
+
+function NewRunForm({
+  health,
+  selectedTargetId,
+  onSelectTargetId,
+  navigate,
+  onStarted,
+}: NewRunFormProps) {
+  const targets = useTargetsQuery().data?.targets ?? [];
+  const catalog = useModelCatalog();
+  const { form, props, model, setOverride, busy, error, submit } = useRunForm(
+    selectedTargetId, catalog.defaultModel, onStarted,
+  );
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-base">
-          <Bot className="size-4" />
-          New run
-        </CardTitle>
-        <CardDescription>Point an agent at a running target to verify a branch.</CardDescription>
+        <CardTitle className="text-base">New run</CardTitle>
       </CardHeader>
       <CardContent>
-        <RunFormFields
-          targets={targets}
-          form={form}
-          health={health}
-          model={model}
-          modelError={modelError}
-          modelLoading={modelLoading}
-          models={models}
-          navigate={navigate}
-          onSelectTargetId={onSelectTargetId}
-          providers={providers}
-          selectedTargetId={selectedTargetId}
-          setModel={selectModel}
-        />
+        <form
+          className="space-y-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <TargetField
+            navigate={navigate}
+            onSelectTargetId={onSelectTargetId}
+            selectedTargetId={selectedTargetId}
+            targets={targets}
+          />
+          <ModelField
+            error={catalog.error}
+            loading={catalog.loading}
+            model={model}
+            models={catalog.models}
+            providers={catalog.providers}
+            setModel={(id) =>
+              chooseModel(catalog.models, catalog.providers, id, navigate, setOverride)}
+          />
+          <InstructionField
+            onChange={(value) => props.setField("instruction", value)}
+            value={form.instruction}
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <InputField {...props} label="Time limit (minutes)" name="minutes" type="number" />
+            <InputField {...props} label="Testers at once" name="parallel" type="number" />
+          </div>
+          <SelectField {...props} label="App" name="kind" options={KIND_OPTIONS} />
+          <SelectField {...props} label="Approach" name="arms" options={ARM_OPTIONS} />
+          <InputField
+            {...props}
+            hint="White-box testers read this code. Black-box testers never see it."
+            label="Repository path"
+            name="targetRoot"
+            placeholder="From the target"
+          />
+          <AdvancedFields {...props} />
+          {error !== null ? <p className="text-sm text-destructive">{error}</p> : null}
+          <Button className="w-full" disabled={busy} size="lg" type="submit">
+            {busy ? <Loader2 className="animate-spin" /> : <Play />}
+            {busy ? "Starting" : "Start run"}
+          </Button>
+          <HealthNotice health={health} />
+        </form>
       </CardContent>
     </Card>
   );
@@ -890,7 +561,7 @@ function RecentSessionsCard({
                   </span>
                   <span className="flex items-center gap-1">
                     {session.arm ? <ArmBadge arm={session.arm} /> : null}
-                    <Badge variant="outline">{session.status}</Badge>
+                    <Badge variant="outline">{statusLabel(session.status)}</Badge>
                   </span>
                 </div>
                 <div className="mt-1 flex items-center gap-3 text-[11px] text-muted-foreground">
@@ -909,27 +580,12 @@ function RecentSessionsCard({
 
 function EmptySessionCard() {
   return (
-    <Card className="h-full min-h-[420px]">
-      <CardContent
-        className="flex h-full min-h-[420px] flex-col items-center justify-center gap-3 text-center"
-      >
-        <div
-          className={
-            "grid size-12 place-items-center rounded-xl border border-border bg-muted/30"
-          }
-        >
-          <Globe className="size-5 text-muted-foreground" />
-        </div>
-        <div className="space-y-1">
-          <h2 className="text-base font-medium text-foreground">Ready to test a target</h2>
-          <p className="text-sm text-muted-foreground">
-            Select a target and model, then enter an instruction to start a recorded run.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Clock className="size-3.5" />
-          Video, trace, steps and logs are stored per session.
-        </div>
+    <Card>
+      <CardContent className="grid min-h-64 place-items-center text-center">
+        <p className="max-w-sm text-sm text-muted-foreground">
+          Start a run to watch the testers here. They plan what to test, try it in parallel
+          browsers, and reproduce every suspected defect before reporting it.
+        </p>
       </CardContent>
     </Card>
   );
@@ -958,7 +614,7 @@ function RunTabs({
     <div className="mb-3 flex flex-wrap items-center gap-2">
       {runs.map((run) => {
         const record = sessions.find((item) => item.id === run.id);
-        const status = record?.status ?? "queued";
+        const status = statusLabel(record?.status ?? "queued");
         return (
           <button
             className={
@@ -973,7 +629,7 @@ function RunTabs({
             type="button"
           >
             {run.label}
-            <span className="text-[10px] uppercase tracking-wide opacity-70">{status}</span>
+            <span className="text-[11px] opacity-70">{status}</span>
           </button>
         );
       })}
@@ -1062,19 +718,14 @@ export function AgentPage({
 }) {
   const health = useAgentHealth();
   const [sessions, refreshSessions] = useRecentSessions();
-  const targetsQuery = useTargetsQuery();
-  const catalog = useModelCatalog();
   const [activeRuns, setActiveRuns] = useState<ActiveRun[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<"single" | "compare">("single");
-  const [planPreview, setPlanPreview] = useState<PlanPreviewResponse | null>(null);
-  const targets = targetsQuery.data?.targets ?? [];
   const onStarted = (records: SessionRecord[]): void => {
     const runs = records.map((record) => ({
       id: record.id,
-      label: record.direction ?? record.arm ?? "Run",
+      label: record.arm ?? "Run",
     }));
-    setPlanPreview(null);
     setActiveRuns(runs);
     setSelectedId(runs[0]?.id ?? null);
     setView(runs.length > 1 ? "compare" : "single");
@@ -1085,25 +736,15 @@ export function AgentPage({
       <div className="grid grid-cols-[minmax(0,1fr)] gap-5 xl:grid-cols-[380px_minmax(0,1fr)]">
         <div className="min-w-0 space-y-4">
           <NewRunForm
-            targets={targets}
-            defaultModel={catalog.defaultModel}
             health={health}
-            modelError={catalog.error}
-            modelLoading={catalog.loading}
-            models={catalog.models}
             navigate={navigate}
             onSelectTargetId={onSelectTargetId}
             onStarted={onStarted}
-            onPreview={setPlanPreview}
-            providers={catalog.providers}
             selectedTargetId={selectedTargetId}
           />
           <RecentSessionsCard navigate={navigate} sessions={sessions} />
         </div>
         <div className="min-w-0 h-full">
-          {planPreview !== null ? (
-            <PlanPreviewCard onClose={() => setPlanPreview(null)} preview={planPreview} />
-          ) : null}
           {activeRuns.length > 1 ? (
             <RunViewToggle setView={setView} view={view} />
           ) : null}

@@ -5,6 +5,7 @@ import googleIcon from "@/assets/providers/google.svg";
 import openaiIcon from "@/assets/providers/openai.svg";
 import opencodeIcon from "@/assets/providers/opencode.svg";
 import openrouterIcon from "@/assets/providers/openrouter.svg";
+import vercelIcon from "@/assets/providers/vercel.svg";
 import zaiIcon from "@/assets/providers/zai.svg";
 import { cn } from "@/lib/utils";
 
@@ -14,10 +15,11 @@ const PROVIDER_ICONS: Readonly<Record<string, string>> = {
   google: googleIcon,
   opencode: opencodeIcon,
   openrouter: openrouterIcon,
+  vercel: vercelIcon,
   zai: zaiIcon,
 };
 
-const INVERT_ON_DARK = new Set(["openai", "anthropic", "opencode"]);
+const INVERT_ON_DARK = new Set(["openai", "anthropic", "opencode", "vercel"]);
 
 export function ProviderIcon({
   providerId,
