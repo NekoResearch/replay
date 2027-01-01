@@ -6,7 +6,7 @@ evals
 launch
 dist
 test
-web/src
+web/dist
 web/node_modules
 *.log
 .env

@@ -46,9 +46,24 @@ describe("self-QA target", () => {
     const text = readFileSync(join(root, ".replay/target/Dockerfile"), "utf8");
     expect(text).toContain("bun install --frozen-lockfile --production");
     expect(text).toContain("COPY src ./src");
-    expect(text).toContain("COPY web/dist ./web/dist");
+    expect(text).toContain("RUN bun run build:web");
+    expect(text).toContain("COPY --from=web /app/web/dist ./web/dist");
     expect(text).toContain('CMD ["bun", "run", "src/server/server.ts"]');
     expect(text).not.toContain("OPENCODE_API_KEY");
+  });
+
+  test("Dockerfile copies only files that a fresh clone has", () => {
+    const text = readFileSync(join(root, ".replay/target/Dockerfile"), "utf8");
+    const sources = text.split("\n")
+      .filter((line) => line.startsWith("COPY ") && !line.includes("--from="))
+      .flatMap((line) => line.split(" ").slice(1, -1));
+    expect(sources.length).toBeGreaterThan(0);
+    const ignored = readFileSync(join(root, ".dockerignore"), "utf8").split("\n");
+    for (const source of sources) {
+      const listed = Bun.spawnSync(["git", "ls-files", "--", source], { cwd: root });
+      expect({ source, isTracked: listed.stdout.length > 0 }).toEqual({ source, isTracked: true });
+      expect(ignored.filter((line) => line === source || line === `${source}/src`)).toEqual([]);
+    }
   });
 
   test("excludes local state from the Docker build context", () => {
