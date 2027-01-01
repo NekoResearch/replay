@@ -24,8 +24,7 @@
     "docs/README.md",
     "docs/architecture.md",
     "docs/technical-reference.md",
-    "docs/design/charter-loop.md",
-    "docs/design/check-runner.md",
+    "docs/design",
     "README.md",
     "LICENSE",
     "evals"

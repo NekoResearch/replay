@@ -187,6 +187,7 @@ empty profile and confirms findings from fresh state. See
 
 | Document | What it covers |
 | --- | --- |
+| [Documentation index](docs/README.md) | Every document and when to read it. |
 | [Architecture](docs/architecture.md) | How the target runtime, exploration engine, check lane and web app fit together. |
 | [Technical reference](docs/technical-reference.md) | Manifest schema, verification profile, CLI commands, HTTP API, providers, storage and limits. |
 | [Evals](evals/README.md) | Verifier benchmark corpus, difficulty and splits, full-product e2e runner and hillclimbing protocol. |

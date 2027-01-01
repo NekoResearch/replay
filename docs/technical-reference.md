@@ -57,7 +57,7 @@ bun run build
 
 ### Package distribution
 
-The public npm package is `@nekoresearch/replay`. The package `files` allowlist ships `bin/`, `dist/`, `src/`, `web/dist/`, `skills/`, `docs/README.md`, `docs/architecture.md`, `docs/technical-reference.md`, `README.md` and `LICENSE`. `bun run build` builds the CLI bundle `dist/replay.js` and the web assets `web/dist/`. An installed package uses the bundle and packaged server sources; a source checkout uses `src/` directly. `prepublishOnly` runs the build. `.github/workflows/publish-cli.yml` publishes on tags matching `cli-v*` using npm trusted publishing with `id-token: write`; configure the trusted publisher on npmjs.com for package `@nekoresearch/replay`, repository `NekoResearch/replay`, workflow `publish-cli.yml`.
+The public npm package is `@nekoresearch/replay`. The package `files` allowlist ships `bin/`, `dist/`, `src/`, `web/dist/`, `skills/`, `docs/README.md`, `docs/architecture.md`, `docs/technical-reference.md`, `docs/design/`, `evals/`, `README.md` and `LICENSE`. `bun run build` builds the CLI bundle `dist/replay.js` and the web assets `web/dist/`. An installed package uses the bundle and packaged server sources; a source checkout uses `src/` directly. `prepublishOnly` runs the build. `.github/workflows/publish-cli.yml` publishes on tags matching `cli-v*` using npm trusted publishing with `id-token: write`; configure the trusted publisher on npmjs.com for package `@nekoresearch/replay`, repository `NekoResearch/replay`, workflow `publish-cli.yml`.
 
 In a source checkout, default data files live under `<repo>/data/`. The installed package stores them under `~/.replay/data/`. The `REPLAY_WEB_*` file variables override either default.
 
@@ -187,6 +187,8 @@ Argument tokens are capped at 256. Docker query commands have fixed timeouts: 15
 `replay check --root <dir>` needs no model provider and no web server. It builds once, starts one fresh instance, evaluates the claims in `verify.json` and the saved regressions from fresh state, and destroys the instance. A regression passes when its defect no longer appears. `--claim` and `--regression` accept comma-separated ids. A check with nothing selected is a usage error.
 
 Artifacts go to `<root>/.replay/.state/verify/checks/<check-id>/`: `report.json`, evidence per check, and Playwright and pytest exports when regressions are selected. The newest 20 directories are kept. `--artifacts <dir>` picks another directory. `--base` is required for `differential_json`. The default timeout is 900,000 ms, from 1,000 to 3,600,000.
+
+The exported tests run outside Replay against `REPLAY_TARGET_URL`. The Playwright export prefers the configured `baseURL`. The pytest export falls back to `http://127.0.0.1:4174/`. An export skips scenarios it cannot express, such as shell steps; use `replay check` for those.
 
 Exit codes: `0` passed, `1` failed or cleanup failure, `2` usage or input error, `3` blocked, `4` inconclusive. See [design/check-runner.md](design/check-runner.md).
 

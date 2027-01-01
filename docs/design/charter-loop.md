@@ -143,6 +143,7 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 - Dialogs are accepted by default and reported in the observation. The agent can ask to dismiss
   the next one.
 - New tabs become the current tab and are reported. An action waits up to 5 s for a tab it opened.
+  A tab that never loads a page, as a download link opens, is closed and reported.
 - Requests to other public origins are allowed. Connections to private, local or unresolvable
   hosts are blocked, except the target. A small SOCKS proxy inside the driver resolves each name
   and connects to the address it checked, so redirects, WebSockets and changing DNS answers are

@@ -7,6 +7,46 @@ Replay verifies an application by running it in a disposable environment and dri
 
 The web app can run in two target modes. Ad-hoc exploration accepts a running URL and uses no target lifecycle. Fresh verification (`bootstrap`, `commit` or `pr`) calls the target runtime in process to build the requested revision once and allocate a disposable target instance per session. Target state still lives under the target root; the web app does not share session state with the target process.
 
+## Overview
+
+```mermaid
+flowchart TB
+  user["Developer or coding agent"] --> clients["Web UI or replay CLI"]
+  clients --> api["HTTP API<br/>src/server/server.ts"]
+  api --> manager["Session manager: queue and lifecycle<br/>src/server/manager.ts"]
+  manager --> run["Session run<br/>src/server/session-run.ts"]
+  run --> mission["Charter loop, uses a model<br/>src/qa/"]
+  run --> checks["Check lane, no model<br/>src/verifier/"]
+  ci["CI: replay check"] --> checks
+  mission --> provider["Model provider<br/>src/server/providers.ts"]
+  mission --> browser["Browser driver<br/>src/server/browser.ts"]
+  checks --> browser
+  run --> targets["Target runtime, Docker<br/>src/target.ts"]
+  checks --> targets
+  browser --> app["Application under test"]
+  targets --> app
+```
+
+Three ideas explain most of the code:
+
+- **Exploring and judging are separate.** One agent suspects a defect and a different agent, starting clean, has to make it happen again.
+- **The model proposes, the code decides.** Verdicts, limits, scheduling and what may be saved are plain code.
+- **Everything is bounded.** Time, turns, tokens, output sizes, retries and instances all have fixed limits.
+
+### Where the code lives
+
+| Area | Files | Responsibility |
+| --- | --- | --- |
+| Target runtime | `src/target.ts`, `src/manifest.ts`, `src/state.ts`, `src/lock.ts`, `src/proc.ts` | Build, start, reset and remove Docker targets. `manifest.ts` is the only parser of `target.json`. |
+| Telemetry | `src/telemetry.ts` | Lifecycle events and bounded reads of service events. |
+| Exploration | `src/qa/` | Notebook, worker pool, agent roles, tools, secret masking, usage and report. |
+| Browser | `src/server/browser*.ts`, `src/server/chromium.ts` | Playwright driver, actions, signals, network egress and the shared browser pool. |
+| Checks | `src/verifier/` | Verification profile, typed oracles, scenario replay, fault proxy, probes, regressions and exports. |
+| Sessions | `src/server/session-request.ts`, `manager.ts`, `session-run.ts`, `store.ts` | Parse a request, queue it, run it and persist it. |
+| Models and settings | `src/server/providers.ts`, `settings.ts` | Provider registry, live catalog, keys and model construction. |
+| Source context | `src/server/source.ts` | Branch, diff, search and reads for white-box runs. |
+| Clients | `web/`, `src/replay-cli.ts`, `src/cli.ts`, `src/web-cli.ts`, `src/local-cli.ts` | Web UI and the `replay` command. |
+
 ## The target runtime
 
 A target is defined by `.replay/target.json` and the files under `.replay/target/`. It can build from a Dockerfile or from a Docker Compose file. Dockerfile targets fit single containers. Compose targets fit applications with a database, backend, cache, queue, worker, proxy or stub services.
@@ -67,13 +107,28 @@ The server owns four stores:
 
 ### Model catalog and providers
 
-`src/server/providers.ts` defines the supported providers: OpenAI, Anthropic, Google, OpenCode, OpenRouter and Z.AI. Each provider has a default model and a short static fallback list. When a provider key exists, the server fetches the live model list, with a bounded response size and timeout, and caches the result for five minutes. A provider key can come from the settings file or from an environment variable. Settings take precedence.
+`src/server/providers.ts` defines the supported providers: OpenAI, Anthropic, Google, OpenCode, OpenRouter, Vercel AI Gateway and Z.AI. Each provider has a default model and a short static fallback list. When a provider key exists, the server fetches the live model list, with a bounded response size and timeout, and caches the result for five minutes. A provider key can come from the settings file or from an environment variable. Settings take precedence.
 
 Models use the string form `provider/model`, with an optional `#variant` suffix. The catalog resolves the selected model to a provider and constructs a Vercel AI SDK `LanguageModel` in the same process. Web runs do not require OpenCode or another external agent runtime. The HTTP API and the `replay` CLI are the integration surface for external coding agents.
 
 ### A session run
 
 A session runs the charter loop. The design, its evidence and its limits are in [design/charter-loop.md](design/charter-loop.md).
+
+```mermaid
+flowchart LR
+  request["Request"] --> target["Start the target"]
+  target --> survey["Survey the app"]
+  survey --> queue["Charter queue"]
+  queue --> investigate["Investigate<br/>parallel jobs"]
+  investigate -- suspicion --> reproduce["Reproduce<br/>clean context"]
+  reproduce --> book["Notebook"]
+  book -- queue is short --> replan["Replan"]
+  replan --> queue
+  book -- time is up or no work left --> report["Report"]
+  target -. "bootstrap, commit, pr" .-> checks["Checks<br/>own instance"]
+  checks -.-> report
+```
 
 1. **Request.** `src/server/session-request.ts` validates the request. `src/server/manager.ts` creates one session per arm (black-box, white-box or both), queues it when the server is full, and starts it.
 2. **Target.** Fresh runs (`bootstrap`, `commit`, `pr`) build the checked-out revision once and give each session its own instance, port and volumes. The instance is bound to the session by revision, image and mode, and is released when the session ends. `explore` runs use the given URL.
@@ -82,6 +137,15 @@ A session runs the charter loop. The design, its evidence and its limits are in 
 5. **Replan.** When the queue is short, a planner reads the notebook and adds charters or ends the run.
 6. **Checks.** For `bootstrap`, `commit` and `pr`, the first session also runs `runCheck` beside the exploration, on its own instance. It evaluates the claims in `verify.json` and the saved regressions without a model.
 7. **Report.** One model call groups duplicates. The session record lists confirmed, unverified and dismissed findings, each with the reason. Findings with a typed check that held at the end of the reproduction are saved as regressions.
+
+Every suspicion ends in one of three lists:
+
+| Reproducer's answer | Meaning | Listed as |
+| --- | --- | --- |
+| `confirmed` | It happened again in a clean context, and no test showed it is by design. | Confirmed |
+| `not_reproduced` | The steps were followed and the behaviour did not appear. | Dismissed |
+| `not_a_bug` | A test in the application showed the behaviour is by design. | Dismissed |
+| `blocked`, or no answer before the deadline | It could not be tested. | Unverified |
 
 The notebook is the only shared state. It changes through pure functions in `src/qa/notebook.ts` and is saved after every change, so a server restart continues the session. The model never decides the verdict: `failed` means a confirmed defect or a failed check, `passed` needs passing checks, `blocked` means the target could not be tested, and everything else is `inconclusive`.
 
@@ -98,6 +162,8 @@ Both arms run the same loop as separate sessions with separate notebooks. The wh
 The server owns one Playwright browser process per engine. Every job gets its own context. Investigators start from the survey's cookies and storage. Reproducers start with no login and use their own data. Jobs in one session share the application's data, so charters name what they modify.
 
 Top-level navigation stays on the target origin, and redirects away from it are undone. Requests to other public origins are allowed because real apps need them. Connections to private, local or unresolvable hosts are blocked by a proxy inside the driver, except the target itself. Text typed into password fields is hidden in events, the notebook view and the report, and a run that typed one is never saved as a regression. The [design](design/charter-loop.md) lists the known gaps.
+
+A new tab becomes the current tab. A tab that never loads a page, as a download link opens, is closed and reported, and the agent stays on the page it was on.
 
 Console errors, page errors and failed requests are shown to the agent on the action that caused them. They are hints, not findings. Shell commands run only inside an allow-listed target service, never on the host.
 
