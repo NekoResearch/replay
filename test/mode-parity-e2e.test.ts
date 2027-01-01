@@ -135,6 +135,7 @@ describe("mode parity oracle e2e", () => {
         ],
       });
       const passed = await runCheckLane({
+        shellEnabled: true,
         paths: loadPaths(fixtureRoot),
         manifest: readManifest(targetPaths(fixtureRoot)),
         instance: up.state.name,
@@ -168,6 +169,7 @@ describe("mode parity oracle e2e", () => {
         ],
       });
       const failed = await runCheckLane({
+        shellEnabled: true,
         paths: loadPaths(fixtureRoot),
         manifest: readManifest(targetPaths(fixtureRoot)),
         instance: up.state.name,

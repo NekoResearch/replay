@@ -223,7 +223,7 @@ export class Toolbox {
     }
     const label = outcome.target?.targetLabel ?? "";
     const isSecret = outcome.secret;
-    if (isSecret) this.typedSecret = true;
+    if (isSecret && outcome.ok) this.typedSecret = true;
     this.options.onStep({
       action: name, args: isSecret && "text" in args ? { ...args, text: "***" } : args,
       ok: outcome.ok,

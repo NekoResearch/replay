@@ -256,6 +256,17 @@ suite("session lifecycle", () => {
   }, 60_000);
 });
 
+function commitVerification(shellEnabled: boolean | null): SessionRecord["verification"] {
+  return {
+    kind: "commit", requestedRevision: null, revision: "HEAD", base: null,
+    freshTargets: false, resetPolicy: "fresh", mode: null, discoveryArms: ["black-box"],
+    driverConfig: {
+      browser: { driver: "playwright", engine: "chromium" },
+      shell: { driver: "target-exec", enabled: shellEnabled }, faults: { plan: null },
+    },
+  };
+}
+
 describe("a failed exploration", () => {
   async function run(id: string, change: Partial<SessionRecord>, script: Script) {
     const targetRoot = join(root, id);
@@ -266,27 +277,24 @@ describe("a failed exploration", () => {
     const store = new SessionStore(join(root, `${id}-store`));
     const record = sessionRecord({
       id, targetUrl: `http://127.0.0.1:${app.port}/`, targetRoot, runsChecks: true,
-      verification: {
-        kind: "commit", requestedRevision: null, revision: "HEAD", base: null,
-        freshTargets: false, resetPolicy: "fresh", mode: null, discoveryArms: ["black-box"],
-        driverConfig: {
-          browser: { driver: "playwright", engine: "chromium" },
-          shell: { driver: "target-exec", enabled: null }, faults: { plan: null },
-        },
-      },
+      verification: commitVerification(null),
       ...change,
     });
     store.create(record);
     let aborted = false;
+    let shellEnabled: boolean | undefined;
     const result = await runSession(record, {
       store, provisioner: {} as never, signal: new AbortController().signal,
       gate: new PauseGate(), emit: () => undefined, createModel: () => scriptedModel(script),
-      check: ({ signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => {
-        aborted = true;
-        reject(new Error("stopped"));
-      })),
+      check: (options) => new Promise((_, reject) => {
+        shellEnabled = options.shellEnabled;
+        options.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("stopped"));
+        });
+      }),
     });
-    return { result, aborted };
+    return { result, aborted, shellEnabled };
   }
 
   test("a quota failure also stops the checks", async () => {
@@ -297,6 +305,14 @@ describe("a failed exploration", () => {
     });
     expect(aborted).toBe(true);
     expect(result).toMatchObject({ status: "failed", error: "Insufficient balance" });
+  }, 30_000);
+
+  test("turning the shell off also turns it off for the checks", async () => {
+    const look: Script = () => [call("look", {})];
+    const change = { maxTokens: 1_000, verification: commitVerification(false) };
+    const off = await run("s-test-shelloff", change, look);
+    const unset = await run("s-test-shellany", { maxTokens: 1_000 }, look);
+    expect([off.shellEnabled, unset.shellEnabled]).toEqual([false, true]);
   }, 30_000);
 
   test("a budget spent before the first charter is a failure", async () => {

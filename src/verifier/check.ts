@@ -40,6 +40,7 @@ export interface CheckRunOptions {
   readonly regressionIds?: readonly string[] | null;
   readonly browserEngine?: BrowserEngine;
   readonly shellBackend?: ShellBackend;
+  readonly shellEnabled?: boolean;
   readonly faultPlan?: string | null;
   readonly artifactsDir?: string | null;
   readonly timeoutMs?: number;
@@ -83,6 +84,7 @@ interface CheckInput {
   readonly regressions: readonly RegressionScenario[];
   readonly browserEngine: BrowserEngine;
   readonly shellBackend: ShellBackend;
+  readonly shellEnabled: boolean;
   readonly faultPlan: string | null;
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
@@ -370,6 +372,7 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
     regressions,
     browserEngine: normalizeBrowserEngine(options.browserEngine),
     shellBackend: normalizeShellBackend(options.shellBackend),
+    shellEnabled: options.shellEnabled ?? true,
     faultPlan: normalizeFaultPlan(profile, options.faultPlan),
     timeoutMs: normalizeTimeout(options.timeoutMs),
     signal: options.signal,

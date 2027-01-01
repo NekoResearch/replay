@@ -450,12 +450,12 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private async isSecretField(
     args: Record<string, unknown>,
     target: ElementTarget | null,
-  ): Promise<boolean> {
+  ): Promise<boolean | null> {
     if (SECRET_LABEL_PATTERN.test(target?.targetLabel ?? "")) return true;
     const element = await resolveElement(this.page(), args, this.refMode).catch(() => null);
-    if (element === null) return false;
+    if (element === null) return null;
     const kind = await element.getAttribute("type", { timeout: SETTLE_TIMEOUT_MS })
-      .catch(() => null);
+      .catch(() => "password");
     assert(kind === null || typeof kind === "string", "a field type is text");
     return kind?.toLowerCase() === "password";
   }
@@ -477,8 +477,9 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       if (typeof ref === "string" && this.refMode === "snapshot") {
         target = describeRef(this.lastTree, ref);
       }
-      secret = action === "type" && await this.isSecretField(args, target);
-      if (secret) this.options.onSecret?.(String(args["text"] ?? ""));
+      const isSecret = action === "type" && await this.isSecretField(args, target);
+      secret = isSecret !== false;
+      if (isSecret === true) this.options.onSecret?.(String(args["text"] ?? ""));
       summary = await performAction(this, action, args, target);
       await this.settle();
     } catch (caught) {

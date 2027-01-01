@@ -407,6 +407,15 @@ describe("signals and recording", () => {
     }, { onSecret: (secret) => void secrets.push(secret) });
   }, 30_000);
 
+  test("text typed at a field that is gone is hidden without naming it a secret", () => {
+    const secrets: string[] = [];
+    return withBrowser("/pin", async (browser) => {
+      const gone = await browser.execute("type", { ref: "e999", text: "2468" }, 1);
+      expect([gone.ok, gone.secret]).toEqual([false, true]);
+      expect(secrets).toEqual([]);
+    }, { onSecret: (secret) => void secrets.push(secret) });
+  }, 30_000);
+
   test("abort closes the browser and later actions fail cleanly", async () => {
     const controller = new AbortController();
     const browser = new BrowserDriver({

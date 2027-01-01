@@ -180,6 +180,7 @@ describe("auth profile role e2e", () => {
     const artifactsDir = join(fixtureRoot, "artifacts-pass");
     try {
       const passed = await runCheckLane({
+        shellEnabled: true,
         paths: loadPaths(fixtureRoot),
         manifest: readManifest(targetPaths(fixtureRoot)),
         instance: up.state.name,
@@ -196,6 +197,7 @@ describe("auth profile role e2e", () => {
       expect(existsSync(join(replayDir, "steps", "0000.jpg"))).toBe(true);
       delete process.env["REPLAY_TEST_ADMIN_PASSWORD"];
       const blocked = await runCheckLane({
+        shellEnabled: true,
         paths: loadPaths(fixtureRoot),
         manifest: readManifest(targetPaths(fixtureRoot)),
         instance: up.state.name,

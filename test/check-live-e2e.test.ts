@@ -150,6 +150,20 @@ describe("deterministic check runner live e2e", () => {
     expect(await statusTarget(paths, manifest, null)).toEqual([]);
   }, 180_000);
 
+  test("blocks a claim that needs the shell when the shell is off", async () => {
+    if (!dockerAvailable || !chromiumAvailable) {
+      return;
+    }
+    writeFixture();
+    const result = await runCheck({
+      root: fixtureRoot, claimIds: ["http-ok", "shell-ok"], regressionIds: [],
+      shellEnabled: false, artifactsDir: join(artifactsRoot, "shell-off"),
+    });
+    expect(result.claims.map((claim) => claim.outcome)).toEqual(["passed", "blocked"]);
+    expect(result.claims[1]?.reason).toContain("shell is off");
+    expect(result.verdict).toBe("blocked");
+  }, 180_000);
+
   test("passes a regressions-only check when stored bugs stay fixed", async () => {
     if (!dockerAvailable || !chromiumAvailable) {
       return;

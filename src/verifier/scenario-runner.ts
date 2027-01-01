@@ -41,6 +41,7 @@ export interface CheckLaneOptions {
   readonly signal?: AbortSignal;
   readonly engine?: BrowserEngine;
   readonly shellBackend?: ShellBackend;
+  readonly shellEnabled: boolean;
   readonly faultPlan?: string | null;
   readonly proxyUrl?: string | null;
   readonly probeMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
@@ -196,6 +197,7 @@ class ScenarioSession {
     timeoutMs = SHELL_TIMEOUT_MS,
   ): Promise<ShellOracleResult> {
     assert(command.length > 0, "shell command must not be empty");
+    if (!this.lane.shellEnabled) throw new Error("the shell is off for this run");
     this.shell ??= startShell({
       ...this.lane,
       artifactsDir: join(this.lane.artifactsDir, this.dir),

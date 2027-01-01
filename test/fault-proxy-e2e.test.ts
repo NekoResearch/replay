@@ -138,6 +138,7 @@ describe("target-side fault proxy Docker and referee e2e", () => {
     try {
       const proxyUrl = await proxy.start();
       const result = await runCheckLane({
+        shellEnabled: true,
         paths: loadPaths(fixtureRoot),
         manifest: readManifest(targetPaths(fixtureRoot)),
         instance: up.state.name,

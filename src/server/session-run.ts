@@ -255,6 +255,7 @@ class SessionRun {
       base: verification.base,
       browserEngine: verification.driverConfig.browser.engine,
       shellBackend: verification.driverConfig.shell.driver,
+      shellEnabled: verification.driverConfig.shell.enabled !== false,
       faultPlan: verification.driverConfig.faults.plan,
       artifactsDir: this.options.store.artifactPath(this.record.id, "checks"),
       instance: `ck-${this.record.id}`,

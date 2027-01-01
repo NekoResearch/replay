@@ -152,6 +152,7 @@ async function evaluate(
   regressions: readonly RegressionScenario[],
 ): Promise<Awaited<ReturnType<typeof runCheckLane>>> {
   return runCheckLane({
+    shellEnabled: true,
     paths: loadPaths(fixtureRoot),
     manifest: readManifest(targetPaths(fixtureRoot)),
     instance: instanceName,
