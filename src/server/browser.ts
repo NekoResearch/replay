@@ -34,7 +34,9 @@ import { EgressProxy, isLocalHost } from "./browser-egress.ts";
 import { describeRef, resolveElement, type ElementTarget } from "./browser-elements.ts";
 import { CURSOR_OVERLAY_SCRIPT } from "./browser-overlay.ts";
 import { acquireBrowser } from "./browser-pool.ts";
+import { unchangedForMs, watchPages } from "./browser-render.ts";
 import { BrowserSignals, type BrowserLogEntry } from "./browser-signals.ts";
+import { watchSharedWorkers } from "./browser-workers.ts";
 import { chromiumStatus } from "./chromium.ts";
 
 export { closeSharedBrowsers } from "./browser-pool.ts";
@@ -56,12 +58,17 @@ export interface BrowserOptions {
   readonly hide?: (text: string) => string;
 }
 
+type SettleEnd = "settled" | "changing" | "loading";
+
 const VIEWPORT = { width: 1280, height: 800 } as const;
 const ACTION_TIMEOUT_MS = 10_000;
 const NAVIGATION_TIMEOUT_MS = 20_000;
 const SETTLE_TIMEOUT_MS = 5_000;
 const SETTLE_QUIET_MS = 300;
 const SETTLE_POLL_MS = 50;
+const SETTLE_POLLS_MAX = Math.ceil(SETTLE_TIMEOUT_MS / SETTLE_POLL_MS);
+const RENDER_TIMEOUT_MS = 2_000;
+const RENDER_POLLS_MAX = Math.ceil(RENDER_TIMEOUT_MS / SETTLE_POLL_MS);
 const SNAPSHOT_TIMEOUT_MS = 10_000;
 const CLOSE_TIMEOUT_MS = 10_000;
 const TABS_MAX = 6;
@@ -128,6 +135,8 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private openingTab: Request | null = null;
   private closing: Promise<BrowserToolArtifacts> | null = null;
   private lastTree = "";
+  private lastEnd: SettleEnd = "settled";
+  private stopWorkerWatch: (() => Promise<void>) | null = null;
   private dialogReply: { readonly accept: boolean; readonly text: string | null } = {
     accept: true,
     text: null,
@@ -199,6 +208,13 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });
+    }
+    await watchPages(this.context);
+    if (this.engine === "chromium") {
+      const stopWatch = await watchSharedWorkers(browser, (url) => this.signals.ignoreWorker(url));
+      if (this.lifecycleState() === "active") this.stopWorkerWatch = stopWatch;
+      else await stopWatch();
+      this.options.signal?.throwIfAborted();
     }
     await this.installRoutes(this.context);
     this.context.on("page", (page) => this.adoptPage(page));
@@ -330,6 +346,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   }
 
   private isOnTarget(page: Page): boolean {
+    if (!URL.canParse(page.url())) return false;
     const url = new URL(page.url());
     assert(url.protocol.length > 0, "page URL needs a protocol");
     return url.origin === this.origin || ["about:", "chrome-error:"].includes(url.protocol);
@@ -400,25 +417,63 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   }
 
   async settle(): Promise<void> {
-    const startedAtMs = performance.now();
-    const page = this.page();
+    const end = await this.waitUntilSettled(this.page(), performance.now());
+    const isNews = end !== this.lastEnd;
+    this.lastEnd = end;
+    if (end === "settled") return;
+    if (end === "changing") {
+      if (isNews) this.signals.note("the page was still changing when it was read");
+      return;
+    }
+    const { requests, streams } = this.signals.requests.takeUnfinished();
+    assert(requests >= 0, "unfinished requests are a count");
+    assert(streams >= 0, "unfinished streams are a count");
+    if (streams > 0) this.signals.note("a response is still streaming; look again for the rest");
+    if (requests > 0 || this.openingTab !== null) {
+      this.signals.record("stuck", "requests were still running 5 s after the action");
+    } else if (streams === 0 && isNews) {
+      this.signals.note("the page was still loading data when it was read");
+    }
+  }
+
+  private async waitUntilSettled(page: Page, startedAtMs: number): Promise<SettleEnd> {
     await page.waitForLoadState("domcontentloaded", { timeout: SETTLE_TIMEOUT_MS })
       .catch(() => undefined);
-    const pollsMax = Math.ceil(SETTLE_TIMEOUT_MS / SETTLE_POLL_MS);
-    for (let poll = 0; poll < pollsMax; poll += 1) {
+    let rendersLeft = RENDER_POLLS_MAX;
+    for (let poll = 0; poll < SETTLE_POLLS_MAX; poll += 1) {
       const elapsedMs = performance.now() - startedAtMs;
-      const quiet = this.openingTab === null && this.signals.quietForMs() >= SETTLE_QUIET_MS;
-      if (elapsedMs >= SETTLE_QUIET_MS && quiet) {
-        if (this.current === page) return;
-        await this.current?.waitForLoadState("domcontentloaded", { timeout: SETTLE_TIMEOUT_MS })
-          .catch(() => undefined);
-        return;
-      }
+      assert(elapsedMs >= 0, "settle clock must not go backwards");
       if (elapsedMs >= SETTLE_TIMEOUT_MS) break;
+      if (elapsedMs >= SETTLE_QUIET_MS && this.isLoaded()) {
+        if (this.current !== page) {
+          await this.current?.waitForLoadState("domcontentloaded", { timeout: SETTLE_TIMEOUT_MS })
+            .catch(() => undefined);
+          return "settled";
+        }
+        if (page.isClosed()) return "settled";
+        if (rendersLeft === 0) return "changing";
+        rendersLeft -= 1;
+        const unchangedMs = await unchangedForMs(page, SETTLE_TIMEOUT_MS - elapsedMs);
+        if (unchangedMs >= SETTLE_QUIET_MS && this.isLoaded()) return "settled";
+      }
       await new Promise((done) => setTimeout(done, SETTLE_POLL_MS));
     }
-    assert(performance.now() >= startedAtMs, "settle clock must not go backwards");
-    this.signals.record("stuck", "requests were still running 5 s after the action");
+    assert(rendersLeft >= 0, "render polls must stay bounded");
+    return this.isLoaded() ? "changing" : "loading";
+  }
+
+  private isLoaded(): boolean {
+    const quietMs = this.signals.requests.quietForMs();
+    assert(quietMs >= 0, "network quiet time must be non-negative");
+    return this.openingTab === null && quietMs >= SETTLE_QUIET_MS;
+  }
+
+  async hasPasswordField(): Promise<boolean> {
+    this.lifecycle.assertActive();
+    const count = await this.page().locator("input[type=password]:visible").count()
+      .catch(() => 1);
+    assert(count >= 0, "password fields are a count");
+    return count > 0;
   }
 
   private async snapshot(): Promise<BrowserSnapshot> {
@@ -468,6 +523,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const action = assertBrowserAction(name);
     this.lifecycle.assertActive();
     const startedAtMs = performance.now();
+    this.signals.requests.beginAction();
     const ref = args["ref"];
     let target: ElementTarget | null = null;
     let error: string | null = null;
@@ -571,6 +627,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const context = this.context;
     const video = this.current?.video() ?? null;
     if (context === null) return { video: null, trace: null };
+    await this.stopWorkerWatch?.();
     const trace = await this.saveTrace(context);
     const closed = context.close().catch(() => undefined);
     await Promise.race([closed, new Promise((done) => setTimeout(done, CLOSE_TIMEOUT_MS))]);

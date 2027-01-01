@@ -49,16 +49,24 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
 3. **Investigate.** Each investigator owns one charter and one browser context that starts from
    the survey's login state. It files a suspicion the moment something looks wrong.
 4. **Reproduce.** A different agent receives the claim, not the reasoning, and tries to make it
-   happen again in a clean context with its own data. The context starts with the survey's login when
-   the survey typed a password, unless the claim sets `signedOut`. A claim tried with that login is
+   happen again in its own context with its own data. The context starts with the survey's login when
+   the survey signed in, unless the claim sets `signedOut`, which every filed claim must answer. The
+   survey signed in when it typed a password and the action that then left the password form, other
+   than opening another address, changed cookies or storage. This is saved with the login, so a continued session knows it too. A login kept
+   only on the server, without any change in the browser, is missed, and the reproducer then signs
+   in itself. A claim tried with that login is
    never saved as a regression, because its steps do not sign in. It answers `confirmed`, `not_reproduced`,
    `not_a_bug` or `blocked`. It never resets or stops the target. `confirmed` and `not_a_bug`
    both need a tested answer to "could this be by design?": the strongest explanation, what was
    done in the application to test it, and whether it held. Only the application counts as proof,
    not knowledge of the product. The verdict schema refuses an answer that has no test or that
-   contradicts it. `not_a_bug` must also quote the application, and the quote is compared with the
-   last 40 page states that job was shown. This proves the words were there, not that they explain
-   the behaviour. An inconclusive test leaves the claim confirmed. The answer is part of `reason`.
+   contradicts it. `not_a_bug` must also quote the application: at least three words, found in the
+   titles, labels or text of the last 40 page states, and not already in the claim. Refs, roles and
+   our own wording do not match. This proves the words were there, not that they explain the
+   behaviour. If the test settles nothing, the claim is confirmed when it is wrong for a reasonable
+   user, and `unclear` when
+   the reproducer cannot tell. `unclear` needs the same test, is stored as `blocked` with a reason
+   that says so, and is reported as unverified. The answer is part of `reason`.
 5. **Replan.** When charters run out and time remains, the planner reads the notebook and writes
    more. Investigators may also propose follow-ups.
 6. **Report.** One model call groups duplicates. Every suspicion appears with its outcome and the
@@ -131,12 +139,15 @@ change, and is enough to resume a session after a restart.
 | `src/qa/notebook.ts` | state, transitions, scheduling rules, prompt rendering |
 | `src/qa/ledger.ts` | what one job cost: total, model and tool time, turns and steps |
 | `src/qa/turn-loop.ts` | bounded model loop: deadline, budget, transcript compaction, screenshots |
+| `src/qa/login-watch.ts` | evidence that the survey signed in |
+| `src/qa/quote.ts` | whether a quote can show intent |
 | `src/qa/tools.ts` | tool schemas and execution over browser, shell and source |
 | `src/qa/roles.ts` | prompts and tool sets for surveyor, investigator, reproducer, planner, editor |
 | `src/qa/mission.ts` | worker pool that runs a whole session over a notebook |
 | `src/qa/report.ts` | notebook to findings, summary and regressions |
 | `src/qa/carry.ts` | checks notes from an earlier session and turns them into a starting notebook |
 | `src/qa/reproduce.ts` | one reproducer for one claim, without a session |
+| `src/server/browser-requests.ts` | which open requests an action waits for |
 | `src/server/browser.ts` | Playwright driver used by both lanes |
 | `src/verifier/scenario-runner.ts` | fresh-state replay of claims and regressions |
 | `src/server/manager.ts` | session lifecycle: normalise, queue, provision, run, persist |
@@ -150,6 +161,23 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
   upload, navigate, back, forward, reload, scroll, resize, wait, tabs, dialog.
 - Dialogs are accepted by default and reported in the observation. The agent can ask to dismiss
   the next one.
+- <a id="when-a-page-has-settled"></a>A page has settled when nothing that could still change it is
+  open, and it has neither changed nor run long code for 300 ms. A request counts while it is
+  younger than 10 s or was started by the current action, so a slow save or page load from the
+  action before is waited for. A live connection is not, once it is 10 s old; one that is opened
+  again more often than that costs each action the full 5 s. An event stream counts like a request
+  when it was opened inside a page, as the answer of a chat is, and not when a page load opened it.
+  A script counts for 2 s, because blocked third-party scripts are common. In Chromium, scripts of
+  shared workers never finish, so the DevTools protocol names them and they are left out.
+- When an action has waited 5 s, a request open for at least 4 s is reported once as `stuck`, which checks can
+  test for. A stream still open, a page still changing and a page that keeps polling are only notes
+  to the agent.
+- Known gaps: a request that starts after its action has settled and never ends is missed when the
+  next action ends more than 10 s later. a result that arrives later on a connection older than 10 s is not waited for. Only
+  the main document is watched for changes, not frames, shadow roots or attributes. A page that
+  never stops changing costs about 2 to 3 s per action. A survey that signs out again at its end
+  still counts as signed in, and so does a rejected password that leads to a page without a password
+  field and changes cookies or storage.
 - New tabs become the current tab and are reported. An action waits up to 5 s for a tab it opened.
   A tab that never loads a page, as a download link opens, is closed and reported.
 - Requests to other public origins are allowed. Connections to private, local or unresolvable
@@ -195,7 +223,8 @@ iframes, shadow DOM, clickable elements without a role, open dialogs and any num
 | Snapshot sent to the model | 24,000 characters |
 | Transcript before compaction | 160,000 characters; the last 8 tool messages (up to 8 results each) stay whole, then 4, 2 and 1 if needed |
 | Screenshots in context | 2 |
-| Browser action | 10 s; navigation 20 s; then up to 5 s to settle |
+| Browser action | 10 s; navigation 20 s; then up to 5 s to settle, with at most 40 polls for drawing |
+| Requests watched per browser | 2,000; a script for 2 s, others until 10 s old |
 | Log events per job | 2,000 |
 | Tabs per context | 6 |
 | Source search | 60 matches, 10 s |

@@ -40,7 +40,7 @@ Three ideas explain most of the code:
 | Target runtime | `src/target.ts`, `src/manifest.ts`, `src/state.ts`, `src/lock.ts`, `src/proc.ts` | Build, start, reset and remove Docker targets. `manifest.ts` is the only parser of `target.json`. |
 | Telemetry | `src/telemetry.ts` | Lifecycle events and bounded reads of service events. |
 | Exploration | `src/qa/` | Notebook, worker pool, agent roles, tools, secret masking, usage and report. |
-| Browser | `src/server/browser*.ts`, `src/server/chromium.ts` | Playwright driver, actions, signals, network egress and the shared browser pool. |
+| Browser | `src/server/browser*.ts`, `src/server/chromium.ts` | Playwright driver, actions, signals, network egress and the shared browser pool. How it decides that a page has settled is in [design/charter-loop.md](design/charter-loop.md#when-a-page-has-settled). |
 | Checks | `src/verifier/` | Verification profile, typed oracles, scenario replay, fault proxy, probes, regressions and exports. |
 | Sessions | `src/server/session-request.ts`, `manager.ts`, `session-run.ts`, `store.ts` | Parse a request, queue it, run it and persist it. |
 | Models and settings | `src/server/providers.ts`, `settings.ts` | Provider registry, live catalog, keys and model construction. |
@@ -121,7 +121,7 @@ flowchart LR
   target --> survey["Survey the app"]
   survey --> queue["Charter queue"]
   queue --> investigate["Investigate<br/>parallel jobs"]
-  investigate -- suspicion --> reproduce["Reproduce<br/>clean context"]
+  investigate -- suspicion --> reproduce["Reproduce<br/>own context"]
   reproduce --> book["Notebook"]
   book -- queue is short --> replan["Replan"]
   replan --> queue
@@ -142,10 +142,10 @@ Every suspicion ends in one of three lists:
 
 | Reproducer's answer | Meaning | Listed as |
 | --- | --- | --- |
-| `confirmed` | It happened again in a clean context, and no test showed it is by design. | Confirmed |
+| `confirmed` | It happened again in a new browser context, and no test showed it is by design. | Confirmed |
 | `not_reproduced` | The steps were followed and the behaviour did not appear. | Dismissed |
-| `not_a_bug` | The application shows the behaviour is by design, in words the reproducer quoted from a page it saw. | Dismissed |
-| `blocked`, or no answer before the deadline | It could not be tested. | Unverified |
+| `not_a_bug` | The application shows the behaviour is by design, in at least three words that the reproducer quoted from a page it saw and that are not in the claim. | Dismissed |
+| `blocked`, or no answer before the deadline | It could not be tested, or the reproducer answered `unclear`: it saw the behaviour and tested it, but could not tell whether it is wrong. The reason says which. | Unverified |
 
 The notebook is the only shared state. It changes through pure functions in `src/qa/notebook.ts` and is saved after every change, so a server restart continues the session. The model never decides the verdict: `failed` means a confirmed defect or a failed check, `passed` needs passing checks, `blocked` means the target could not be tested, and everything else is `inconclusive`.
 
@@ -159,7 +159,7 @@ Both arms run the same loop as separate sessions with separate notebooks. The wh
 
 ### Browser isolation and evidence
 
-The server owns one Playwright browser process per engine. Every job gets its own context. Investigators start from the survey's cookies and storage. Reproducers start with no login and use their own data. Jobs in one session share the application's data, so charters name what they modify.
+The server owns one Playwright browser process per engine. Every job gets its own context. Investigators start from the survey's cookies and storage. Reproducers start from them too when the survey signed in and the claim does not need to start signed out. That carries over drafts and filters kept in browser storage. They use their own data. Jobs in one session share the application's data, so charters name what they modify.
 
 Top-level navigation stays on the target origin, and redirects away from it are undone. Requests to other public origins are allowed because real apps need them. Connections to private, local or unresolvable hosts are blocked by a proxy inside the driver, except the target itself. Text typed into password fields is hidden in events, the notebook view and the report, and a run that typed one is never saved as a regression. The [design](design/charter-loop.md) lists the known gaps.
 

@@ -19,7 +19,8 @@ const PAGE = `<!doctype html><title>Items</title>
 <label>Password <input id=secret type=password></label>
 <label>Old password <input type=password readonly></label>
 <button id=add>Add item</button>
-<p id=total>Total 0</p><ul id=list></ul>
+<form action=/login><button>Sign in</button></form><p>Hint: click add item twice</p>
+<p>Totals stop at one item</p><p id=total>Total 0</p><ul id=list></ul>
 <script>
   let count = 0;
   document.querySelector("#add").onclick = () => {
@@ -43,6 +44,9 @@ function startApp(host: string) {
       if (!app.healthy) return new Response("down", { status: 503 });
       const headers = new Headers({ "content-type": "text/html" });
       if (new URL(request.url).pathname === "/login") headers.set("set-cookie", "session=survey");
+      if (new URL(request.url).pathname === "/login") {
+        return new Response("<title>Home</title><h1>Welcome</h1>", { headers });
+      }
       const who = request.headers.get("cookie") ?? "nobody";
       return new Response(`${PAGE}<p>Signed in as ${who}</p>`, { headers });
     },
@@ -65,7 +69,7 @@ const draft = (mission: string) => ({
 });
 const claim = {
   title: "Total stays at 1", severity: "major", expected: "Total 2", actual: "Total 1",
-  steps: ["Click Add item twice"], startPath: "/",
+  steps: ["Click Add item twice"], startPath: "/", signedOut: false,
 };
 const intent = { explanation: "It may be a cap", test: "Added a third item", holds: false };
 const survey = (...missions: string[]): ScriptedCall[] => [
@@ -96,7 +100,7 @@ function setup(script: Script, extra: Partial<MissionOptions> = {}, host = "127.
       instruction: "Test the items page", targetUrl: app.url,
       arm: "black-box", source: null,
     },
-    state: { notebook: createNotebook(), login: null, secrets: [] },
+    state: { notebook: createNotebook(), login: null, signedIn: false, secrets: [] },
     session: { model, usage, acceptsImages: true },
     artifactsDir, parallel: 3, schedule: missionSchedule(600_000, Date.now() + 600_000),
     signal: AbortSignal.timeout(60_000), recording: "fast", engine: "chromium", faults: [],
@@ -198,27 +202,47 @@ suite("mission", () => {
       { outcome: "confirmed", intent: { ...intent, holds: true } },
       { outcome: "not_a_bug", intent: { ...intent, holds: true } },
       { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "Totals are capped" } },
-      { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "total 0" } },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "Total 1" } },
+      {
+        outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "click add item twice" },
+      },
+      { outcome: "unclear", intent: null },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "totals stop at one" } },
     ];
     const replies: string[] = [];
     const { mission } = setup((turn) => {
       if (turn.role !== "reproducer") return happyPath(turn);
       replies.push(turn.text);
-      const answer = answers[turn.turn] ?? answers[5];
+      const answer = answers[turn.turn] ?? answers[8];
       return [call("submit_verdict", { reason: "seen", steps: [], check: null, ...answer })];
     });
     const { state } = await mission.run();
-    expect(replies.length).toBe(6);
+    expect(replies.length).toBe(9);
     expect(replies[1]).toContain("test in the application whether this is by design");
     expect(replies[2]).toContain("nothing in the application shows that this is by design");
     expect(replies[3]).toContain("by design means not_a_bug");
     expect(replies[4]).toContain("quote the words in the application");
     expect(replies[5]).toContain("is not on any page you saw");
+    expect(replies[6]).toContain("is too short");
+    expect(replies[6]).toContain("answer unclear");
+    expect(replies[7]).toContain("already in the claim");
+    expect(replies[8]).toContain("test in the application whether this is by design");
     expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
       outcome: "not_a_bug",
       reason: "seen\nCould it be by design? It may be a cap\nTested: Added a third item\n" +
-        "The application shows: \"total 0\"",
+        "The application shows: \"totals stop at one\"",
     });
+  }, 60_000);
+
+  test("a claim that was seen but not settled stays open and says so", async () => {
+    const { mission } = setup((turn) => turn.role !== "reproducer" ? happyPath(turn)
+      : [call("submit_verdict", {
+        outcome: "unclear", reason: "seen", steps: [], check: null, intent,
+      })]);
+    const { state } = await mission.run();
+    const reproduction = state.notebook.suspicions[0]?.reproduction;
+    expect(reproduction?.outcome).toBe("blocked");
+    expect(reproduction?.reason).toStartWith("Seen, but it is unclear whether it is a defect: ");
   }, 60_000);
 
   test("drops a check that is not true on the final page", async () => {
@@ -304,10 +328,12 @@ suite("mission", () => {
     expect(scenario?.[0]).toMatchObject({ action: "navigate", args: { url: "/items?tab=2" } });
   }, 60_000);
 
-  const signedInSurvey = (signedOut: boolean): Script => async (turn) => {
+  const signedInSurvey = (signedOut: boolean, submits = true): Script => async (turn) => {
     if (turn.role === "surveyor" && turn.turn === 0) {
       const ref = refOf(turn.text, "Password");
-      return [call("type", { ref, text: "hunter2" }), call("navigate", { url: "/login" })];
+      const enter = submits ? call("click", { ref: refOf(turn.text, 'button \\\\?"Sign in') })
+        : call("navigate", { url: "/login" });
+      return [call("type", { ref, text: "hunter2" }), enter];
     }
     return (await happyPath(turn)).map((step) => step.tool === "file_suspicion"
       ? call(step.tool, { ...claim, signedOut }) : step);
@@ -326,6 +352,30 @@ suite("mission", () => {
       expect(reproduction?.scenario.length).toBe(signedOut ? 3 : 0);
     }, 60_000);
   }
+
+  test("typing a password without signing in is not a login", async () => {
+    const { mission, model } = setup(signedInSurvey(false, false));
+    const { state } = await mission.run();
+    const prompt = model.doGenerateCalls.map((options) => JSON.stringify(options.prompt))
+      .find((text) => text.includes("You are the reproducer")) ?? "";
+    expect(prompt).toContain("You have a fresh browser with no login");
+    expect(state.signedIn).toBe(false);
+    expect(state.notebook.suspicions[0]?.reproduction?.oracle).not.toBeNull();
+  }, 60_000);
+
+  test("a continued session still knows that it is signed in", async () => {
+    const first = await setup(signedInSurvey(false)).mission.run();
+    expect(first.state.signedIn).toBe(true);
+    const suspicions = first.state.notebook.suspicions
+      .map((item) => ({ ...item, reproduction: null }));
+    const { mission, model } = setup(happyPath, {
+      state: { ...first.state, notebook: { ...first.state.notebook, suspicions } },
+    });
+    await mission.run();
+    const prompt = model.doGenerateCalls.map((options) => JSON.stringify(options.prompt))
+      .find((text) => text.includes("You are the reproducer")) ?? "";
+    expect(prompt).toContain("Signed in as session=survey");
+  }, 60_000);
 
   test("every job reports where its time went", async () => {
     const { mission, observed } = setup(async (turn) => {
