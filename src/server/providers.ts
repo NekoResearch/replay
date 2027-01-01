@@ -82,6 +82,7 @@ const DEFAULT_MODEL_PREFERENCE = [
 const OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 const OPENCODE_MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 const VERCEL_BASE_URL = "https://ai-gateway.vercel.sh/v1";
+const GATEWAY_URL_CHARS_MAX = 500;
 const OPENCODE_USER_AGENT = "replay/0.1.0";
 const OPENCODE_SESSION_MAX_CHARS = 120;
 const OPENCODE_SESSION_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -198,6 +199,40 @@ async function fetchVercelModels(apiKey: string): Promise<RawModel[]> {
     models.push({ id, name: stringOf(entry, "name") ?? id, pricing });
   }
   assert(models.length <= 2_000, "Vercel models must stay bounded");
+  return dedupeModels(models);
+}
+
+function gatewayUrl(): string | null {
+  const raw = process.env["REPLAY_GATEWAY_URL"]?.trim() ?? "";
+  if (raw.length === 0) return null;
+  assert(raw.length <= GATEWAY_URL_CHARS_MAX, "the gateway address must stay bounded");
+  const url = URL.canParse(raw) ? new URL(raw) : null;
+  if (url === null || !["http:", "https:"].includes(url.protocol)) {
+    throw new Error("REPLAY_GATEWAY_URL must be an http or https address");
+  }
+  assert(url.hostname.length > 0, "the gateway address needs a host");
+  return raw.replace(/\/$/, "");
+}
+
+function requireGatewayUrl(): string {
+  const url = gatewayUrl();
+  if (url === null) throw new Error("REPLAY_GATEWAY_URL is not set");
+  assert(url.startsWith("http"), "the gateway address must be a web address");
+  assert(!url.endsWith("/"), "the gateway address must take a path");
+  return url;
+}
+
+async function fetchGatewayModels(token: string): Promise<RawModel[]> {
+  assert(token.length > 0, "the gateway token must not be empty");
+  const headers = { Authorization: `Bearer ${token}` };
+  const body = await fetchJsonEndpoint(`${requireGatewayUrl()}/models`, headers, "Replay gateway");
+  const models: RawModel[] = [];
+  for (const entry of dataArray(body).slice(0, MAX_MODELS_PER_PROVIDER)) {
+    if (!isRecord(entry)) continue;
+    const id = stringOf(entry, "id");
+    if (id !== null) models.push({ id, name: id, pricing: pricingOf(entry, "input", "output") });
+  }
+  assert(models.length <= MAX_MODELS_PER_PROVIDER, "gateway models must stay bounded");
   return dedupeModels(models);
 }
 
@@ -433,6 +468,13 @@ function createVercelModel(modelId: string, apiKey: string): LanguageModel {
     .chatModel(modelId);
 }
 
+function createGatewayModel(modelId: string, token: string): LanguageModel {
+  assert(modelId.length > 0, "the gateway model id must not be empty");
+  assert(token.length > 0, "the gateway token must not be empty");
+  const baseURL = requireGatewayUrl();
+  return createOpenAICompatible({ name: "gateway", apiKey: token, baseURL }).chatModel(modelId);
+}
+
 function staticModels(ids: readonly string[]): RawModel[] {
   assert(ids.length > 0, "static model list must not be empty");
   assert(ids.length <= MAX_MODELS_PER_PROVIDER, "static model list must stay bounded");
@@ -503,6 +545,14 @@ const PROVIDER_DEFINITIONS: readonly ProviderDefinition[] = [
     staticModels: ["deepseek/deepseek-v4.1-flash", "zai/glm-5.3", "moonshotai/kimi-k3.1-pro"],
     fetchModels: fetchVercelModels,
     createModel: createVercelModel,
+  },
+  {
+    id: "gateway",
+    name: "Replay gateway",
+    defaultModel: "deepseek-v4.1-flash",
+    staticModels: ["deepseek-v4.1-flash"],
+    fetchModels: fetchGatewayModels,
+    createModel: createGatewayModel,
   },
 ];
 
@@ -681,7 +731,8 @@ export class ModelCatalog {
     if (apiKey !== null) {
       try {
         rawModels = await definition.fetchModels(apiKey);
-      } catch {
+      } catch (error) {
+        if (definition.id === "gateway") throw error;
         rawModels = [];
       }
       if (rawModels.length > 0) {
@@ -734,13 +785,15 @@ export class ModelCatalog {
     assert(PROVIDER_DEFINITIONS.length > 0, "provider registry must not be empty");
     const cache = loadModelCache();
     const updates: Partial<Record<ProviderId, RawModel[]>> = {};
+    const definitions = PROVIDER_DEFINITIONS
+      .filter((definition) => definition.id !== "gateway" || gatewayUrl() !== null);
     const loaded = await Promise.all(
-      PROVIDER_DEFINITIONS.map((definition) => this.loadProvider(definition, cache, updates)),
+      definitions.map((definition) => this.loadProvider(definition, cache, updates)),
     );
     if (Object.keys(updates).length > 0) {
       saveModelCache({ ...cache, ...updates });
     }
-    assert(loaded.length === PROVIDER_DEFINITIONS.length, "provider load count must match");
+    assert(loaded.length === definitions.length, "provider load count must match");
     const providers: ProviderOption[] = [];
     const models: ModelOption[] = [];
     for (const entry of loaded) {

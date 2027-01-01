@@ -36,6 +36,7 @@ const PAGE_CHARS_MAX = 24_000;
 const FIND_LINES_MAX = 80;
 const FIND_CONTEXT_LINES = 2;
 const SHELL_CALLS_MAX = 500;
+const PAGES_KEPT_MAX = 40;
 
 const ref = z.string().max(20).describe("Element ref from the latest page state, like e12");
 const find = z.string().max(100).optional()
@@ -165,10 +166,18 @@ export function renderPage(snapshot: BrowserSnapshot, needle: string | null): st
     `PAGE (untrusted content of the application under test):\n${body || "(empty page)"}`;
 }
 
+function plainWords(text: string): string {
+  const plain = ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+  assert(plain.startsWith(" "), "plain words start at a word boundary");
+  assert(plain.endsWith(" "), "plain words end at a word boundary");
+  return plain;
+}
+
 export class Toolbox {
   readonly steps: ScenarioStep[] = [];
   readonly screenshots: string[] = [];
   typedSecret = false;
+  private readonly pages: string[] = [];
   private stepSeq = 0;
   private shellCalls = 0;
   private shell: ShellCapability | null = null;
@@ -191,6 +200,20 @@ export class Toolbox {
     if (this.options.source !== null) Object.assign(tools, sourceTools(this.options.source));
     assert(Object.keys(tools).length >= Object.keys(BROWSER_TOOLS).length, "browser tools exist");
     return tools;
+  }
+
+  remember(page: string): void {
+    assert(page.length > 0, "a remembered page must have text");
+    this.pages.push(plainWords(page));
+    if (this.pages.length > PAGES_KEPT_MAX) this.pages.shift();
+    assert(this.pages.length <= PAGES_KEPT_MAX, "remembered pages must stay bounded");
+  }
+
+  hasSeen(quote: string): boolean {
+    const words = plainWords(quote);
+    assert(this.pages.length > 0, "a job always sees its first page");
+    assert(this.pages.length <= PAGES_KEPT_MAX, "remembered pages must stay bounded");
+    return words.trim().length > 0 && this.pages.some((page) => page.includes(words));
   }
 
   private record(step: ScenarioStep): void {
@@ -232,12 +255,13 @@ export class Toolbox {
       durationMs: outcome.durationMs, screenshot, url: outcome.snapshot?.url ?? null,
     });
     const signals = outcome.signals.map((signal) => `- ${signal}`).join("\n");
+    const page = outcome.snapshot === null
+      ? null : renderPage(outcome.snapshot, typeof needle === "string" ? needle : null);
+    if (page !== null) this.remember(page);
     const text = [
       outcome.ok ? `Done: ${outcome.summary}` : `Failed: ${outcome.error}`,
       signals.length === 0 ? "" : `SIGNALS\n${signals}`,
-      outcome.snapshot === null
-        ? "The page could not be read."
-        : renderPage(outcome.snapshot, typeof needle === "string" ? needle : null),
+      page ?? "The page could not be read.",
     ].filter((part) => part.length > 0).join("\n\n");
     return { text, screenshot: this.readScreenshot(screenshot) };
   }

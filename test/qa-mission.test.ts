@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APICallError } from "ai";
+import type { JobWork } from "../src/qa/ledger.ts";
 import { createNotebook, type Notebook } from "../src/qa/notebook.ts";
 import { Mission, missionSchedule, type MissionOptions } from "../src/qa/mission.ts";
 import { SecretMask } from "../src/qa/secrets.ts";
@@ -196,22 +197,27 @@ suite("mission", () => {
       { outcome: "not_a_bug", intent },
       { outcome: "confirmed", intent: { ...intent, holds: true } },
       { outcome: "not_a_bug", intent: { ...intent, holds: true } },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "Totals are capped" } },
+      { outcome: "not_a_bug", intent: { ...intent, holds: true, proof: "total 0" } },
     ];
     const replies: string[] = [];
     const { mission } = setup((turn) => {
       if (turn.role !== "reproducer") return happyPath(turn);
       replies.push(turn.text);
-      const answer = answers[turn.turn] ?? answers[3];
+      const answer = answers[turn.turn] ?? answers[5];
       return [call("submit_verdict", { reason: "seen", steps: [], check: null, ...answer })];
     });
     const { state } = await mission.run();
-    expect(replies.length).toBe(4);
+    expect(replies.length).toBe(6);
     expect(replies[1]).toContain("test in the application whether this is by design");
     expect(replies[2]).toContain("nothing in the application shows that this is by design");
     expect(replies[3]).toContain("by design means not_a_bug");
+    expect(replies[4]).toContain("quote the words in the application");
+    expect(replies[5]).toContain("is not on any page you saw");
     expect(state.notebook.suspicions[0]?.reproduction).toMatchObject({
       outcome: "not_a_bug",
-      reason: "seen\nCould it be by design? It may be a cap\nTested: Added a third item",
+      reason: "seen\nCould it be by design? It may be a cap\nTested: Added a third item\n" +
+        "The application shows: \"total 0\"",
     });
   }, 60_000);
 
@@ -296,6 +302,48 @@ suite("mission", () => {
     const { state } = await mission.run();
     const scenario = state.notebook.suspicions[0]?.reproduction?.scenario;
     expect(scenario?.[0]).toMatchObject({ action: "navigate", args: { url: "/items?tab=2" } });
+  }, 60_000);
+
+  const signedInSurvey = (signedOut: boolean): Script => async (turn) => {
+    if (turn.role === "surveyor" && turn.turn === 0) {
+      const ref = refOf(turn.text, "Password");
+      return [call("type", { ref, text: "hunter2" }), call("navigate", { url: "/login" })];
+    }
+    return (await happyPath(turn)).map((step) => step.tool === "file_suspicion"
+      ? call(step.tool, { ...claim, signedOut }) : step);
+  };
+
+  for (const signedOut of [false, true]) {
+    test(`a claim that ${signedOut ? "needs" : "does not need"} signing out`, async () => {
+      const { mission, model } = setup(signedInSurvey(signedOut));
+      const { state } = await mission.run();
+      const prompt = model.doGenerateCalls.map((options) => JSON.stringify(options.prompt))
+        .find((text) => text.includes("You are the reproducer")) ?? "";
+      expect(prompt).toContain(signedOut ? "Signed in as nobody" : "Signed in as session=survey");
+      const reproduction = state.notebook.suspicions[0]?.reproduction;
+      expect(reproduction?.outcome).toBe("confirmed");
+      expect(reproduction?.oracle === null).toBe(!signedOut);
+      expect(reproduction?.scenario.length).toBe(signedOut ? 3 : 0);
+    }, 60_000);
+  }
+
+  test("every job reports where its time went", async () => {
+    const { mission, observed } = setup(async (turn) => {
+      if (turn.role === "investigator") await Bun.sleep(300);
+      return happyPath(turn);
+    });
+    await mission.run();
+    const ended = observed.events.filter((event) =>
+      event.type === "job" && event.data["state"] !== "started");
+    const works = ended.map((event) => event.data["work"] as JobWork);
+    expect(ended.length).toBeGreaterThanOrEqual(6);
+    for (const work of works) {
+      expect(work.modelMs + work.toolMs).toBeLessThanOrEqual(work.durationMs);
+    }
+    const first = ended.find((event) => event.data["id"] === "C1")?.data["work"];
+    expect(first).toMatchObject({ role: "investigator", state: "finished", turns: 3, steps: 2 });
+    expect((first as JobWork).modelMs).toBeGreaterThanOrEqual(900);
+    expect((first as JobWork).toolMs).toBeGreaterThan(0);
   }, 60_000);
 
   test("planning is tried again after the planner fails", async () => {

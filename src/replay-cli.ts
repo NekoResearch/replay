@@ -20,11 +20,13 @@ Target commands:
   exec      Run a command inside the instance: replay exec -- <cmd...>
   verify    Build, boot, probe, reset, probe, destroy and report timings
   check     Run deterministic claims and regressions from fresh state, without an agent
+  reproduce Try one claimed bug in a fresh browser and print a verdict
 
 Session commands:
   health    Show server and model status
   list      List sessions
   show <id> Show one session and its steps
+  notebook <id> Print the full notes of a session as JSON
   run       Start an agent run
   stop <id> Stop a running session
   pause <id>   Pause a running session
@@ -55,6 +57,10 @@ Check flags:
   --browser-engine <engine>  chromium, firefox or webkit
   --shell-driver <driver>    target-exec or remote-http
   --fault-plan <name>        Fault plan from the verification profile
+  --attach <name>            Use a running instance and leave it running
+
+Reproduce flags:
+  --claim <file> --url <url> --model <id>  Try one claimed bug once and print a verdict
 
 Session flags:
   --url URL                URL of the target application
@@ -72,6 +78,8 @@ Session flags:
   --fault-plan NAME
   --arms black-box|white-box|both  Discovery arms
                                    (default: explore/bootstrap black-box, commit white-box, pr both)
+  --notes FILE             Notes from an earlier run, with the files changed since
+  --confirm-elsewhere      File suspected bugs without trying to confirm them here
   --wait                   Wait for sessions to finish
   --timeout seconds        Wait timeout, 1 to 15000 (default: budget plus 10 min)
   --id <session-id>        Session id for stop

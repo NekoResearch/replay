@@ -181,6 +181,14 @@ suite("session lifecycle", () => {
     expect(loadRegressions(repo).map((item) => item.title)).toEqual(["Total is wrong"]);
     const report = readFileSync(store.artifactPath(record.id, "report.json"), "utf8");
     expect(JSON.parse(report)).toMatchObject({ confirmed: [{ title: "Total is wrong" }] });
+    const jobs = (record.jobs ?? []).map((job) => `${job.id} ${job.role} ${job.state}`);
+    expect([...new Set(jobs)].toSorted()).toEqual([
+      "C1 investigator finished", "S1 reproducer finished", "plan planner finished",
+      "survey surveyor finished",
+    ]);
+    expect(record.charters).toEqual([
+      { id: "C1", area: "Home", origin: "survey", status: "done" },
+    ]);
     for (const recording of record.artifacts.recordings) expect(recording.video).toBeNull();
     const types = store.readEvents(record.id).map((event) => event.type);
     expect(types.at(-1)).toBe("session.done");

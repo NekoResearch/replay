@@ -28,6 +28,7 @@ import {
   type Suspicion,
   type SuspicionDraft,
 } from "./notebook.ts";
+import { JobMeter, JOBS_MAX } from "./ledger.ts";
 import {
   addChartersSchema,
   editorPrompt,
@@ -79,6 +80,7 @@ export interface MissionOptions {
   readonly onState: (state: MissionState) => void;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
   readonly retryDelayMs?: number;
+  readonly confirmsElsewhere?: boolean;
 }
 
 export type MissionEnd =
@@ -110,7 +112,6 @@ interface Job {
   readonly run: (job: Job) => Promise<void>;
 }
 
-const JOBS_MAX = 400;
 const SURVEY_ATTEMPTS_MAX = 2;
 const SURVEY_BUDGET_RATIO = 0.15;
 const JOB_FAILURES_MAX = 2;
@@ -170,6 +171,8 @@ export class Mission {
   private readonly halt = new AbortController();
   private readonly busy = new Set<string>();
   private readonly failures = new Map<string, number>();
+  private readonly meters = new Map<string, JobMeter>();
+  private surveySignedIn = false;
   private wake: () => void = () => undefined;
   private halted: { readonly end: MissionEnd; readonly detail: string } | null = null;
   private surveys = 0;
@@ -235,7 +238,8 @@ export class Mission {
     }
     const exploring = !this.windDown.aborted;
     const charter = exploring ? nextCharter(notebook) : null;
-    const suspicion = nextSuspicion(notebook, this.busy);
+    const suspicion = this.options.confirmsElsewhere === true
+      ? null : nextSuspicion(notebook, this.busy);
     const reproducing = [...this.busy].filter((id) => id.startsWith("S")).length;
     const keepOneExploring = charter !== null && this.options.parallel > 1 &&
       reproducing >= this.options.parallel - 1;
@@ -266,17 +270,22 @@ export class Mission {
   private async runJob(job: Job): Promise<void> {
     assert(this.busy.has(job.id), "a running job must be marked busy");
     assert(this.busy.size <= this.options.parallel, "running jobs must fit the worker pool");
-    this.emit("job", { id: job.id, role: job.role, state: "started" });
+    const { id, role } = job;
+    const meter = new JobMeter(id, role, Date.now());
+    this.meters.set(id, meter);
+    this.emit("job", { id, role, state: "started" });
     try {
       await job.run(job);
-      this.emit("job", { id: job.id, role: job.role, state: "finished" });
+      this.emit("job", { id, role, state: "finished", work: meter.end("finished", Date.now()) });
     } catch (error) {
       this.lastError = errorText(error);
-      this.emit("job", { id: job.id, role: job.role, state: "failed", error: this.lastError });
+      const work = meter.end("failed", Date.now());
+      this.emit("job", { id, role, state: "failed", error: this.lastError, work });
       if (error instanceof FatalModelError) this.stop(error.kind, error.message);
       if (!this.work.aborted) await this.checkTarget();
     } finally {
       this.busy.delete(job.id);
+      this.meters.delete(job.id);
       this.wake();
     }
     assert(!this.busy.has(job.id), "a finished job must release its worker");
@@ -353,7 +362,9 @@ export class Mission {
     });
     try {
       const first: BrowserSnapshot = await browser.launch();
-      await body(browser, toolbox, `CURRENT PAGE\n${renderPage(first, null)}`);
+      const page = renderPage(first, null);
+      toolbox.remember(page);
+      await body(browser, toolbox, `CURRENT PAGE\n${page}`);
       this.unhealthyProbes = 0;
     } finally {
       await Promise.allSettled([toolbox.close()]);
@@ -369,6 +380,7 @@ export class Mission {
   private emitStep(job: Job, step: StepEvent): void {
     assert(step.action.length > 0, "a step needs an action");
     assert(step.durationMs >= 0, "a step needs a duration");
+    this.meters.get(job.id)?.addStep(step.durationMs);
     this.emit("step", { job: job.id, role: job.role, ...step });
   }
 
@@ -387,6 +399,7 @@ export class Mission {
       turnsMax: ROLE_LIMITS[job.role].turnsMax,
       onText: (text) => this.emit("assistant", { job: job.id, role: job.role, text }),
       onUsage: (usage) => this.emit("usage", { ...usage }),
+      onTurn: (modelMs) => this.meters.get(job.id)?.addTurn(modelMs),
       ...(windDown === undefined ? {} : { windDown }),
       ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
     });
@@ -427,6 +440,7 @@ export class Mission {
     await this.withBrowser(job, null, path, signal, async (browser, toolbox, page) => {
       const saveLogin = async (): Promise<void> => {
         this.state = { ...this.state, login: await browser.storageState() };
+        this.surveySignedIn = toolbox.typedSecret;
       };
       const end = await this.loop(job, surveyorPrompt(this.options.brief, page, wanted), {
         ...toolbox.tools(),
@@ -549,19 +563,27 @@ export class Mission {
 
   private async reproduce(job: Job, claim: Suspicion): Promise<void> {
     const signal = this.jobSignal("reproducer");
+    const login = this.surveySignedIn && claim.signedOut !== true ? this.state.login : null;
+    const signedIn = login !== null;
+    const start = claim.startPath;
     let end: TurnLoopEnd | null = null;
     try {
-      await this.withBrowser(job, null, claim.startPath, signal, async (browser, toolbox, page) => {
-        const prompt = reproducerPrompt(this.options.brief, this.notebook, claim, page);
+      await this.withBrowser(job, login, start, signal, async (browser, toolbox, page) => {
+        const prompt = reproducerPrompt(this.options.brief, this.notebook, claim, page, signedIn);
         end = await this.loop(job, prompt, {
           ...toolbox.tools(),
           submit_verdict: {
             description: "Give your verdict on the claim. This ends your work.",
             schema: verdictSchema,
             run: async (verdict: Verdict) => {
-              const { outcome, steps, check } = verdict;
+              const { outcome, steps, check, intent } = verdict;
+              const proof = intent?.proof ?? null;
+              if (outcome === "not_a_bug" && (proof === null || !toolbox.hasSeen(proof))) {
+                return { text: `Error: "${proof}" is not on any page you saw. Copy a shorter ` +
+                  "piece exactly as the page shows it, or confirm the claim." };
+              }
               const reason = verdictReason(verdict);
-              const oracle = outcome === "confirmed"
+              const oracle = outcome === "confirmed" && !signedIn
                 ? await this.confirmedOracle(browser, toolbox, check)
                 : null;
               const evidence = toolbox.screenshots.slice(-3);

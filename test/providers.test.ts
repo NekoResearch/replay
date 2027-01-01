@@ -6,12 +6,14 @@ import { generateText } from "ai";
 import { createLanguageModel, ModelCatalog, pricingForModel } from "../src/server/providers.ts";
 import { PROVIDER_IDS, updateProviderKey } from "../src/server/settings.ts";
 import { isFatalProviderError, rateLimitDelayMs } from "../src/qa/turn-loop.ts";
+import { findReportedCost } from "../src/qa/usage.ts";
 
 const root = mkdtempSync(join(tmpdir(), "replay-providers-"));
 const realFetch = globalThis.fetch;
 const realEnv = { ...process.env };
 const requests: { url: string; key: string | null; body: string }[] = [];
 let windowSpent = false;
+let gatewayDown = false;
 
 const price = { input: "0.0000003", output: "0.0000012", input_cache_read: "0.000000007" };
 const models = [
@@ -21,6 +23,7 @@ const models = [
 ];
 
 function reply(url: string): Response {
+  if (gatewayDown && url.includes("gateway.test")) return new Response("no", { status: 503 });
   if (url.endsWith("/models")) return Response.json({ data: models });
   if (windowSpent) {
     const message = "Your Vercel Token Pass 5-hour limit is used up.";
@@ -32,7 +35,7 @@ function reply(url: string): Response {
     choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
     usage: {
       prompt_tokens: 100, completion_tokens: 5, total_tokens: 105,
-      prompt_tokens_details: { cached_tokens: 90 },
+      prompt_tokens_details: { cached_tokens: 90 }, cost: 0.25,
     },
   });
 }
@@ -61,7 +64,8 @@ afterAll(() => {
 
 test("Vercel lists tool-capable chat models with their cached price", async () => {
   const catalog = await new ModelCatalog().snapshot(true);
-  expect(catalog.providers.length).toBe(PROVIDER_IDS.length);
+  expect(catalog.providers.map((provider) => provider.id) as string[])
+    .toEqual(PROVIDER_IDS.filter((id) => id !== "gateway"));
   expect(catalog.defaultModel).toBe("vercel/deepseek/deepseek-v4.1-flash");
   expect(catalog.models.filter((model) => model.providerId === "vercel").map((model) => model.id))
     .toEqual(["vercel/deepseek/deepseek-v4.1-flash"]);
@@ -84,4 +88,31 @@ test("Vercel runs go to the gateway and a spent window is fatal", async () => {
     .catch((caught: unknown) => caught);
   expect(isFatalProviderError(error)).toBe(true);
   expect(rateLimitDelayMs(error)).toBeNull();
+});
+
+test("a gateway run sends its token to the configured address and takes its cost", async () => {
+  process.env["REPLAY_GATEWAY_TOKEN"] = "rpl_test-token";
+  expect(() => createLanguageModel("gateway/deepseek-v4.1-flash")).toThrow("REPLAY_GATEWAY_URL");
+  process.env["REPLAY_GATEWAY_URL"] = "file:///etc/passwd";
+  expect(() => createLanguageModel("gateway/deepseek-v4.1-flash")).toThrow("http or https");
+  process.env["REPLAY_GATEWAY_URL"] = "http://gateway.test/v1/";
+  const catalog = await new ModelCatalog().snapshot(true);
+  expect(catalog.providers.find((provider) => provider.id === "gateway")?.configured).toBe(true);
+  expect(requests.map((request) => request.url)).toContain("http://gateway.test/v1/models");
+  windowSpent = false;
+  const model = createLanguageModel("gateway/deepseek-v4.1-flash");
+  const { usage } = await generateText({ model, prompt: "hi", maxRetries: 0 });
+  const sent = requests.at(-1);
+  expect(sent?.url).toBe("http://gateway.test/v1/chat/completions");
+  expect(sent?.key).toBe("Bearer rpl_test-token");
+  expect(findReportedCost(undefined, usage.raw)).toBe(0.25);
+});
+
+test("a gateway that does not answer is reported, not hidden behind example models", async () => {
+  process.env["REPLAY_GATEWAY_TOKEN"] = "rpl_test-token";
+  process.env["REPLAY_GATEWAY_URL"] = "http://gateway.test/v1";
+  gatewayDown = true;
+  await expect(new ModelCatalog().snapshot(true)).rejects.toThrow("Replay gateway");
+  gatewayDown = false;
+  expect((await new ModelCatalog().snapshot(true)).error).toBeNull();
 });

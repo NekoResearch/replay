@@ -49,12 +49,16 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
 3. **Investigate.** Each investigator owns one charter and one browser context that starts from
    the survey's login state. It files a suspicion the moment something looks wrong.
 4. **Reproduce.** A different agent receives the claim, not the reasoning, and tries to make it
-   happen again in a clean context with its own data. It answers `confirmed`, `not_reproduced`,
+   happen again in a clean context with its own data. The context starts with the survey's login when
+   the survey typed a password, unless the claim sets `signedOut`. A claim tried with that login is
+   never saved as a regression, because its steps do not sign in. It answers `confirmed`, `not_reproduced`,
    `not_a_bug` or `blocked`. It never resets or stops the target. `confirmed` and `not_a_bug`
    both need a tested answer to "could this be by design?": the strongest explanation, what was
    done in the application to test it, and whether it held. Only the application counts as proof,
    not knowledge of the product. The verdict schema refuses an answer that has no test or that
-   contradicts it. An inconclusive test leaves the claim confirmed. The answer is part of `reason`.
+   contradicts it. `not_a_bug` must also quote the application, and the quote is compared with the
+   last 40 page states that job was shown. This proves the words were there, not that they explain
+   the behaviour. An inconclusive test leaves the claim confirmed. The answer is part of `reason`.
 5. **Replan.** When charters run out and time remains, the planner reads the notebook and writes
    more. Investigators may also propose follow-ups.
 6. **Report.** One model call groups duplicates. Every suspicion appears with its outcome and the
@@ -103,7 +107,8 @@ interface Charter {
   status: "queued" | "running" | "done" | "interrupted"; outcome: string | null;
 }
 interface Suspicion {
-  id; charterId; title; severity; expected; actual; steps: string[]; startPath; evidence: string[];
+  id; charterId; title; severity; expected; actual; steps: string[]; startPath; signedOut?: boolean;
+  evidence: string[];
   reproduction: Reproduction | null;
 }
 interface Reproduction {
@@ -124,11 +129,14 @@ change, and is enough to resume a session after a restart.
 | Module | Job |
 | --- | --- |
 | `src/qa/notebook.ts` | state, transitions, scheduling rules, prompt rendering |
+| `src/qa/ledger.ts` | what one job cost: total, model and tool time, turns and steps |
 | `src/qa/turn-loop.ts` | bounded model loop: deadline, budget, transcript compaction, screenshots |
 | `src/qa/tools.ts` | tool schemas and execution over browser, shell and source |
 | `src/qa/roles.ts` | prompts and tool sets for surveyor, investigator, reproducer, planner, editor |
 | `src/qa/mission.ts` | worker pool that runs a whole session over a notebook |
 | `src/qa/report.ts` | notebook to findings, summary and regressions |
+| `src/qa/carry.ts` | checks notes from an earlier session and turns them into a starting notebook |
+| `src/qa/reproduce.ts` | one reproducer for one claim, without a session |
 | `src/server/browser.ts` | Playwright driver used by both lanes |
 | `src/verifier/scenario-runner.ts` | fresh-state replay of claims and regressions |
 | `src/server/manager.ts` | session lifecycle: normalise, queue, provision, run, persist |

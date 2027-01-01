@@ -19,6 +19,7 @@ export const PROVIDER_IDS = [
   "zai",
   "opencode",
   "vercel",
+  "gateway",
 ] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 export type ModelSource = "settings" | "env" | "default";
@@ -58,6 +59,7 @@ const ENV_KEYS: Record<ProviderId, readonly string[]> = {
   zai: ["ZAI_API_KEY"],
   opencode: ["OPENCODE_API_KEY"],
   vercel: ["AI_GATEWAY_API_KEY", "VERCEL_AI_API_KEY"],
+  gateway: ["REPLAY_GATEWAY_TOKEN"],
 };
 
 let cache: StoredSettings | null = null;
@@ -90,6 +92,7 @@ function emptyKeys(): Record<ProviderId, string | null> {
     zai: null,
     opencode: null,
     vercel: null,
+    gateway: null,
   };
   assert(Object.keys(keys).length === PROVIDER_IDS.length, "every provider needs a key slot");
   return keys;

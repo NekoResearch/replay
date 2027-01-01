@@ -177,7 +177,8 @@ Run target commands as `replay <command>`. Every command accepts `--root <dir>` 
 | `down` | `--all` | Destroy one instance, or every instance for the root. |
 | `exec` | `--service <name>`, command after `--` | Run a command inside the instance. Non-zero exit codes fail the CLI command. |
 | `verify` | `--mode <id>` | Run the build, boot, probe, reset, probe and destroy loop. |
-| `check` | `--mode <id>`, `--base <ref>`, `--claim <ids>`, `--regression <ids>`, `--artifacts <dir>`, `--timeout-ms <n>`, `--browser-engine <engine>`, `--shell-driver <driver>`, `--fault-plan <name>` | Model-free deterministic claims and regressions with evidence. |
+| `check` | `--mode <id>`, `--base <ref>`, `--claim <ids>`, `--regression <ids>`, `--attach <name>`, `--artifacts <dir>`, `--timeout-ms <n>`, `--browser-engine <engine>`, `--shell-driver <driver>`, `--fault-plan <name>` | Model-free deterministic claims and regressions with evidence. |
+| `reproduce` | `--claim <file>`, `--url <url>`, `--model <id>`, `--artifacts <dir>` | Try one claimed bug in a clean browser and print a verdict. Uses a model. |
 | `help`, `--help` | | Print usage. |
 
 Argument tokens are capped at 256. Docker query commands have fixed timeouts: 15 seconds for `docker info`, 10 seconds for image or inspection queries and 30 seconds for other captures. Port allocation retries up to five times. Health polling runs every 250 milliseconds. Health probe bodies are read up to 256 KiB and then cancelled. `exec` uses `max(readyTimeoutMs, 120 seconds)`.
@@ -186,11 +187,19 @@ Argument tokens are capped at 256. Docker query commands have fixed timeouts: 15
 
 `replay check --root <dir>` needs no model provider and no web server. It builds once, starts one fresh instance, evaluates the claims in `verify.json` and the saved regressions from fresh state, and destroys the instance. A regression passes when its defect no longer appears. `--claim` and `--regression` accept comma-separated ids. A check with nothing selected is a usage error.
 
+`--attach <name>` checks an instance that is already running. Nothing is built, and the instance stays up afterwards.
+
 Artifacts go to `<root>/.replay/.state/verify/checks/<check-id>/`: `report.json`, evidence per check, and Playwright and pytest exports when regressions are selected. The newest 20 directories are kept. `--artifacts <dir>` picks another directory. `--base` is required for `differential_json`. The default timeout is 900,000 ms, from 1,000 to 3,600,000.
 
 The exported tests run outside Replay against `REPLAY_TARGET_URL`. The Playwright export prefers the configured `baseURL`. The pytest export falls back to `http://127.0.0.1:4174/`. An export skips scenarios it cannot express, such as shell steps; use `replay check` for those.
 
 Exit codes: `0` passed, `1` failed or cleanup failure, `2` usage or input error, `3` blocked, `4` inconclusive. See [design/check-runner.md](design/check-runner.md).
+
+### Trying one claim
+
+`replay reproduce --claim claim.json --url http://127.0.0.1:3000 --model <id> --json` gives one suspected bug to a reproducer. It needs no session and no web server. Cloud runs use it to confirm a bug on a clean copy of the machine.
+
+The file holds `{ instruction, surfaces, claim }`. `surfaces` is text or `null`. `claim` has `title`, `severity`, `steps`, `expected`, `actual`, `startPath` and an optional `signedOut`. The answer has `outcome` (`confirmed`, `not_reproduced`, `not_a_bug` or `blocked`), `reason`, `steps`, `evidence` and `costUsd`. Evidence paths are relative to `--artifacts`, which defaults to `replay-claim`. A try stops after 6 minutes, and one without a verdict is `blocked`.
 
 ### Target state and labels
 
@@ -265,6 +274,7 @@ Supported providers:
 | `zai` | Z.AI | `glm-4.7` | `ZAI_API_KEY` |
 | `opencode` | OpenCode (Go subscription) | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` |
 | `vercel` | Vercel AI Gateway | `deepseek/deepseek-v4.1-flash` | `AI_GATEWAY_API_KEY`, `VERCEL_AI_API_KEY` |
+| `gateway` | Replay gateway | `deepseek-v4.1-flash` | `REPLAY_GATEWAY_TOKEN`, with `REPLAY_GATEWAY_URL` |
 
 Model ids use `provider/model` or `provider/model#variant`. A key saved in Settings overrides an environment key. The model used by a run is the requested model, then the model saved in Settings, then `REPLAY_AGENT_MODEL`, then the catalog default. Catalog defaults are chosen in this order among configured providers: `opencode/deepseek-v4.1-flash`, `vercel/deepseek/deepseek-v4.1-flash`, `zai/glm-4.7`, `openrouter/deepseek/deepseek-v4.1-flash-1214`, `openai/gpt-4.1-mini`, `anthropic/claude-sonnet-4-5`, `google/gemini-2.5-flash`.
 
@@ -312,7 +322,7 @@ All request bodies are JSON objects of at most 64,000 bytes. Errors return `{ "e
 | `GET /api/sessions` | | `{ sessions }`. Up to 100 newest sessions. |
 | `POST /api/sessions` | Session request | `201 { sessions, groupId }`. |
 | `GET /api/sessions/:id` | | `{ session, events }`. |
-| `GET /api/sessions/:id/notebook` | | `{ notebook }` with charters, suspected defects and their outcomes, or `null`. |
+| `GET /api/sessions/:id/notebook` | | `{ notebook }` with charters, suspected defects and their outcomes, or `null`. With `?full=1`, the whole notebook with typed secrets hidden. |
 | `POST /api/sessions/:id/stop` | | `{ stopped: boolean }`. |
 | `POST /api/sessions/:id/pause` | | `{ paused: boolean }`. Holds every job before its next model turn. |
 | `POST /api/sessions/:id/resume` | | `{ paused: boolean }`. Continues a paused session. |
@@ -340,6 +350,8 @@ Target values: `name` is 1 to 80 characters, `url` is a valid HTTP or HTTPS URL 
 | `recording` | `full` or `fast`. Default `full`. |
 | `targetRoot` | Optional local target root path, up to 500 characters. Used for verification profile, fresh target lifecycle and telemetry. |
 | `targetInstance` | Optional instance name matching `^[a-z0-9][a-z0-9-]{0,31}$`. Not allowed with fresh targets. |
+| `notes` | Optional `{ notebook, changedFiles }` from an earlier session. Unsettled and confirmed bugs are tried again, and areas the changed files do not touch are not explored again. |
+| `confirmsElsewhere` | Optional. File suspected bugs but do not reproduce them, because the caller runs `replay reproduce` on copies. |
 | `verification` | Optional object: `kind` (`bootstrap`, `commit`, `pr`, `explore`), `revision`, `base`, `freshTargets`, `resetPolicy: "fresh"`, `mode`, `discoveryArms` and `driverConfig`. `bootstrap`, `commit` and `pr` require fresh targets; `explore` defaults to shared URL. `discoveryArms` is `"black-box"`, `"white-box"`, `"both"`, an array of 1 or 2 arms or a comma-separated string; defaults are black-box for bootstrap/explore, white-box for commit and both for pr. An explicit white-box arm without an attached repository fails with `400`. `driverConfig.browser` accepts `{ driver: "playwright", engine: "chromium" | "firefox" | "webkit" }`; `driverConfig.shell` accepts `{ driver: "target-exec" | "remote-http", enabled }`; `driverConfig.faults` accepts `{ plan: string | null }`. Profile `proxy_faults` is enabled by its non-empty rule list rather than a request flag. |
 
 Fresh verification requires `targetRoot` or a saved target with `repoRoot`. It builds the target once per target root, target id and revision, allocates one dedicated target instance per session, and verifies revision, image id, mode and loopback entry URL before launching the browser. The revision must match the checked-out HEAD of the target root; a different revision is rejected before launch. Each fresh lease is released on completion, failure or stop.
@@ -378,6 +390,9 @@ The type is `SessionRecord` in `src/server/types.ts`. The main fields are:
 | `unverifiedFindings` | Suspected defects whose reproduction did not finish, with the reason. |
 | `dismissedFindings` | Suspected defects that did not reproduce or are not defects, with the reason. |
 | `checks` | Result of the deterministic lane, or `null`. |
+| `duplicates` | Groups of suspected bug ids that one fix would resolve. |
+| `jobs` | One entry per ended job: `id`, `role`, `state`, `startedAt`, `durationMs`, `modelMs` (waiting for the model, retries included), `toolMs`, `turns` and `steps`. At most 400. |
+| `charters` | `id`, `area`, `origin` and `status` of every charter. The full text is in `report.json`. |
 | `candidateReport` | Confirmed and unverified findings in one bounded list for clients. |
 | `completionReason` | `completed`, `deadline` or `token_budget`. |
 | `error`, `failureKind` | Cause of a failed session. |
@@ -424,7 +439,8 @@ Run session commands as `replay <command>`. They call the same HTTP API. Set `RE
 | `health` | | Print `/api/health`. |
 | `list` | `--json` | List sessions. |
 | `show <id>` | `--json` | Show one session and its step events. |
-| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--parallel 1..8`, `--time-budget-ms MS`, `--max-cost-usd USD`, `--max-tokens N`, `--arms black-box\|white-box\|both`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--fault-plan NAME`, `--wait`, `--timeout 1..15000`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `run` | `--url URL` (optional for fresh verification), `--instruction TEXT`, `--parallel 1..8`, `--time-budget-ms MS`, `--max-cost-usd USD`, `--max-tokens N`, `--arms black-box\|white-box\|both`, `--fast`, `--target-root DIR`, `--target-instance NAME`, `--kind bootstrap\|commit\|pr\|explore`, `--fresh-targets\|--no-fresh-targets`, `--revision REF`, `--base REF`, `--mode ID`, `--browser-engine chromium\|firefox\|webkit`, `--shell\|--no-shell`, `--shell-driver target-exec\|remote-http`, `--fault-plan NAME`, `--notes FILE`, `--confirm-elsewhere`, `--wait`, `--timeout 1..15000`, `--json` | Start a session. With `--wait`, poll until every session is terminal. Exit code is `0` only when every session is `completed` with verdict `passed`. |
+| `notebook <id>` | | Print the full notes of a session as JSON. Save them for a later `--notes`. |
 | `stop <id>` | | Stop a running session. |
 | `pause <id>` | | Pause every job before its next model turn. |
 | `resume <id>` | | Resume a paused session. |

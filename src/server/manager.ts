@@ -1,6 +1,7 @@
 import { resolveDiscoveryArms, ArmPolicyError, type DiscoveryArm } from "../core/arms.ts";
 import { assert } from "../manifest.ts";
-import { viewNotebook, type NotebookView } from "../qa/notebook.ts";
+import { carryNotebook } from "../qa/carry.ts";
+import { viewNotebook, type Notebook, type NotebookView } from "../qa/notebook.ts";
 import { SecretMask } from "../qa/secrets.ts";
 import { PauseGate } from "../verifier/human-control.ts";
 import {
@@ -156,7 +157,7 @@ function createRecord(
 ): SessionRecord {
   assert(shared.startedAt > 0, "a session needs a start time");
   assert(arm === "black-box" || source !== null, "white-box needs a repository");
-  const { target, verification, repoRoot, ...plain } = input;
+  const { target, verification, repoRoot, notes, ...plain } = input;
   return {
     ...plain,
     ...shared,
@@ -299,6 +300,15 @@ export class SessionManager {
     return viewNotebook(new SecretMask(state.secrets).hideNotebook(state.notebook));
   }
 
+  fullNotebook(id: string): Notebook | null {
+    assert(id.length > 0, "a notebook needs a session id");
+    const state = readMissionState(this.store, id);
+    if (state === null) return null;
+    const notebook = new SecretMask(state.secrets).hideNotebook(state.notebook);
+    assert(notebook.version === 1, "an exported notebook keeps its version");
+    return notebook;
+  }
+
   async start(raw: unknown): Promise<StartSessionsResponse> {
     const input = parseSessionInput(raw, this.targets);
     const chromium = chromiumStatus();
@@ -321,6 +331,10 @@ export class SessionManager {
       createRecord(input, shared, arm, index === 0, source));
     for (const record of sessions) {
       this.store.create(record);
+      if (input.notes !== null) {
+        const notebook = carryNotebook(input.notes);
+        this.store.writeAgentState(record.id, { notebook, login: null, secrets: [] });
+      }
       this.queued.set(record.id, record);
     }
     this.drainQueue();

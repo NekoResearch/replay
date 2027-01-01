@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { UsageError } from "../errors.ts";
+import { TargetError, UsageError } from "../errors.ts";
 import { assert, ManifestError, resolveMode, type TargetManifest } from "../manifest.ts";
 import { readInstanceState, readManifest, targetPaths, type TargetPaths } from "../state.ts";
 import { buildTarget, downTarget, prepareTargetSnapshot, upTarget } from "../target.ts";
@@ -46,6 +46,7 @@ export interface CheckRunOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly instance?: string;
+  readonly attach?: boolean;
 }
 
 export interface CheckCleanup {
@@ -90,6 +91,7 @@ interface CheckInput {
   readonly signal: AbortSignal | undefined;
   readonly checkId: string;
   readonly instanceName: string;
+  readonly isAttached: boolean;
   readonly artifactsDir: string;
 }
 
@@ -378,6 +380,7 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
     signal: options.signal,
     checkId,
     instanceName: options.instance ?? checkInstanceName(checkId),
+    isAttached: options.attach === true,
   };
   const artifactsDir = prepareArtifactsDir(paths.root, options.artifactsDir, checkId);
   assert(artifactsDir.length > 0, "check needs an artifacts directory");
@@ -402,9 +405,23 @@ class CheckRuntime {
     assert(input.instanceName.length > 0, "check runtime needs an instance name");
   }
 
+  private async attach(): Promise<void> {
+    const { paths, manifest, instanceName } = this.input;
+    const state = readInstanceState(paths, instanceName);
+    if (state === null) throw new TargetError(`no such target instance: ${instanceName}`);
+    this.revision = state.rev;
+    this.entryUrl = state.entryUrl;
+    if (this.input.profile?.reset.strategy === "snapshot") {
+      await prepareTargetSnapshot(paths, manifest, instanceName);
+    }
+    assert(this.entryUrl.length > 0, "an attached target needs an entry URL");
+    assert(!this.started, "an attached target is not ours to remove");
+  }
+
   async start(): Promise<void> {
     const { paths, manifest, instanceName, modeId, signal } = this.input;
     signal?.throwIfAborted();
+    if (this.input.isAttached) return this.attach();
     this.revision = (await buildTarget(paths, manifest)).rev;
     signal?.throwIfAborted();
     this.started = true;
@@ -469,7 +486,7 @@ class CheckRuntime {
       await downTarget(paths, manifest, { name, all: false })
         .catch((caught: unknown) => { error ??= `cleanup failed: ${errorMessage(caught)}`; });
     }
-    const removed = readInstanceState(paths, name) === null;
+    const removed = this.input.isAttached || readInstanceState(paths, name) === null;
     if (!removed) error ??= "target instance still exists after cleanup";
     assert(removed || error !== null, "failed cleanup must report an error");
     return { removed, error };

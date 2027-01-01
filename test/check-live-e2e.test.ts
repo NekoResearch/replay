@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromiumStatus } from "../src/server/chromium.ts";
 import { readManifest, targetPaths } from "../src/state.ts";
-import { statusTarget } from "../src/target.ts";
+import { downTarget, statusTarget, upTarget } from "../src/target.ts";
 import { checkExitCode, runCheck } from "../src/verifier/check.ts";
 import { parseOracle } from "../src/verifier/oracle.ts";
 import {
@@ -148,6 +148,26 @@ describe("deterministic check runner live e2e", () => {
     const paths = targetPaths(fixtureRoot);
     const manifest = readManifest(paths);
     expect(await statusTarget(paths, manifest, null)).toEqual([]);
+  }, 180_000);
+
+  test("checks a running instance and leaves it running", async () => {
+    if (!dockerAvailable || !chromiumAvailable) {
+      return;
+    }
+    writeFixture();
+    const paths = targetPaths(fixtureRoot);
+    const manifest = readManifest(paths);
+    const options = { root: fixtureRoot, instance: "warm", attach: true };
+    await expect(runCheck(options)).rejects.toThrow("no such target instance");
+    await upTarget(paths, manifest, { name: "warm", port: null, skipBuild: false, mode: null });
+    try {
+      const result = await runCheck(options);
+      expect(result.verdict).toBe("passed");
+      expect(result.cleanup).toEqual({ removed: true, error: null });
+      expect((await statusTarget(paths, manifest, "warm"))[0]?.healthy).toBe(true);
+    } finally {
+      await downTarget(paths, manifest, { name: "warm", all: false });
+    }
   }, 180_000);
 
   test("blocks a claim that needs the shell when the shell is off", async () => {
