@@ -76,7 +76,7 @@ To test the packaged build from a local tarball:
 ```sh
 bun run build
 bun pm pack --destination /tmp/replay-pack
-bun add -g /tmp/replay-pack/nekoresearch-replay-0.1.0.tgz
+bun add -g /tmp/replay-pack/nekoresearch-replay-0.2.0.tgz
 ```
 
 ## Targets
