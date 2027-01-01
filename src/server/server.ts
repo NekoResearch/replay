@@ -5,7 +5,6 @@ import { assert } from "../manifest.ts";
 import { isSourceCheckout } from "../layout.ts";
 import { seedSelfHostTarget, TargetInputError, TargetStore } from "./targets.ts";
 import { SessionInputError, SessionManager } from "./manager.ts";
-import { TakeoverInputError, TakeoverStateError } from "../verifier/takeover.ts";
 import { ModelCatalog, type CatalogSnapshot } from "./providers.ts";
 import {
   clearProviderKey,
@@ -14,13 +13,14 @@ import {
   updateProviderKey,
 } from "./settings.ts";
 import { repoRoot, SessionStore } from "./store.ts";
-import type { StartSessionRequest } from "./types.ts";
 import { handleTargetAuxApi } from "./runtime-api.ts";
 
 const MAX_BODY_BYTES = 64_000;
 const SERVER_IDLE_TIMEOUT_SECONDS = 255;
 const DEFAULT_PORT = 4174;
 const DEFAULT_HOST = "127.0.0.1";
+const ARTIFACTS_LISTED_MAX = 5_000;
+const ARTIFACT_DIRS_MAX = 1_000;
 const SSE_HEARTBEAT_MS = 15_000;
 const TERMINAL_STATUSES = new Set(["completed", "completed_deadline", "failed", "stopped"]);
 
@@ -566,21 +566,19 @@ async function handleCatalogApi(
   return null;
 }
 
-async function handleSessionControl(
-  request: Request,
+function handleSessionControl(
   id: string,
   rest: string,
   method: string,
   store: SessionStore,
   manager: SessionManager,
-): Promise<Response | null> {
+): Response | null {
   assert(id.length > 0, "session control needs an id");
   if (method !== "POST") {
     return null;
   }
   if (!store.exists(id)) {
-    const known = rest === "stop" || rest === "pause" || rest === "resume" ||
-      rest === "takeover";
+    const known = rest === "stop" || rest === "pause" || rest === "resume";
     return known ? errorResponse("session not found", 404) : null;
   }
   if (rest === "stop") {
@@ -591,20 +589,6 @@ async function handleSessionControl(
   }
   if (rest === "resume") {
     return jsonResponse({ paused: manager.resume(id) });
-  }
-  if (rest === "takeover") {
-    try {
-      const body = await readJsonObject(request);
-      return jsonResponse(await manager.takeover(id, body));
-    } catch (error) {
-      if (error instanceof SessionInputError || error instanceof TakeoverInputError) {
-        return errorResponse(error.message, 400);
-      }
-      if (error instanceof TakeoverStateError) {
-        return errorResponse(error.message, 409);
-      }
-      throw error;
-    }
   }
   return null;
 }
@@ -638,57 +622,32 @@ interface ArtifactEntry {
   readonly modifiedAt: number;
 }
 
-function collectArtifacts(
-  dir: string,
-  relative: string,
-  output: ArtifactEntry[],
-  depth: number,
-): void {
-  assert(depth >= 0 && depth <= 6, "artifact walk depth must stay bounded");
-  if (output.length >= 500) {
-    return;
-  }
-  let names: string[];
-  try {
-    names = readdirSync(dir).sort();
-  } catch {
-    return;
-  }
-  for (const name of names.slice(0, 200)) {
-    if (output.length >= 500) {
-      break;
-    }
-    const full = resolve(dir, name);
-    const rel = relative.length === 0 ? name : `${relative}/${name}`;
-    let stat;
-    try {
-      stat = lstatSync(full);
-    } catch {
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      continue;
-    }
-    if (stat.isDirectory()) {
-      if (depth < 6) {
-        collectArtifacts(full, rel, output, depth + 1);
-      }
-      continue;
-    }
-    if (stat.isFile()) {
-      output.push({ path: rel, bytes: stat.size, modifiedAt: stat.mtimeMs });
+function collectArtifacts(root: string): ArtifactEntry[] {
+  assert(root.length > 0, "artifact listing needs a root");
+  const pending = [root];
+  const output: ArtifactEntry[] = [];
+  for (let index = 0; index < pending.length && index < ARTIFACT_DIRS_MAX; index += 1) {
+    const dir = pending[index] ?? root;
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = resolve(dir, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      if (!entry.isFile() || output.length >= ARTIFACTS_LISTED_MAX) continue;
+      const { size, mtimeMs } = lstatSync(full);
+      output.push({ path: full.slice(root.length + 1), bytes: size, modifiedAt: mtimeMs });
     }
   }
+  assert(output.length <= ARTIFACTS_LISTED_MAX, "artifact listing must stay bounded");
+  return output;
 }
 
 function artifactManifestResponse(store: SessionStore, id: string): Response | null {
   if (!store.exists(id)) {
     return errorResponse("session not found", 404);
   }
-  const artifacts: ArtifactEntry[] = [];
-  collectArtifacts(store.artifactsDir(id), "", artifacts, 0);
-  const sorted = artifacts.sort((left, right) => left.path.localeCompare(right.path));
-  assert(sorted.length <= 500, "artifact manifest must stay bounded");
+  const sorted = collectArtifacts(store.artifactsDir(id))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  assert(sorted.length <= ARTIFACTS_LISTED_MAX, "artifact manifest must stay bounded");
   return jsonResponse({ artifacts: sorted });
 }
 
@@ -706,8 +665,7 @@ async function handleSessionApi(
   if (pathname === "/api/sessions" && method === "POST") {
     try {
       const body = await readJsonObject(request);
-      const raw = body as Partial<StartSessionRequest>;
-      return jsonResponse(await manager.start(raw), 201);
+      return jsonResponse(await manager.start(body), 201);
     } catch (error) {
       if (error instanceof SessionInputError) {
         return errorResponse(error.message, 400);
@@ -726,12 +684,15 @@ async function handleSessionApi(
     const detail = manager.detail(id);
     return detail === null ? errorResponse("session not found", 404) : jsonResponse(detail);
   }
-  const controlResponse = await handleSessionControl(request, id, rest, method, store, manager);
+  const controlResponse = handleSessionControl(id, rest, method, store, manager);
   if (controlResponse !== null) {
     return controlResponse;
   }
   if (rest === "events" && method === "GET") {
     return sessionEventsResponse(request, url, id, store, manager);
+  }
+  if (rest === "notebook" && method === "GET") {
+    return jsonResponse({ notebook: manager.notebook(id) });
   }
   if (rest === "artifacts" && method === "GET") {
     return artifactManifestResponse(store, id) ?? errorResponse("session not found", 404);
@@ -768,26 +729,6 @@ async function handleApi(
   const catalogResponse = await handleCatalogApi(request, method, pathname, url, catalog);
   if (catalogResponse !== null) {
     return catalogResponse;
-  }
-  const groupLinks = /^\/api\/groups\/(g-[a-z0-9-]+)\/cross-lens-links$/.exec(pathname);
-  if (groupLinks !== null && method === "GET") {
-    const groupId = groupLinks[1] ?? "";
-    try {
-      return jsonResponse({ groupId, links: manager.crossLensLinks(groupId) });
-    } catch (error) {
-      return errorResponse(`cross-lens links failed: ${String(error).slice(0, 200)}`, 400);
-    }
-  }
-  if (pathname === "/api/plans" && method === "POST") {
-    try {
-      const body = await readJsonObject(request);
-      return jsonResponse(await manager.plan(body as Partial<StartSessionRequest>));
-    } catch (error) {
-      if (error instanceof SessionInputError) {
-        return errorResponse(error.message, 400);
-      }
-      throw error;
-    }
   }
   return handleSessionApi(request, method, pathname, url, store, manager);
 }
@@ -850,13 +791,12 @@ export function startServer() {
     idleTimeout: SERVER_IDLE_TIMEOUT_SECONDS,
   });
   assert(server.port === port, "server must listen on configured port");
-  void manager.recover().catch((error: unknown) => {
-    process.stderr.write(`session recovery failed: ${messageOf(error)}\n`);
-  });
+  manager.recover();
   process.stdout.write(`Replay web: http://${hostname}:${port}\n`);
   return server;
 }
 
 if (import.meta.main) {
   startServer();
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => process.exit(0));
 }

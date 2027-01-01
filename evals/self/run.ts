@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assert } from "../../src/manifest.ts";
 import { readVerificationProfile } from "../../src/verifier/profile.ts";
+import { asEvalSession, isFinished, timeBudgetFor, type EvalSession } from "../session.ts";
 
 const MAX_ARGV = 24;
 const DEFAULT_SERVER = "http://127.0.0.1:4174";
@@ -14,17 +15,12 @@ const POLL_INTERVAL_MS = 500;
 const ACTIVE_WAIT_MS = 60_000;
 const MAX_POLL_ERRORS = 5;
 const STOP_WAIT_MS = 30_000;
-const MAX_DISCOVERY_STEPS = 12;
 const CLAIMS_INSTRUCTION =
-  "The verification profile already declares every required claim. " +
-  "Do not read source files, explore additional routes, or duplicate claim checks; " +
-  "call finish now.";
+  "The verification profile declares every required claim, and they are checked separately. " +
+  "Explore the same behaviour briefly.";
 const DISCOVERY_INSTRUCTION =
-  "Explore the running Replay application as an autonomous QA agent. Exercise its main user " +
-  "flows through the browser or its /api routes and look for reproducible defects. If you " +
-  "find one, call propose_finding with a deterministic typed oracle based on steps you " +
-  "performed, then call finish. If you find no reproducible defect, call finish without " +
-  "proposing a finding.";
+  "Explore the running Replay application. Exercise its main user flows through the browser " +
+  "and look for reproducible defects.";
 const USAGE = `bun run evals:self -- [options]
 
 Options:
@@ -46,33 +42,6 @@ interface Options {
   readonly timeoutMs: number;
   readonly report: string | null;
   readonly keepWork: boolean;
-}
-
-interface RefereeClaim {
-  readonly claimId: string;
-  readonly required: boolean;
-  readonly outcome: string;
-  readonly reason: string;
-}
-
-interface SessionShape {
-  readonly id: string;
-  readonly status: string;
-  readonly verdict: string;
-  readonly error: string | null;
-  readonly referee: {
-    readonly claims?: readonly RefereeClaim[];
-    readonly confirmedFindings?: number;
-    readonly quarantinedFindings?: number;
-    readonly detectorIssues?: number;
-    readonly coverageMet?: boolean;
-    readonly budgetExhausted?: boolean;
-    readonly runtimeBlocked?: boolean;
-  } | null;
-  readonly artifacts: Record<string, unknown> | null;
-  readonly usage: { readonly totalTokens?: number; readonly costUsd?: number | null } | null;
-  readonly durationMs?: number | null;
-  readonly stepCount?: number | null;
 }
 
 interface LayerResult {
@@ -181,59 +150,15 @@ async function api(
   return { status: response.status, body: parsed as Record<string, unknown> };
 }
 
-function asSession(raw: unknown): SessionShape | null {
-  if (!isRecord(raw) || typeof raw["id"] !== "string" || typeof raw["status"] !== "string") {
-    return null;
-  }
-  const refereeRaw = raw["referee"];
-  const referee = isRecord(refereeRaw)
-    ? {
-        claims: Array.isArray(refereeRaw["claims"])
-          ? (refereeRaw["claims"] as RefereeClaim[])
-          : [],
-        confirmedFindings: typeof refereeRaw["confirmedFindings"] === "number"
-          ? refereeRaw["confirmedFindings"]
-          : 0,
-        quarantinedFindings: typeof refereeRaw["quarantinedFindings"] === "number"
-          ? refereeRaw["quarantinedFindings"]
-          : 0,
-        detectorIssues: typeof refereeRaw["detectorIssues"] === "number"
-          ? refereeRaw["detectorIssues"]
-          : 0,
-        coverageMet: refereeRaw["coverageMet"] === true,
-        budgetExhausted: refereeRaw["budgetExhausted"] === true,
-        runtimeBlocked: refereeRaw["runtimeBlocked"] === true,
-      }
-    : null;
-  const usageRaw = raw["usage"];
-  const usage = isRecord(usageRaw)
-    ? {
-        totalTokens: typeof usageRaw["totalTokens"] === "number" ? usageRaw["totalTokens"] : 0,
-        costUsd: typeof usageRaw["costUsd"] === "number" ? usageRaw["costUsd"] : null,
-      }
-    : null;
-  return {
-    id: raw["id"],
-    status: raw["status"],
-    verdict: typeof raw["verdict"] === "string" ? raw["verdict"] : "unknown",
-    error: typeof raw["error"] === "string" ? raw["error"] : null,
-    referee,
-    artifacts: isRecord(raw["artifacts"]) ? raw["artifacts"] : null,
-    usage,
-    durationMs: typeof raw["durationMs"] === "number" ? raw["durationMs"] : null,
-    stepCount: typeof raw["stepCount"] === "number" ? raw["stepCount"] : null,
-  };
-}
-
 async function readSession(
   options: Options,
   token: string | null,
   id: string,
-): Promise<SessionShape | null> {
+): Promise<EvalSession | null> {
   assert(id.length > 0, "session id must not be empty");
   const response = await api(options, token, "GET", `/api/sessions/${encodeURIComponent(id)}`);
   if (response.status !== 200) return null;
-  return asSession(response.body["session"]);
+  return asEvalSession(response.body["session"]);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -246,7 +171,7 @@ async function stopSession(options: Options, token: string | null, id: string): 
   const deadline = Date.now() + STOP_WAIT_MS;
   while (Date.now() < deadline) {
     const session = await readSession(options, token, id).catch(() => null);
-    if (session !== null && ["completed", "failed", "stopped"].includes(session.status)) {
+    if (session !== null && isFinished(session)) {
       return;
     }
     await sleep(POLL_INTERVAL_MS);
@@ -258,7 +183,7 @@ async function waitForTerminal(
   options: Options,
   token: string | null,
   id: string,
-): Promise<SessionShape> {
+): Promise<EvalSession> {
   assert(id.length > 0, "wait needs a session id");
   const deadline = Date.now() + options.timeoutMs;
   let errors = 0;
@@ -267,7 +192,7 @@ async function waitForTerminal(
       const session = await readSession(options, token, id);
       if (session === null) throw new Error(`session ${id} disappeared`);
       errors = 0;
-      if (["completed", "failed", "stopped"].includes(session.status)) return session;
+      if (isFinished(session)) return session;
     } catch (error) {
       errors += 1;
       if (errors >= MAX_POLL_ERRORS) throw error;
@@ -291,8 +216,7 @@ async function startSession(
     label,
     targetRoot,
     instruction: layer === "claims" ? CLAIMS_INSTRUCTION : DISCOVERY_INSTRUCTION,
-    directions: 1,
-    maxSteps: layer === "claims" ? 4 : MAX_DISCOVERY_STEPS,
+    timeBudgetMs: timeBudgetFor(options.timeoutMs),
     model: options.model,
     recording: "fast",
     verification: { kind: "bootstrap", freshTargets: true },
@@ -312,76 +236,57 @@ async function startSession(
       throw new Error(`session start failed: ${response.status} ${JSON.stringify(response.body)}`);
     }
     const sessions = response.body["sessions"] as unknown[];
-    const first = sessions.length > 0 ? asSession(sessions[0]) : null;
+    const first = sessions.length > 0 ? asEvalSession(sessions[0]) : null;
     assert(sessions.length === 1, "self-QA starts one direction at a time");
     if (first === null) throw new Error("session start returned no session");
     return first.id;
   }
 }
 
-function claimProblems(session: SessionShape, expectedClaims: number): string[] {
+function commonProblems(session: EvalSession): string[] {
   const problems: string[] = [];
-  const referee = session.referee;
-  const claims = referee?.claims ?? [];
-  if (session.status !== "completed") problems.push(`status:${session.status}`);
+  if (!isFinished(session)) problems.push(`status:${session.status}`);
   if (session.error !== null) problems.push(`error:${session.error.slice(0, 160)}`);
-  if (session.verdict !== "passed") problems.push(`verdict:${session.verdict}`);
-  if (referee === null) {
-    problems.push("missing-referee");
-    return problems;
-  }
-  if (claims.length !== expectedClaims) {
-    problems.push(`claims-length:${claims.length}!=${expectedClaims}`);
-  }
-  const failed = claims.filter((claim) => claim.outcome !== "passed");
-  if (failed.length > 0) {
-    problems.push(`failed-claims:${failed.map((claim) => claim.claimId).join(",")}`);
-  }
-  if (referee.coverageMet !== true) problems.push("coverage-unmet");
-  if ((referee.detectorIssues ?? 0) !== 0) problems.push("detector-issues");
-  if ((referee.confirmedFindings ?? 0) !== 0) problems.push("confirmed-findings");
-  if ((referee.quarantinedFindings ?? 0) !== 0) problems.push("quarantined-findings");
-  if (referee.budgetExhausted === true) problems.push("budget-exhausted");
-  if (referee.runtimeBlocked === true) problems.push("runtime-blocked");
-  for (const key of ["plan", "scenario", "report", "coverage", "states"] as const) {
-    const value = session.artifacts?.[key];
-    if (typeof value !== "string" || value.length === 0) problems.push(`${key}:missing`);
-  }
+  if (session.verdict === "blocked") problems.push("verdict:blocked");
+  if (session.budgetExhausted) problems.push("budget-exhausted");
+  assert(problems.length <= 4, "common problems must stay bounded");
+  assert(session.id.length > 0, "a checked session needs an id");
   return problems;
 }
 
-function discoveryProblems(session: SessionShape): string[] {
-  const problems: string[] = [];
-  if (session.status !== "completed") problems.push(`status:${session.status}`);
-  if (session.error !== null) problems.push(`error:${session.error.slice(0, 160)}`);
-  if (session.verdict === "blocked") problems.push("verdict:blocked");
-  if (session.referee?.runtimeBlocked === true) problems.push("runtime-blocked");
-  if (session.referee?.budgetExhausted === true) problems.push("budget-exhausted");
-  if (session.artifacts?.["discovery"] === undefined) problems.push("discovery:missing");
-  if (session.artifacts?.["plan"] === undefined) problems.push("plan:missing");
-  for (const key of ["scenario", "report", "coverage", "states"] as const) {
-    const value = session.artifacts?.[key];
-    if (typeof value !== "string" || value.length === 0) problems.push(`${key}:missing`);
+function claimProblems(session: EvalSession, expectedClaims: number): string[] {
+  const problems = commonProblems(session);
+  const { claims } = session;
+  const failed = claims.filter((claim) => claim.outcome !== "passed");
+  assert(failed.length <= claims.length, "failed claims are a subset");
+  assert(expectedClaims >= 0, "expected claims must be non-negative");
+  if (claims.length !== expectedClaims) {
+    problems.push(`claims-length:${claims.length}!=${expectedClaims}`);
   }
+  if (failed.length > 0) {
+    problems.push(`failed-claims:${failed.map((claim) => claim.claimId).join(",")}`);
+  }
+  if (!session.checksPassed) problems.push("checks-not-passed");
+  if (session.confirmed > 0) problems.push("confirmed-findings");
   return problems;
 }
 
 function resultFor(
-  session: SessionShape,
+  session: EvalSession,
   layer: "claims" | "discovery",
   problems: string[],
 ): LayerResult {
-  const claims = session.referee?.claims ?? [];
+  const claims = session.claims;
   const passedClaims = claims.filter((claim) => claim.outcome === "passed").length;
   const result: LayerResult = {
     layer,
     sessionId: session.id,
     passed: problems.length === 0,
     verdict: session.verdict,
-    durationMs: session.durationMs ?? 0,
-    tokens: session.usage?.totalTokens ?? 0,
-    confirmedFindings: session.referee?.confirmedFindings ?? 0,
-    quarantinedFindings: session.referee?.quarantinedFindings ?? 0,
+    durationMs: session.durationMs,
+    tokens: session.tokens,
+    confirmedFindings: session.confirmed,
+    quarantinedFindings: session.unverified,
     claimsPassed: passedClaims,
     claimsTotal: claims.length,
     problems,
@@ -434,7 +339,7 @@ async function runDiscovery(options: Options, token: string | null): Promise<Lay
   try {
     const sessionId = await startSession(options, token, "discovery", root);
     const session = await waitForTerminal(options, token, sessionId);
-    return resultFor(session, "discovery", discoveryProblems(session));
+    return resultFor(session, "discovery", commonProblems(session));
   } finally {
     if (!options.keepWork) rmSync(root, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-import type { SessionRecord, SessionUsage, SessionVerdict } from "./types";
+import type { SessionStatus, SessionVerdict } from "./types";
 
 export function formatDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) {
@@ -34,6 +34,13 @@ export function formatClock(ts: number): string {
 
 export function truncate(value: string, limit: number): string {
   return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+export function statusLabel(status: SessionStatus): string {
+  if (status === "completed_deadline") {
+    return "Completed at time limit";
+  }
+  return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
 export function verdictLabel(verdict: SessionVerdict): string {
@@ -72,15 +79,4 @@ export function formatCost(value: number | null | undefined, estimated = false):
   const abs = Math.abs(value);
   const digits = abs === 0 ? 2 : abs < 0.0001 ? 6 : abs < 0.01 ? 4 : abs < 1 ? 3 : 2;
   return `${estimated ? "~" : ""}$${value.toFixed(digits)}`;
-}
-
-export function sessionUsage(session: SessionRecord): SessionUsage {
-  return session.usage ?? {
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    costUsd: null,
-    estimated: false,
-    steps: 0,
-  };
 }

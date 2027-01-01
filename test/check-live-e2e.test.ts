@@ -136,29 +136,14 @@ describe("deterministic check runner live e2e", () => {
     expect(result.claims.length).toBe(3);
     expect(result.claims.every((claim) => claim.outcome === "passed")).toBe(true);
     expect(result.regressions.length).toBe(1);
-    expect(result.regressions[0]?.candidateId).toBe(passing.id);
+    expect(result.regressions[0]?.regressionId).toBe(passing.id);
     expect(result.regressions[0]?.outcome).toBe("passed");
     expect(result.cleanup).toEqual({ removed: true, error: null });
     expect(checkExitCode(result)).toBe(0);
-    const files = ["plan.json", "scenario.json", "report.json", "coverage.json", "states.json"];
-    for (const file of files) {
-      expect(existsSync(join(artifactsDir, file))).toBe(true);
-    }
     expect(existsSync(join(artifactsDir, "exports", "regressions.playwright.ts"))).toBe(true);
     expect(existsSync(join(artifactsDir, "exports", "regressions.pytest.py"))).toBe(true);
-    const report = JSON.parse(readFileSync(join(artifactsDir, "report.json"), "utf8")) as {
-      sessionId: string;
-      referee: { verdict: string; coverageMet: boolean };
-    };
-    expect(report.sessionId).toBe(result.checkId);
-    expect(report.referee.verdict).toBe("passed");
-    expect(report.referee.coverageMet).toBe(true);
-    const coverage = JSON.parse(readFileSync(join(artifactsDir, "coverage.json"), "utf8")) as {
-      coverageMet: boolean;
-      regressions: Array<{ outcome: string }>;
-    };
-    expect(coverage.coverageMet).toBe(true);
-    expect(coverage.regressions[0]?.outcome).toBe("passed");
+    const report = JSON.parse(readFileSync(join(artifactsDir, "report.json"), "utf8")) as unknown;
+    expect(report).toEqual(JSON.parse(JSON.stringify(result)));
 
     const paths = targetPaths(fixtureRoot);
     const manifest = readManifest(paths);
@@ -181,7 +166,7 @@ describe("deterministic check runner live e2e", () => {
     expect(result.verdict).toBe("passed");
     expect(result.claims).toEqual([]);
     expect(result.regressions[0]?.outcome).toBe("passed");
-    expect(result.referee.coverageMet).toBe(true);
+    expect(result.coverageMet).toBe(true);
     expect(checkExitCode(result)).toBe(0);
   }, 180_000);
 
@@ -199,10 +184,10 @@ describe("deterministic check runner live e2e", () => {
       artifactsDir: join(artifactsRoot, "regressions-fail"),
     });
     expect(result.verdict).toBe("failed");
-    expect(result.regressions[0]?.outcome).toBe("confirmed");
-    expect(result.findings.length).toBe(1);
-    expect(result.findings[0]?.title).toContain("Marker bug is still active");
-    expect(result.referee.coverageMet).toBe(false);
+    expect(result.regressions[0]?.outcome).toBe("failed");
+    expect(result.regressions[0]?.title).toBe("Marker bug is still active");
+    expect(result.regressions[0]?.reproduced).toBe(2);
+    expect(result.coverageMet).toBe(false);
     expect(checkExitCode(result)).toBe(1);
   }, 180_000);
 

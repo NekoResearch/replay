@@ -129,7 +129,7 @@ function buildSessionCommands(
         session.id,
         session.instruction,
         session.targetUrl,
-        session.direction ?? "",
+        session.arm ?? "",
         session.verdict,
         session.status,
       ].join(" "),

@@ -9,7 +9,6 @@ import { DISTRIBUTED_CASES } from "./cases/distributed.ts";
 import { COMBINED_CASES } from "./cases/combined.ts";
 import { REQUIREMENTS } from "./cases/requirements.ts";
 
-export const EVAL_VERSION = 1;
 export const EVAL_CATEGORIES: readonly EvalCategory[] = [
   "backend",
   "frontend",

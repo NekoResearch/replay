@@ -67,10 +67,6 @@ export class SessionStore {
     return join(this.sessionDir(id), "artifacts");
   }
 
-  stepsDir(id: string): string {
-    return join(this.artifactsDir(id), "steps");
-  }
-
   metaFile(id: string): string {
     return join(this.sessionDir(id), META_FILE);
   }
@@ -94,40 +90,9 @@ export class SessionStore {
     const file = this.agentStateFile(id);
     const tmp = `${file}.tmp`;
     mkdirSync(this.sessionDir(id), { recursive: true });
-    writeFileSync(tmp, `${serialized}\n`);
+    writeFileSync(tmp, `${serialized}\n`, { mode: 0o600 });
     renameSync(tmp, file);
     assert(existsSync(file), "agent state file must exist after write");
-  }
-
-  ledgerFile(id: string): string {
-    return join(this.sessionDir(id), "ledger.jsonl");
-  }
-
-  writeLedger(id: string, events: readonly unknown[]): void {
-    assert(SESSION_ID_PATTERN.test(id), "ledger write needs a valid session id");
-    assert(Array.isArray(events), "ledger events must be an array");
-    assert(events.length <= 4_000, "ledger event count must stay bounded");
-    const lines = events.map((event) => JSON.stringify(event));
-    for (const line of lines) {
-      assert(line.length > 0 && line.length <= 512_000, "ledger line must stay bounded");
-    }
-    const file = this.ledgerFile(id);
-    mkdirSync(this.sessionDir(id), { recursive: true });
-    if (!existsSync(file)) {
-      writeFileSync(file, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
-    } else {
-      const existing = readFileSync(file, "utf8");
-      assert(existing.length <= 8_000_000, "existing ledger jsonl must stay bounded");
-      const existingCount = existing.split("\n").filter((line) => line.trim().length > 0).length;
-      if (existingCount > lines.length) {
-        const tmp = `${file}.tmp`;
-        writeFileSync(tmp, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
-        renameSync(tmp, file);
-      } else if (existingCount < lines.length) {
-        appendFileSync(file, `${lines.slice(existingCount).join("\n")}\n`);
-      }
-    }
-    assert(existsSync(file), "ledger jsonl must exist after write");
   }
 
   readAgentState(id: string): unknown {
@@ -156,7 +121,7 @@ export class SessionStore {
     assert(record.instruction.length > 0, "session needs an instruction");
     const dir = this.sessionDir(record.id);
     rmSync(dir, { recursive: true, force: true });
-    mkdirSync(this.stepsDir(record.id), { recursive: true });
+    mkdirSync(this.artifactsDir(record.id), { recursive: true });
     this.writeMeta(record);
   }
 

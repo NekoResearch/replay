@@ -67,9 +67,6 @@ export interface EvalCase {
   readonly expectedBugFailing: readonly string[];
   readonly instruction?: string;
   readonly kind?: EvalVerificationKind;
-  readonly directions?: number | "auto";
-  readonly expectedDirections?: number;
-  readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly shell?: boolean;
   readonly reset?: EvalReset;

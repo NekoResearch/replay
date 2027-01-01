@@ -10,7 +10,6 @@ const USAGE = `bun run evals:real:compare -- --baseline PATH --candidate PATH [o
 Options:
   --baseline PATH   Baseline real eval report JSON
   --candidate PATH  Candidate real eval report JSON
-  --data-dir PATH   Session store directory (default data/web-sessions)
   --json PATH       Write comparison JSON
   --markdown PATH   Write comparison Markdown
   --help            Show this help
@@ -19,14 +18,8 @@ Options:
 interface CompareOptions {
   readonly baseline: string;
   readonly candidate: string;
-  readonly dataDir: string;
   readonly json: string | null;
   readonly markdown: string | null;
-}
-
-interface SessionPlanInfo {
-  readonly hasPlan: boolean;
-  readonly checks: number;
 }
 
 interface Row {
@@ -34,7 +27,6 @@ interface Row {
   readonly variant: string;
   readonly baseline: EvalVariantResult | null;
   readonly candidate: EvalVariantResult | null;
-  readonly plan: SessionPlanInfo;
 }
 
 function flagValue(argv: readonly string[], name: string): string | null {
@@ -55,14 +47,11 @@ function parseOptions(argv: readonly string[]): CompareOptions | null {
   if (baseline === null || candidate === null) {
     throw new Error("--baseline and --candidate reports are required");
   }
-  const dataDirRaw = flagValue(argv, "--data-dir") ??
-    resolve(import.meta.dir, "../../data/web-sessions");
   const json = flagValue(argv, "--json");
   const markdown = flagValue(argv, "--markdown");
   return {
     baseline: resolve(baseline),
     candidate: resolve(candidate),
-    dataDir: resolve(dataDirRaw),
     json: json === null ? null : resolve(json),
     markdown: markdown === null ? null : resolve(markdown),
   };
@@ -84,40 +73,9 @@ function keyOf(result: EvalVariantResult): string {
   return `${result.caseId}::${result.variant}`;
 }
 
-function sessionPlanInfo(dataDir: string, sessionId: string | undefined): SessionPlanInfo {
-  if (sessionId === undefined || sessionId.length === 0) {
-    return { hasPlan: false, checks: 0 };
-  }
-  const metaPath = join(dataDir, sessionId, "session.json");
-  const planPath = join(dataDir, sessionId, "artifacts", "discovery-plan.json");
-  if (!existsSync(metaPath)) return { hasPlan: false, checks: 0 };
-  let meta: Record<string, unknown>;
-  try {
-    meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
-  } catch {
-    return { hasPlan: false, checks: 0 };
-  }
-  const artifacts = meta["artifacts"];
-  const discovery = typeof artifacts === "object" && artifacts !== null
-    ? (artifacts as Record<string, unknown>)["discovery"]
-    : null;
-  if (typeof discovery !== "string" || !existsSync(planPath)) {
-    return { hasPlan: false, checks: 0 };
-  }
-  try {
-    const plan = JSON.parse(readFileSync(planPath, "utf8")) as { checks?: unknown };
-    const checks = Array.isArray(plan.checks) ? plan.checks.length : 0;
-    assert(checks >= 0 && checks <= 5, "discovery plan checks must stay bounded");
-    return { hasPlan: true, checks };
-  } catch {
-    return { hasPlan: true, checks: 0 };
-  }
-}
-
 function buildRows(
   baseline: EvalReport,
   candidate: EvalReport,
-  dataDir: string,
 ): Row[] {
   const oldByKey = new Map(baseline.results.map((item) => [keyOf(item), item]));
   const newByKey = new Map(candidate.results.map((item) => [keyOf(item), item]));
@@ -128,13 +86,11 @@ function buildRows(
     const newResult = newByKey.get(key) ?? null;
     const identity = oldResult ?? newResult;
     if (identity === null) continue;
-    const sessionId = newResult?.sessions[0];
     rows.push({
       caseId: identity.caseId,
       variant: identity.variant,
       baseline: oldResult,
       candidate: newResult,
-      plan: sessionPlanInfo(dataDir, sessionId),
     });
   }
   assert(rows.length <= 100, "comparison rows must stay bounded");
@@ -188,17 +144,16 @@ function summarize(report: EvalReport, label: string): Record<string, unknown> {
 
 function markdownTable(rows: readonly Row[]): string {
   const lines = [
-    "| Case | Variant | Baseline | Candidate | Old ms | New ms | Old tokens | New tokens | Plan |",
-    "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+    "| Case | Variant | Baseline | Candidate | Old ms | New ms | Old tokens | New tokens |",
+    "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |",
   ];
   for (const row of rows) {
     const old = row.baseline;
     const next = row.candidate;
-    const plan = row.plan.hasPlan ? `${row.plan.checks} checks` : "none";
     lines.push(
       `| ${row.caseId} | ${row.variant} | ${fmtPass(old)} | ${fmtPass(next)} | ` +
         `${old === null ? "-" : old.durationMs} | ${next === null ? "-" : next.durationMs} | ` +
-        `${old === null ? "-" : old.tokens} | ${next === null ? "-" : next.tokens} | ${plan} |`,
+        `${old === null ? "-" : old.tokens} | ${next === null ? "-" : next.tokens} |`,
     );
   }
   assert(lines.length <= 200, "comparison table must stay bounded");
@@ -214,7 +169,6 @@ function renderMarkdown(
   const oldSum = summarize(baseline, "baseline");
   const newSum = summarize(candidate, "candidate");
   const changes = rows.filter((row) => row.baseline?.passed !== row.candidate?.passed);
-  const planCount = rows.filter((row) => row.plan.hasPlan).length;
   const oldRate = (baseline.summary.passRate * 100).toFixed(1);
   const newRate = (candidate.summary.passRate * 100).toFixed(1);
   const oldSeconds = fmtSeconds(Number(oldSum["avgDurationMs"]));
@@ -242,10 +196,9 @@ function renderMarkdown(
     `| Avg duration | ${oldSeconds} | ${newSeconds} |`,
     `| Confirmed findings | ${oldSum["confirmedFindings"]} | ` +
       `${newSum["confirmedFindings"]} |`,
-    `| Quarantined findings | ${oldSum["quarantinedFindings"]} | ` +
+    `| Unverified findings | ${oldSum["quarantinedFindings"]} | ` +
       `${newSum["quarantinedFindings"]} |`,
     `| Timed out runs | ${oldSum["timedOut"]} | ${newSum["timedOut"]} |`,
-    `| Sessions with discovery plan | n/a | ${planCount}/${rows.length} |`,
     "",
     `Changed strict outcomes: ${changes.length}`,
     "",
@@ -275,7 +228,7 @@ function main(argv: readonly string[]): number {
   }
   const baseline = readReport(options.baseline);
   const candidate = readReport(options.candidate);
-  const rows = buildRows(baseline, candidate, options.dataDir);
+  const rows = buildRows(baseline, candidate);
   const markdown = renderMarkdown(options, baseline, candidate, rows);
   if (options.markdown !== null) {
     writeOutput(options.markdown, markdown);
@@ -284,14 +237,7 @@ function main(argv: readonly string[]): number {
     const payload = {
       baseline: summarize(baseline, "baseline"),
       candidate: summarize(candidate, "candidate"),
-      planSessions: rows.filter((row) => row.plan.hasPlan).length,
-      rows: rows.map((row) => ({
-        caseId: row.caseId,
-        variant: row.variant,
-        baseline: row.baseline,
-        candidate: row.candidate,
-        plan: row.plan,
-      })),
+      rows,
     };
     writeOutput(options.json, `${JSON.stringify(payload, null, 2)}\n`);
   }

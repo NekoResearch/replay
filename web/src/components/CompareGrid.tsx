@@ -1,7 +1,5 @@
-import { ArrowUpRight, CircleAlert, Film, Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { CircleAlert, Loader2 } from "lucide-react";
 
-import { apiGet, artifactUrl } from "@/api";
 import { ArmBadge } from "@/components/arm-badge";
 import { EvidenceImage } from "@/components/evidence-image";
 import { Badge } from "@/components/ui/badge";
@@ -12,114 +10,13 @@ import {
   formatCost,
   formatDuration,
   formatTokens,
+  statusLabel,
   truncate,
   verdictLabel,
 } from "@/format";
-import type { SessionDetail, SessionEvent, SessionRecord } from "@/types";
-
-function isTerminal(status: SessionRecord["status"]): boolean {
-  return status === "completed" || status === "completed_deadline" ||
-    status === "failed" || status === "stopped";
-}
-
-function lastScreenshot(events: readonly SessionEvent[]): string | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event === undefined) {
-      continue;
-    }
-    if (event.type !== "step" && event.type !== "initial_state") {
-      continue;
-    }
-    const path = event.data["screenshot"];
-    if (typeof path === "string" && path.length > 0) {
-      return path;
-    }
-  }
-  return null;
-}
-
-function stepCountOf(events: readonly SessionEvent[]): number {
-  let count = 0;
-  for (const event of events) {
-    if (event.type === "step") {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-
-
-function useCompareDetail(sessionId: string): {
-  readonly detail: SessionDetail | null;
-  readonly error: string | null;
-} {
-  const [detail, setDetail] = useState<SessionDetail | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    const load = async (): Promise<void> => {
-      try {
-        const next = await apiGet<SessionDetail>(
-          `/api/sessions/${encodeURIComponent(sessionId)}`,
-        );
-        if (cancelled) {
-          return;
-        }
-        setDetail(next);
-        setError(null);
-        if (!isTerminal(next.session.status)) {
-          timer = window.setTimeout(() => void load(), 1_500);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setError(caught instanceof Error ? caught.message : String(caught));
-        }
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-      }
-    };
-  }, [sessionId]);
-  return { detail, error };
-}
-
-function CompareCardFooter({
-  session,
-  video,
-  onOpen,
-}: {
-  readonly session: SessionRecord;
-  readonly video: string | null;
-  readonly onOpen: (id: string) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 border-t border-border pt-3">
-      <Button onClick={() => onOpen(session.id)} size="sm">
-        Open replay
-        <ArrowUpRight />
-      </Button>
-      {video !== null ? (
-        <a
-          className={
-            "inline-flex items-center gap-1 text-xs text-muted-foreground " +
-            "underline-offset-4 hover:text-foreground hover:underline"
-          }
-          href={video}
-        >
-          <Film className="size-3.5" />
-          video
-        </a>
-      ) : null}
-    </div>
-  );
-}
+import { isActive, stepsFrom } from "@/session";
+import { useSessionDetail } from "@/session-feed";
+import type { SessionDetail, SessionRecord } from "@/types";
 
 function CompareMeta({
   session,
@@ -140,34 +37,6 @@ function CompareMeta({
     <span className="ml-auto text-[11px] text-muted-foreground">
       {formatDuration(session.durationMs)} · {stepCount} steps{usageText}
     </span>
-  );
-}
-
-function CompareClaimBadges({
-  claims,
-}: {
-  readonly claims: NonNullable<SessionRecord["referee"]>["claims"];
-}) {
-  if (claims.length === 0) {
-    return null;
-  }
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {claims.map((claim) => (
-        <Badge
-          key={`${claim.claimId}-${claim.outcome}`}
-          variant={
-            claim.outcome === "passed"
-              ? "outline"
-              : claim.outcome === "failed"
-                ? "destructive"
-                : "secondary"
-          }
-        >
-          {claim.claimId}: {claim.outcome}
-        </Badge>
-      ))}
-    </div>
   );
 }
 
@@ -203,20 +72,18 @@ function CompareCardBody({
   readonly onOpen: (id: string) => void;
 }) {
   const session = detail.session;
-  const shot = lastScreenshot(detail.events);
-  const video = artifactUrl(session.id, session.artifacts.video);
-  const stepCount = Math.max(session.stepCount, stepCountOf(detail.events));
+  const steps = stepsFrom(detail.events);
+  const shot = steps.findLast((step) => step.screenshot !== null)?.screenshot ?? null;
+  const stepCount = Math.max(session.stepCount, steps.length);
   const findings = session.findings.slice(0, 3);
-  const claims = session.referee?.claims ?? [];
   return (
     <Card className="min-w-0 gap-3 overflow-hidden">
       <CardHeader className="gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {session.arm ? <ArmBadge arm={session.arm} /> : null}
-          <Badge variant="outline">{session.direction ?? "Run"}</Badge>
           <Badge className={statusBadgeClass(session.status)} variant="outline">
             {session.status === "running" ? <Loader2 className="animate-spin" /> : null}
-            {session.status}
+            {statusLabel(session.status)}
           </Badge>
           {session.verdict !== "unknown" ? (
             <Badge className={verdictBadgeClass(session.verdict)} variant="outline">
@@ -236,18 +103,19 @@ function CompareCardBody({
           type="button"
         >
           <EvidenceImage
-            alt={`Last screenshot for ${session.direction ?? session.id}`}
+            alt={`Last screenshot for ${session.arm ?? session.id}`}
             relativePath={shot}
-            running={!isTerminal(session.status)}
+            running={isActive(session)}
             sessionId={session.id}
           />
         </button>
         <p className="line-clamp-4 text-sm text-muted-foreground">
           {session.summary ?? session.error ?? "No result yet."}
         </p>
-        <CompareClaimBadges claims={claims} />
         <CompareFindingBadges findings={findings} total={session.findings.length} />
-        <CompareCardFooter onOpen={onOpen} session={session} video={video} />
+        <Button onClick={() => onOpen(session.id)} size="sm" variant="outline">
+          Open session
+        </Button>
       </CardContent>
     </Card>
   );
@@ -260,7 +128,7 @@ function CompareCard({
   readonly sessionId: string;
   readonly onOpen: (id: string) => void;
 }) {
-  const { detail, error } = useCompareDetail(sessionId);
+  const { detail, error } = useSessionDetail(sessionId);
   if (error !== null) {
     return (
       <Card>

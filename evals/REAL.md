@@ -4,9 +4,9 @@ A second discovery benchmark exercises actual open-source repositories rather
 than synthetic fixtures. It uses the same no-assistance scoring shape:
 
 - clean variant: the unmodified application under test; expected verdict
-  `inconclusive` with zero referee-confirmed findings
+  `inconclusive` with zero confirmed findings
 - bug variant: one real source file is patched with a behavioral defect;
-  expected verdict `failed` with at least one referee-confirmed finding
+  expected verdict `failed` with at least one confirmed finding
 - verification profile contains no claims and no oracle hints
 - instruction only asks Replay to explore the running application and report
   reproducible defects; it does not name a feature, flow or bug
@@ -15,7 +15,7 @@ than synthetic fixtures. It uses the same no-assistance scoring shape:
   the seeded defect in that feature commit; the clean variant commits a harmless
   comment in the same file. Changed files and the branch diff are therefore
   present for white-box arms, while black-box arms receive no repository,
-  source, diff or `read_file`
+  source or diff
 - the target credentials needed to sign in are listed as target notes for the
   Linkding and PocketBase apps
 
@@ -65,13 +65,11 @@ under `data/evals/eval-NNNN/<arms>/`; use `--arms` for the scenario and
 `--eval-number` to pin a slot.
 
 ```sh
-# restore the old explorer behavior for a baseline run
-REPLAY_DISCOVERY_REDESIGN=0 nohup bun run src/server/server.ts >/tmp/replay-baseline.log 2>&1 &
-
+# with the baseline version of the server running
 bun run evals:real:persist -- --model opencode/deepseek-v4.1-flash-fast \
   --prefix baseline --parallel 2 --arms both
 
-# restart the server without REPLAY_DISCOVERY_REDESIGN=0 for the candidate
+# with the candidate version of the server running
 bun run evals:real:persist -- --model opencode/deepseek-v4.1-flash-fast \
   --prefix candidate --parallel 2 --arms both
 
@@ -83,5 +81,5 @@ bun run evals:real:compare -- \
 ```
 
 The comparison report pairs each case and variant and reports strict pass,
-clean pass, bug recall, tokens, duration, confirmed/quarantined findings,
-timeouts and how many candidate sessions submitted a validated discovery plan.
+clean pass, bug recall, tokens, duration, confirmed and unverified findings,
+and timeouts.

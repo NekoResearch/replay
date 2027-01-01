@@ -17,11 +17,12 @@ import {
   evalNumberLabel,
 } from "../evals/eval-store.ts";
 import {
-  armsList,
-  artifactManifestProblems,
+  armsCheck,
+  artifactsCheck,
   asEvalSession,
-  verdictChecks,
-} from "../evals/real/checks.ts";
+  discoveryVerdictPassed,
+  findingsCheck,
+} from "../evals/session.ts";
 import { materializeRealCase } from "../evals/real/fixtures.ts";
 import { collectSourceContext } from "../src/server/source.ts";
 
@@ -187,6 +188,16 @@ describe("eval report", () => {
   });
 });
 
+describe("eval report arms", () => {
+  test("keeps discoveryArms when provided", () => {
+    const report = buildReport([], {
+      commit: "abc1234", model: "test/model", tier: "filtered", mode: "discover",
+      discoveryArms: "both",
+    });
+    expect(report.discoveryArms).toBe("both");
+  });
+});
+
 describe("versioned eval store", () => {
   test("allocates versioned eval numbers and writes json plus markdown", () => {
     const root = join(tempRoot, "eval-store");
@@ -216,43 +227,32 @@ describe("versioned eval store", () => {
   });
 });
 
-describe("real eval shared checks", () => {
-  test("checks arm separation, verdicts and artifact files", () => {
-    expect(armsList("both")).toEqual(["black-box", "white-box"]);
-    expect(armsList("white-box")).toEqual(["white-box"]);
-    const session = (arm: string, id: string) => asEvalSession({
-      id,
-      status: "completed",
-      verdict: "failed",
-      error: null,
-      arm,
-      referee: { confirmedFindings: 1, claims: [] },
-      artifacts: {
-        plan: "plan.json",
-        scenario: "scenario.json",
-        report: "report.json",
-        coverage: "coverage.json",
-        states: "states.json",
-        directions: "directions.json",
-      },
-      usage: { totalTokens: 100 },
-    });
-    const sessions = [session("black-box", "s-1"), session("white-box", "s-2")];
-    const checks = verdictChecks("bug", sessions, "both");
-    expect(checks.every((check) => check.passed)).toBe(true);
-    const wrong = verdictChecks("bug", [session("black-box", "s-1")], "both");
-    expect(wrong.some((check) => !check.passed && check.name === "arms")).toBe(true);
-    const files = [
-      "plan.json",
-      "scenario.json",
-      "report.json",
-      "coverage.json",
-      "states.json",
-      "directions.json",
-    ];
-    expect(artifactManifestProblems(files)).toEqual([]);
-    expect(artifactManifestProblems(["plan.json"])).toContain("directions.json:missing");
-    expect(artifactManifestProblems(null)).toEqual(["manifest:invalid"]);
+describe("eval session checks", () => {
+  const session = (arm: string, extra: Record<string, unknown> = {}) => asEvalSession({
+    id: `s-${arm}`, status: "completed", verdict: "failed", arm, findings: [{}], ...extra,
+  });
+
+  test("each arm must appear exactly once", () => {
+    const both = [session("black-box"), session("white-box")];
+    expect(armsCheck("both", both).passed).toBe(true);
+    expect(armsCheck("both", both.slice(0, 1)).passed).toBe(false);
+    expect(armsCheck("black-box", both).passed).toBe(false);
+  });
+
+  test("a seeded bug needs a confirmed finding and a clean app needs none", () => {
+    const found = [session("black-box")];
+    const quiet = [session("black-box", { verdict: "inconclusive", findings: [] })];
+    expect(findingsCheck("bug", found, true).passed).toBe(true);
+    expect(findingsCheck("clean", found, true).detail).toBe("false-findings:1");
+    expect(findingsCheck("bug", quiet, true).detail).toBe("no-confirmed-finding");
+    expect(discoveryVerdictPassed("clean", quiet)).toBe(true);
+    expect(discoveryVerdictPassed("bug", quiet)).toBe(false);
+  });
+
+  test("a session must leave a report", () => {
+    const body = { artifacts: [{ path: "report.json" }] };
+    expect(artifactsCheck("s-1", { status: 200, body }).passed).toBe(true);
+    expect(artifactsCheck("s-1", { status: 200, body: { artifacts: [] } }).passed).toBe(false);
   });
 
   test.skipIf(!realReposAvailable)(

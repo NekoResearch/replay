@@ -47,7 +47,7 @@ function summarizeArms(sessions: readonly SessionRecord[]): ArmSummary[] {
       failed: list.filter((session) => session.verdict === "failed").length,
       blocked: list.filter((session) => session.verdict === "blocked").length,
       inconclusive: list.filter((session) => session.verdict === "inconclusive").length,
-      confirmed: list.reduce((sum, session) => sum + (session.referee?.confirmedFindings ?? 0), 0),
+      confirmed: list.reduce((sum, session) => sum + (session.findings.length), 0),
       tokens: list.reduce((sum, session) => sum + (session.usage?.totalTokens ?? 0), 0),
       avgDurationMs: list.length === 0 ? 0 : Math.round(duration / list.length),
     });
@@ -143,14 +143,13 @@ export function ComparePage({
           All sessions
         </Button>
         <span className="text-xs text-muted-foreground">
-          {sessions.length} direction{sessions.length === 1 ? "" : "s"} in group
+          {sessions.length} session{sessions.length === 1 ? "" : "s"}
         </span>
       </div>
       <div>
-        <h2 className="text-lg font-semibold text-foreground">Compare arms and directions</h2>
+        <h2 className="text-lg font-semibold text-foreground">Black-box and white-box</h2>
         <p className="text-sm text-muted-foreground">
-          One prompt, parallel exploration branches. Compare black-box and white-box verdicts,
-          tokens, steps and findings side by side.
+          Both sessions had the same instruction. Only the white-box session could read the code.
         </p>
       </div>
       <ArmSummaryCards sessions={sessions} />

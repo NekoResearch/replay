@@ -1,10 +1,10 @@
+import { normalizeSession } from "./session";
 import type {
   Target,
   TargetInput,
   Health,
   ModelsResponse,
   PublicSettings,
-  PlanPreviewResponse,
   SessionDetail,
   SessionRecord,
 } from "./types";
@@ -14,11 +14,13 @@ export async function fetchHealth(): Promise<Health> {
 }
 
 export async function fetchSessions(): Promise<{ sessions: SessionRecord[] }> {
-  return apiGet<{ sessions: SessionRecord[] }>("/api/sessions");
+  const { sessions } = await apiGet<{ sessions: SessionRecord[] }>("/api/sessions");
+  return { sessions: sessions.map(normalizeSession) };
 }
 
 export async function fetchSessionDetail(id: string): Promise<SessionDetail> {
-  return apiGet<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`);
+  const detail = await apiGet<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`);
+  return { ...detail, session: normalizeSession(detail.session) };
 }
 
 export async function fetchTargets(): Promise<{ targets: Target[] }> {
@@ -71,27 +73,6 @@ export async function apiGet<T>(path: string): Promise<T> {
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   return apiRequest<T>("POST", path, body);
-}
-
-export async function previewPlan(body: unknown): Promise<PlanPreviewResponse> {
-  return apiPostWithTimeout<PlanPreviewResponse>("/api/plans", body, 75_000);
-}
-
-async function apiPostWithTimeout<T>(
-  path: string,
-  body: unknown,
-  timeoutMs: number,
-): Promise<T> {
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 120_000) {
-    throw new Error("API timeout must be an integer in [1000, 120000] ms");
-  }
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  return readResponse<T>(response);
 }
 
 export async function apiRequest<T>(method: string, path: string, body?: unknown): Promise<T> {

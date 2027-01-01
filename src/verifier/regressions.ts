@@ -1,51 +1,17 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { z } from "zod";
 import { assert } from "../manifest.ts";
-import type { FindingSeverity, SessionVerdict } from "../server/types.ts";
-import {
-  INVARIANT_PROVENANCES,
-  type InvariantProvenance,
-} from "../core/invariants/invariant.ts";
-import { FINDING_SEVERITIES, MAX_CANDIDATE_FINDINGS } from "./findings.ts";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
-import {
-  SCENARIO_STEPS_MAX,
-  ScenarioError,
-  parseScenarioSteps,
-  type ScenarioStep,
-} from "./scenario.ts";
+import { parseScenarioSteps, ScenarioError, type ScenarioStep } from "./scenario.ts";
+import { FINDING_SEVERITIES, type FindingSeverity } from "./verdict.ts";
 
 export class RegressionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RegressionError";
   }
-}
-
-export interface RegressionScenario {
-  readonly id: string;
-  readonly title: string;
-  readonly severity: FindingSeverity;
-  readonly expected: string;
-  readonly actual: string;
-  readonly steps: readonly ScenarioStep[];
-  readonly oracle: OracleSpec;
-  readonly sourceSessionId: string;
-  readonly lastRevision: string | null;
-  readonly verdictAtCapture: SessionVerdict;
-  readonly deterministic: boolean;
-  readonly invariantId: string | null;
-  readonly invariantProvenance: InvariantProvenance | null;
-  readonly oracleSignature: string | null;
-  readonly profileId: string | null;
-  readonly profileRevision: string | null;
-  readonly profileHash: string | null;
-}
-
-export interface RegressionStore {
-  readonly version: 1;
-  readonly scenarios: readonly RegressionScenario[];
 }
 
 export interface RegressionInput {
@@ -57,297 +23,133 @@ export interface RegressionInput {
   readonly oracle: OracleSpec;
   readonly sourceSessionId: string;
   readonly lastRevision: string | null;
-  readonly verdictAtCapture?: SessionVerdict;
-  readonly invariantId?: string | null;
-  readonly invariantProvenance?: InvariantProvenance | null;
-  readonly oracleSignature?: string | null;
-  readonly profileId?: string | null;
-  readonly profileRevision?: string | null;
-  readonly profileHash?: string | null;
+}
+
+export interface RegressionScenario extends RegressionInput {
+  readonly id: string;
 }
 
 export const REGRESSIONS_MAX = 200;
 export const REGRESSIONS_FILE_BYTES_MAX = 1_000_000;
-export const REGRESSION_SELECTED_MAX = 12;
-const REGRESSION_ID_PATTERN = /^reg-[0-9a-f]{12}$/;
-const SESSION_ID_PATTERN = /^s-[a-z0-9]{2,8}-[a-z0-9]{8,24}$/;
-const MAX_TITLE_CHARS = 200;
-const MAX_TEXT_CHARS = 600;
-const REVISION_PATTERN = /^[A-Za-z0-9._/-]{1,100}$/;
-const VERDICTS: readonly SessionVerdict[] = [
-  "passed",
-  "failed",
-  "blocked",
-  "inconclusive",
-  "unknown",
-];
+const TITLE_CHARS_MAX = 200;
+const TEXT_CHARS_MAX = 600;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  assert(value !== undefined, "record check input must exist");
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const regressionSchema = z.object({
+  title: z.string().trim().min(1),
+  severity: z.enum(FINDING_SEVERITIES),
+  expected: z.string(),
+  actual: z.string(),
+  steps: z.unknown().transform((steps) => parseScenarioSteps(steps)),
+  oracle: z.unknown().transform((oracle) => parseOracle(oracle)),
+  sourceSessionId: z.string().regex(/^s-[a-z0-9]{2,8}-[a-z0-9]{8,24}$/),
+  lastRevision: z.string().regex(/^[A-Za-z0-9._/-]{1,100}$/).nullable().catch(null),
+});
 
-function regressionId(
-  title: string,
-  steps: readonly ScenarioStep[],
-  oracle: OracleSpec,
-): string {
-  assert(title.length <= MAX_TITLE_CHARS, "regression id title bounded");
-  assert(steps.length <= SCENARIO_STEPS_MAX, "regression id steps bounded");
-  const payload = JSON.stringify({ title, steps, oracle });
-  const digest = createHash("sha256").update(payload).digest("hex").slice(0, 12);
-  const id = `reg-${digest}`;
-  assert(REGRESSION_ID_PATTERN.test(id), "regression id must be canonical");
-  return id;
-}
-
-function boundedOptionalText(value: string | null | undefined, limit: number): string | null {
-  assert(value === undefined || value === null || typeof value === "string",
-    "optional text must be text");
-  assert(limit >= 1 && limit <= 1_000, "optional text limit bounded");
-  if (value === undefined || value === null) return null;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return null;
-  return trimmed.slice(0, limit);
-}
-
-export function createRegressionScenario(input: RegressionInput): RegressionScenario {
-  const title = input.title.trim().slice(0, MAX_TITLE_CHARS);
-  if (title.length === 0) {
-    throw new RegressionError("regression title must not be empty");
-  }
-  if (!FINDING_SEVERITIES.includes(input.severity)) {
-    throw new RegressionError("regression severity must be valid");
-  }
-  if (input.steps.length > SCENARIO_STEPS_MAX) {
-    throw new RegressionError("regression steps must stay bounded");
-  }
-  if (input.invariantProvenance !== undefined && input.invariantProvenance !== null &&
-    !INVARIANT_PROVENANCES.includes(input.invariantProvenance)) {
-    throw new RegressionError("regression invariant provenance must be valid");
-  }
-  if (!SESSION_ID_PATTERN.test(input.sourceSessionId)) {
-    throw new RegressionError("regression source session id must be valid");
-  }
-  const expected = input.expected.slice(0, MAX_TEXT_CHARS);
-  const actual = input.actual.slice(0, MAX_TEXT_CHARS);
-  const oracle = parseOracle(input.oracle);
-  const parsedSteps = parseScenarioSteps(input.steps);
-  const lastRevision = input.lastRevision !== null && REVISION_PATTERN.test(input.lastRevision)
-    ? input.lastRevision
-    : null;
-  const scenario: RegressionScenario = {
-    id: regressionId(title, parsedSteps, oracle),
-    title,
-    severity: input.severity,
-    expected,
-    actual,
-    steps: parsedSteps,
-    oracle,
-    sourceSessionId: input.sourceSessionId,
-    lastRevision,
-    verdictAtCapture: input.verdictAtCapture ?? "failed",
-    deterministic: true,
-    invariantId: boundedOptionalText(input.invariantId, 80),
-    invariantProvenance: input.invariantProvenance ?? null,
-    oracleSignature: boundedOptionalText(input.oracleSignature, 600),
-    profileId: boundedOptionalText(input.profileId, 64),
-    profileRevision: boundedOptionalText(input.profileRevision, 64),
-    profileHash: boundedOptionalText(input.profileHash, 64),
-  };
-  assert(scenario.id.length === 16, "regression id must be 16 characters");
-  assert(scenario.steps.length <= SCENARIO_STEPS_MAX, "regression steps bounded");
-  return scenario;
-}
-
-function regressionFieldsValid(fields: {
-  readonly id: unknown;
-  readonly title: unknown;
-  readonly severity: unknown;
-  readonly expected: unknown;
-  readonly actual: unknown;
-  readonly sourceSessionId: unknown;
-  readonly lastRevision: unknown;
-  readonly verdict: unknown;
-  readonly deterministic: unknown;
-  readonly optionalValid: boolean;
-}): boolean {
-  assert(typeof fields.optionalValid === "boolean", "optional regression fields must be checked");
-  return (
-    typeof fields.id === "string" && REGRESSION_ID_PATTERN.test(fields.id) &&
-    typeof fields.title === "string" && fields.title.trim().length > 0 &&
-    fields.title.length <= MAX_TITLE_CHARS &&
-    typeof fields.severity === "string" &&
-    FINDING_SEVERITIES.includes(fields.severity as FindingSeverity) &&
-    typeof fields.expected === "string" && fields.expected.length <= MAX_TEXT_CHARS &&
-    typeof fields.actual === "string" && fields.actual.length <= MAX_TEXT_CHARS &&
-    typeof fields.sourceSessionId === "string" &&
-    SESSION_ID_PATTERN.test(fields.sourceSessionId) &&
-    (fields.lastRevision === null || (typeof fields.lastRevision === "string" &&
-      REVISION_PATTERN.test(fields.lastRevision))) &&
-    typeof fields.verdict === "string" &&
-    VERDICTS.includes(fields.verdict as SessionVerdict) &&
-    typeof fields.deterministic === "boolean" && fields.optionalValid
-  );
-}
-
-function parseRegressionOracle(
-  raw: Record<string, unknown>,
-): { readonly steps: readonly ScenarioStep[]; readonly oracle: OracleSpec } | null {
-  assert(raw !== null && typeof raw === "object", "regression oracle input must be an object");
+export function createRegressionScenario(input: unknown): RegressionScenario {
+  let parsed: ReturnType<typeof regressionSchema.safeParse>;
   try {
-    const steps = parseScenarioSteps(raw["steps"]);
-    const oracle = parseOracle(raw["oracle"]);
-    assert(steps.length <= SCENARIO_STEPS_MAX, "parsed regression steps bounded");
-    return { steps, oracle };
+    parsed = regressionSchema.safeParse(input);
   } catch (error) {
-    if (error instanceof ScenarioError || error instanceof OracleError) return null;
+    if (error instanceof ScenarioError || error instanceof OracleError) {
+      throw new RegressionError(error.message);
+    }
+    throw error;
+  }
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new RegressionError(`regression ${issue?.path.join(".")}: ${issue?.message}`);
+  }
+  const { steps, oracle, ...rest } = parsed.data;
+  const title = rest.title.slice(0, TITLE_CHARS_MAX);
+  const digest = createHash("sha256").update(JSON.stringify({ title, steps, oracle }))
+    .digest("hex").slice(0, 12);
+  assert(digest.length === 12, "regression digest must be 12 characters");
+  assert(title.length > 0, "regression title must not be empty");
+  return {
+    ...rest,
+    id: `reg-${digest}`,
+    title,
+    expected: rest.expected.slice(0, TEXT_CHARS_MAX),
+    actual: rest.actual.slice(0, TEXT_CHARS_MAX),
+    steps,
+    oracle,
+  };
+}
+
+function parseStored(raw: unknown): RegressionScenario | null {
+  assert(raw !== undefined, "stored regression must be a JSON value");
+  try {
+    const scenario = createRegressionScenario(raw);
+    const storedId = (raw as { readonly id?: unknown }).id;
+    assert(scenario.id.startsWith("reg-"), "regression id must be canonical");
+    return storedId === scenario.id ? scenario : null;
+  } catch (error) {
+    if (error instanceof RegressionError) return null;
     throw error;
   }
 }
 
-function parseRegressionScenario(raw: unknown): RegressionScenario | null {
-  assert(raw !== undefined, "regression scenario raw must exist");
-  if (!isRecord(raw)) return null;
-  const id = raw["id"];
-  const title = raw["title"];
-  const severity = raw["severity"];
-  const expected = raw["expected"];
-  const actual = raw["actual"];
-  const sourceSessionId = raw["sourceSessionId"];
-  const lastRevision = raw["lastRevision"];
-  const verdict = raw["verdictAtCapture"];
-  const deterministic = raw["deterministic"] === undefined ? true : raw["deterministic"];
-  const invariantId = raw["invariantId"] ?? null;
-  const invariantProvenance = raw["invariantProvenance"] ?? null;
-  const oracleSignature = raw["oracleSignature"] ?? null;
-  const profileId = raw["profileId"] ?? null;
-  const profileRevision = raw["profileRevision"] ?? null;
-  const profileHash = raw["profileHash"] ?? null;
-  const optionalValid = [invariantId, oracleSignature, profileId, profileRevision, profileHash]
-    .every((value, index) => value === null ||
-      (typeof value === "string" && value.length <= [80, 600, 64, 64, 64][index]!)) &&
-    (invariantProvenance === null || (typeof invariantProvenance === "string" &&
-      INVARIANT_PROVENANCES.includes(invariantProvenance as InvariantProvenance)));
-  if (!regressionFieldsValid({
-    id, title, severity, expected, actual, sourceSessionId, lastRevision, verdict,
-    deterministic, optionalValid,
-  })) {
-    return null;
-  }
-  assert(typeof title === "string" && typeof id === "string", "validated regression identity");
-  assert(typeof severity === "string" && typeof verdict === "string", "validated regression kinds");
-  const titleText = title as string;
-  const idText = id as string;
-  const severityValue = severity as FindingSeverity;
-  const expectedText = expected as string;
-  const actualText = actual as string;
-  const sessionText = sourceSessionId as string;
-  const revisionText = lastRevision as string | null;
-  const verdictValue = verdict as SessionVerdict;
-  const deterministicValue = deterministic as boolean;
-  const parsed = parseRegressionOracle(raw);
-  if (parsed === null) return null;
-  const { steps, oracle } = parsed;
-  if (regressionId(titleText, steps, oracle) !== idText) {
-    return null;
-  }
-  return {
-    id: idText,
-    title: titleText,
-    severity: severityValue,
-    expected: expectedText,
-    actual: actualText,
-    steps,
-    oracle,
-    sourceSessionId: sessionText,
-    lastRevision: revisionText,
-    verdictAtCapture: verdictValue,
-    deterministic: deterministicValue,
-    invariantId: invariantId as string | null,
-    invariantProvenance: invariantProvenance as InvariantProvenance | null,
-    oracleSignature: oracleSignature as string | null,
-    profileId: profileId as string | null,
-    profileRevision: profileRevision as string | null,
-    profileHash: profileHash as string | null,
-  };
+export function regressionStorePath(root: string): string {
+  assert(root.length > 0 && root.length <= 10_000, "regression root must be bounded");
+  const path = join(root, ".replay", ".state", "verify", "regressions.json");
+  assert(path.length > root.length, "regression store must stay under the root");
+  return path;
 }
 
-export function regressionStorePath(root: string): string {
-  assert(root.length <= 10_000, "regression root must stay bounded");
-  assert(root.length > 0, "regression store root must not be empty");
-  return join(root, ".replay", ".state", "verify", "regressions.json");
+function readStore(file: string): readonly unknown[] {
+  assert(file.length > 0, "regression store path must not be empty");
+  if (!existsSync(file) || statSync(file).size > REGRESSIONS_FILE_BYTES_MAX) return [];
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> | null;
+    const scenarios = raw?.["version"] === 1 ? raw["scenarios"] : null;
+    assert(raw !== undefined, "parsed JSON is never undefined");
+    return Array.isArray(scenarios) ? scenarios.slice(0, REGRESSIONS_MAX) : [];
+  } catch (error) {
+    if (error instanceof SyntaxError) return [];
+    throw error;
+  }
 }
 
 export function loadRegressions(root: string): RegressionScenario[] {
-  assert(root.length > 0, "regression load root must not be empty");
-  const file = regressionStorePath(root);
-  if (!existsSync(file)) {
-    return [];
+  const byId = new Map<string, RegressionScenario>();
+  for (const raw of readStore(regressionStorePath(root))) {
+    const scenario = parseStored(raw);
+    if (scenario !== null && !byId.has(scenario.id)) byId.set(scenario.id, scenario);
   }
-  const size = statSync(file).size;
-  if (size > REGRESSIONS_FILE_BYTES_MAX) {
-    return [];
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return [];
-  }
-  if (!isRecord(raw) || raw["version"] !== 1 || !Array.isArray(raw["scenarios"])) {
-    return [];
-  }
-  if (raw["scenarios"].length > REGRESSIONS_MAX) {
-    return [];
-  }
-  const scenarios: RegressionScenario[] = [];
-  const ids = new Set<string>();
-  for (const item of raw["scenarios"]) {
-    const scenario = parseRegressionScenario(item);
-    if (scenario === null || ids.has(scenario.id)) {
-      continue;
-    }
-    ids.add(scenario.id);
-    scenarios.push(scenario);
-  }
-  assert(scenarios.length <= REGRESSIONS_MAX, "loaded regressions must stay bounded");
-  return scenarios;
+  assert(byId.size <= REGRESSIONS_MAX, "loaded regressions must stay bounded");
+  return [...byId.values()];
 }
 
 export function saveRegressions(root: string, scenarios: readonly RegressionScenario[]): void {
-  assert(root.length > 0, "regression save root must not be empty");
-  const unique = new Map<string, RegressionScenario>();
-  for (const scenario of scenarios) {
-    if (unique.size >= REGRESSIONS_MAX && !unique.has(scenario.id)) {
-      break;
-    }
-    unique.set(scenario.id, scenario);
-  }
-  const store: RegressionStore = { version: 1, scenarios: [...unique.values()] };
-  const text = `${JSON.stringify(store, null, 2)}\n`;
-  assert(Buffer.byteLength(text, "utf8") <= REGRESSIONS_FILE_BYTES_MAX, "regression store bounded");
+  const unique = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
+  let room = REGRESSIONS_FILE_BYTES_MAX - 100;
+  const newestFirst = [...unique.values()].toReversed().slice(0, REGRESSIONS_MAX);
+  const kept = newestFirst.filter((scenario) => {
+    const size = Buffer.byteLength(JSON.stringify(scenario), "utf8") + 2;
+    if (size > room) return false;
+    room -= size;
+    return true;
+  }).toReversed();
+  const text = `${JSON.stringify({ version: 1, scenarios: kept })}\n`;
+  assert(Buffer.byteLength(text) <= REGRESSIONS_FILE_BYTES_MAX, "saved regressions must fit");
   const file = regressionStorePath(root);
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, file);
+  const partial = `${file}.tmp`;
+  writeFileSync(partial, text, { mode: 0o600 });
+  renameSync(partial, file);
   assert(existsSync(file), "regression store must exist after save");
-  assert(unique.size <= REGRESSIONS_MAX, "saved regressions must stay bounded");
+  assert(kept.length <= REGRESSIONS_MAX, "saved regressions must stay bounded");
 }
 
 export function upsertRegressions(
   root: string,
   incoming: readonly RegressionScenario[],
 ): RegressionScenario[] {
-  assert(root.length > 0, "regression upsert root must not be empty");
-  assert(incoming.length <= MAX_CANDIDATE_FINDINGS, "regression upsert batch must stay bounded");
-  const existing = loadRegressions(root);
-  const byId = new Map(existing.map((scenario) => [scenario.id, scenario]));
-  for (const scenario of incoming) {
-    byId.set(scenario.id, scenario);
-  }
-  const merged = [...byId.values()].slice(-REGRESSIONS_MAX);
+  assert(incoming.length <= REGRESSIONS_MAX, "regression batch must stay bounded");
+  const ids = new Set(incoming.map((scenario) => scenario.id));
+  const kept = loadRegressions(root).filter((scenario) => !ids.has(scenario.id));
+  const merged = [...kept, ...incoming].slice(-REGRESSIONS_MAX);
   saveRegressions(root, merged);
+  assert(merged.length <= REGRESSIONS_MAX, "merged regressions must stay bounded");
   return merged;
 }

@@ -6,9 +6,8 @@ import { chromiumStatus } from "../src/server/chromium.ts";
 import { listInstanceNames, readInstanceState, readManifest, targetPaths } from "../src/state.ts";
 import { buildTarget, downTarget, loadPaths, upTarget } from "../src/target.ts";
 import { TargetModeProbe } from "../src/verifier/mode-probe.ts";
-import { emptyDetectors } from "../src/verifier/oracle.ts";
 import { parseVerificationProfile } from "../src/verifier/profile.ts";
-import { runReferee } from "../src/verifier/referee.ts";
+import { runCheckLane } from "../src/verifier/scenario-runner.ts";
 
 const dockerProbe = Bun.spawnSync(["docker", "info", "--format", "{{.ServerVersion}}"], {
   stdout: "pipe",
@@ -135,23 +134,19 @@ describe("mode parity oracle e2e", () => {
           },
         ],
       });
-      const passed = await runReferee({
-        sessionId: "s-mode-12345678",
-        artifactsDir: join(fixtureRoot, "artifacts-pass"),
-        mode: "verified",
-        target: { root: fixtureRoot, instance: up.state.name },
+      const passed = await runCheckLane({
+        paths: loadPaths(fixtureRoot),
+        manifest: readManifest(targetPaths(fixtureRoot)),
+        instance: up.state.name,
         profile,
-        scenario: [],
-        scenarioOverflow: false,
-        candidates: [],
-        legacyFindings: [],
-        detectors: emptyDetectors(),
-        budgetExhausted: false,
+        claims: profile.claims,
+        regressions: [],
+        artifactsDir: join(fixtureRoot, "artifacts-pass"),
         probeMode: (mode, path) => probe.fetchMode(mode, path),
-        signal: new AbortController().signal,
+        timeoutMs: 120_000,
       });
       expect(passed.verdict).toBe("passed");
-      expect(passed.report.claims.map((claim) => claim.outcome)).toEqual([
+      expect(passed.claims.map((claim) => claim.outcome)).toEqual([
         "passed",
         "passed",
       ]);
@@ -172,23 +167,19 @@ describe("mode parity oracle e2e", () => {
           },
         ],
       });
-      const failed = await runReferee({
-        sessionId: "s-mode-12345679",
-        artifactsDir: join(fixtureRoot, "artifacts-fail"),
-        mode: "verified",
-        target: { root: fixtureRoot, instance: up.state.name },
+      const failed = await runCheckLane({
+        paths: loadPaths(fixtureRoot),
+        manifest: readManifest(targetPaths(fixtureRoot)),
+        instance: up.state.name,
         profile: failingProfile,
-        scenario: [],
-        scenarioOverflow: false,
-        candidates: [],
-        legacyFindings: [],
-        detectors: emptyDetectors(),
-        budgetExhausted: false,
+        claims: failingProfile.claims,
+        regressions: [],
+        artifactsDir: join(fixtureRoot, "artifacts-fail"),
         probeMode: (mode, path) => probe.fetchMode(mode, path),
-        signal: new AbortController().signal,
+        timeoutMs: 120_000,
       });
       expect(failed.verdict).toBe("failed");
-      expect(failed.report.claims[0]?.outcome).toBe("failed");
+      expect(failed.claims[0]?.outcome).toBe("failed");
       expect(readInstanceState(paths, up.state.name)?.targetMode).toBe("full");
     } finally {
       await probe.close();

@@ -44,6 +44,7 @@ export interface CatalogSnapshot {
 interface ModelPricing {
   readonly inputPerToken: number;
   readonly outputPerToken: number;
+  readonly cachedInputPerToken: number | null;
 }
 
 interface RawModel {
@@ -71,6 +72,7 @@ const MAX_MODELS_PER_PROVIDER = 600;
 const CATALOG_TTL_MS = 5 * 60_000;
 const DEFAULT_MODEL_PREFERENCE = [
   "opencode/deepseek-v4.1-flash",
+  "vercel/deepseek/deepseek-v4.1-flash",
   "zai/glm-4.7",
   "openrouter/deepseek/deepseek-v4.1-flash-1214",
   "openai/gpt-4.1-mini",
@@ -79,6 +81,7 @@ const DEFAULT_MODEL_PREFERENCE = [
 ] as const;
 const OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 const OPENCODE_MODELS_URL = "https://opencode.ai/inference/go/v1/models";
+const VERCEL_BASE_URL = "https://ai-gateway.vercel.sh/v1";
 const OPENCODE_USER_AGENT = "replay/0.1.0";
 const OPENCODE_SESSION_MAX_CHARS = 120;
 const OPENCODE_SESSION_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -166,6 +169,38 @@ function dedupeModels(models: readonly RawModel[]): RawModel[] {
   return result;
 }
 
+function pricingOf(entry: Record<string, unknown>, input: string, output: string) {
+  assert(input !== output, "input and output prices use different fields");
+  const raw = isRecord(entry["pricing"]) ? entry["pricing"] : {};
+  const price = (key: string): number | null => {
+    const value = Number(raw[key] ?? Number.NaN);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  };
+  const inputPerToken = price(input);
+  const outputPerToken = price(output);
+  if (inputPerToken === null || outputPerToken === null) return null;
+  const cachedInputPerToken = price("input_cache_read");
+  assert(inputPerToken >= 0 && outputPerToken >= 0, "prices must be non-negative");
+  return { inputPerToken, outputPerToken, cachedInputPerToken };
+}
+
+async function fetchVercelModels(apiKey: string): Promise<RawModel[]> {
+  assert(apiKey.length > 0, "Vercel AI Gateway key must not be empty");
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const body = await fetchJsonEndpoint(`${VERCEL_BASE_URL}/models`, headers, "Vercel");
+  const models: RawModel[] = [];
+  for (const entry of dataArray(body).slice(0, 2_000)) {
+    if (!isRecord(entry) || entry["type"] !== "language") continue;
+    const id = stringOf(entry, "id");
+    const tags = Array.isArray(entry["tags"]) ? entry["tags"] : [];
+    if (id === null || !tags.includes("tool-use")) continue;
+    const pricing = pricingOf(entry, "input", "output");
+    models.push({ id, name: stringOf(entry, "name") ?? id, pricing });
+  }
+  assert(models.length <= 2_000, "Vercel models must stay bounded");
+  return dedupeModels(models);
+}
+
 async function fetchOpenRouterModels(apiKey: string): Promise<RawModel[]> {
   const body = await fetchJsonEndpoint(
     "https://openrouter.ai/api/v1/models",
@@ -192,16 +227,7 @@ async function fetchOpenRouterModels(apiKey: string): Promise<RawModel[]> {
     if (params.length > 0 && !params.includes("tools")) {
       continue;
     }
-    const pricingRaw = isRecord(entry["pricing"]) ? entry["pricing"] : {};
-    const promptPrice = Number(pricingRaw["prompt"]);
-    const completionPrice = Number(pricingRaw["completion"]);
-    const pricing =
-      Number.isFinite(promptPrice) &&
-      Number.isFinite(completionPrice) &&
-      promptPrice >= 0 &&
-      completionPrice >= 0
-        ? { inputPerToken: promptPrice, outputPerToken: completionPrice }
-        : null;
+    const pricing = pricingOf(entry, "prompt", "completion");
     models.push({ id, name: stringOf(entry, "name") ?? id, pricing });
   }
   assert(models.length <= 2_000, "parsed OpenRouter models must stay bounded");
@@ -400,6 +426,13 @@ function createZaiModel(modelId: string, apiKey: string): LanguageModel {
   return provider.chatModel(modelId);
 }
 
+function createVercelModel(modelId: string, apiKey: string): LanguageModel {
+  assert(modelId.length > 0, "Vercel model id must not be empty");
+  assert(apiKey.length > 0, "Vercel AI Gateway key must not be empty");
+  return createOpenAICompatible({ name: "vercel", apiKey, baseURL: VERCEL_BASE_URL })
+    .chatModel(modelId);
+}
+
 function staticModels(ids: readonly string[]): RawModel[] {
   assert(ids.length > 0, "static model list must not be empty");
   assert(ids.length <= MAX_MODELS_PER_PROVIDER, "static model list must stay bounded");
@@ -463,6 +496,14 @@ const PROVIDER_DEFINITIONS: readonly ProviderDefinition[] = [
     fetchModels: fetchOpenCodeModels,
     createModel: createOpenCodeModel,
   },
+  {
+    id: "vercel",
+    name: "Vercel AI Gateway",
+    defaultModel: "deepseek/deepseek-v4.1-flash",
+    staticModels: ["deepseek/deepseek-v4.1-flash", "zai/glm-5.3", "moonshotai/kimi-k3.1-pro"],
+    fetchModels: fetchVercelModels,
+    createModel: createVercelModel,
+  },
 ];
 
 function providerById(providerId: string): ProviderDefinition | null {
@@ -506,6 +547,7 @@ function parseCachedPricing(raw: unknown): ModelPricing | null {
   }
   const input = raw["inputPerToken"];
   const output = raw["outputPerToken"];
+  const cached = raw["cachedInputPerToken"];
   if (
     typeof input !== "number" ||
     typeof output !== "number" ||
@@ -516,7 +558,9 @@ function parseCachedPricing(raw: unknown): ModelPricing | null {
   ) {
     return null;
   }
-  return { inputPerToken: input, outputPerToken: output };
+  const cachedInputPerToken =
+    typeof cached === "number" && Number.isFinite(cached) && cached >= 0 ? cached : null;
+  return { inputPerToken: input, outputPerToken: output, cachedInputPerToken };
 }
 
 function parseCachedModels(raw: unknown): RawModel[] {
@@ -647,7 +691,9 @@ export class ModelCatalog {
               const pricing = model.pricing;
               const priceKey = pricing === undefined || pricing === null
                 ? ""
-                : `${pricing.inputPerToken}:${pricing.outputPerToken}`;
+                : [
+                  pricing.inputPerToken, pricing.outputPerToken, pricing.cachedInputPerToken,
+                ].join(":");
               return `${model.id}|${model.name}|${priceKey}`;
             })
             .join("\n");

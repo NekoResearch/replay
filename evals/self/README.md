@@ -4,8 +4,8 @@ Replay verifies itself through the same product loop as any other target.
 
 ## Topology
 
-- **Outer Replay**: the normal Replay server (`http://127.0.0.1:4174`), agent loop,
-  referee, artifacts and UI.
+- **Outer Replay**: the normal Replay server (`http://127.0.0.1:4174`), agents,
+  artifacts and UI.
 - **Inner Replay**: a fresh Docker target built from the repository's own
   `.replay/target.json` and `.replay/target/Dockerfile`. It runs with isolated
   data under `/tmp/replay-self-data`, no provider keys and no Chromium, so it
@@ -17,14 +17,13 @@ Replay verifies itself through the same product loop as any other target.
    inner Replay, probe `/api/health`, reset it fresh, probe again, destroy it.
 2. **Deterministic claims** (`replay check --root .`): the model-free check
    runner boots the inner target once and evaluates the 15 claims in
-   `.replay/target/verify.json` through the shared referee, writing the standard
-   evidence artifacts and returning `0` on pass. `bun run evals:self -- --mode
+   `.replay/target/verify.json` and writes a report with evidence, returning `0` on pass. `bun run evals:self -- --mode
    claims` exercises the same claims through an outer Replay session and agent
    loop instead.
 3. **Discovery** (`bun run evals:self -- --mode discovery`): a temporary copy of
    the runtime source is created as a fresh target with an empty verification
-   profile. The outer agent explores the inner Replay as a black-box app; the
-   referee replays any confirmed finding from fresh state. The target copy is
+   profile. The outer agent explores the inner Replay as a black-box app; a
+   separate reproducer confirms each finding from a clean browser. The target copy is
    removed unless `--keep-work` is passed.
 
 ## Usage

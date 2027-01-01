@@ -143,11 +143,9 @@ export const COMBINED_CASES: readonly EvalCase[] = [
     category: "combined",
     split: "holdout",
     difficulty: "super-hard",
-    title: "Planner spreads four claims across directions",
+    title: "One run checks four claims",
     scenario: "combo-multi-direction",
     smoke: false,
-    directions: "auto",
-    expectedDirections: 4,
     claims: [
       claim("ping-ok", "Ping reports ok", jsonField("/api/ping", "ok", true)),
       claim(

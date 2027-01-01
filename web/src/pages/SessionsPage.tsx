@@ -104,7 +104,6 @@ function matchesQuery(session: SessionRecord, query: string): boolean {
     session.instruction,
     session.targetUrl,
     session.targetName ?? "",
-    session.direction ?? "",
     session.arm ?? "",
     session.summary ?? "",
     session.model,
@@ -184,7 +183,7 @@ function SessionsToolbar({
           aria-label="Search sessions"
           className="h-9 w-full pl-9"
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search instruction, target, arm, direction…"
+          placeholder="Search instruction, target or approach"
           value={search}
         />
       </div>
@@ -233,7 +232,6 @@ function SessionCard({
       <div className="flex flex-wrap items-center gap-2">
         {summaryBadge(session)}
         {verdictBadge(session)}
-        {session.direction ? <Badge variant="secondary">{session.direction}</Badge> : null}
         {session.arm ? <Badge variant="outline">{session.arm}</Badge> : null}
         <span className="ml-auto text-[11px] text-muted-foreground">
           {formatDate(session.startedAt)}

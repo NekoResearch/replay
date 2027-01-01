@@ -1,70 +1,29 @@
 import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { UsageError } from "../errors.ts";
-import { profileExtractors } from "../core/invariants/derivation.ts";
-import { buildPlanningInvariants } from "../server/invariant-session.ts";
-import {
-  resolveInvariantProfile,
-  type InvariantProfileBinding,
-} from "../server/invariant-profile.ts";
-import { assert, ManifestError, resolveMode } from "../manifest.ts";
+import { assert, ManifestError, resolveMode, type TargetManifest } from "../manifest.ts";
 import { readInstanceState, readManifest, targetPaths, type TargetPaths } from "../state.ts";
+import { buildTarget, downTarget, prepareTargetSnapshot, upTarget } from "../target.ts";
+import { BaseTargetProbe } from "./base-probe.ts";
 import {
-  buildTarget,
-  downTarget,
-  prepareTargetSnapshot,
-  upTarget,
-} from "../target.ts";
-import type { Finding } from "../server/types.ts";
-import {
-  SHELL_BACKENDS,
   assertBrowserEngine,
+  SHELL_BACKENDS,
   type BrowserEngine,
   type ShellBackend,
 } from "./contracts.ts";
-import { buildCoverageReport } from "./coverage.ts";
-import {
-  renderPlaywrightExport,
-  renderPytestExport,
-} from "./export.ts";
-import { MAX_CANDIDATE_FINDINGS } from "./findings.ts";
-import { BaseTargetProbe } from "./base-probe.ts";
+import { renderPlaywrightExport, renderPytestExport } from "./export.ts";
 import { FaultProxyServer } from "./fault-proxy.ts";
 import { TargetModeProbe } from "./mode-probe.ts";
-import { emptyDetectors, type OracleSpec } from "./oracle.ts";
-import {
-  buildCheckPlan,
-  writeVerificationPlan,
-  type VerificationPlan,
-} from "./planner.ts";
 import {
   faultRulesFor,
   readVerificationProfile,
   type VerificationClaim,
   type VerificationProfile,
 } from "./profile.ts";
-import { resolveRepositoryRevision } from "./orchestrator.ts";
-import { runReferee, type RefereeOptions, type RefereeResult } from "./referee.ts";
-import {
-  loadRegressions,
-  REGRESSION_SELECTED_MAX,
-  type RegressionScenario,
-} from "./regressions.ts";
-import { StateGraph } from "./state-graph.ts";
-import type {
-  CandidateOutcome,
-  ClaimOutcome,
-  RefereeReport,
-  Verdict,
-} from "./verdict.ts";
+import { loadRegressions, type RegressionScenario } from "./regressions.ts";
+import { runCheckLane } from "./scenario-runner.ts";
+import type { CheckReport, ClaimOutcome, RegressionOutcome, Verdict } from "./verdict.ts";
 
 export class CheckInputError extends UsageError {
   constructor(message: string) {
@@ -84,16 +43,8 @@ export interface CheckRunOptions {
   readonly faultPlan?: string | null;
   readonly artifactsDir?: string | null;
   readonly timeoutMs?: number;
-}
-
-export interface CheckArtifacts {
-  readonly plan: string;
-  readonly scenario: string;
-  readonly report: string;
-  readonly coverage: string;
-  readonly states: string;
-  readonly playwrightExport: string | null;
-  readonly pytestExport: string | null;
+  readonly signal?: AbortSignal;
+  readonly instance?: string;
 }
 
 export interface CheckCleanup {
@@ -102,7 +53,7 @@ export interface CheckCleanup {
 }
 
 export interface CheckResult {
-  readonly version: 1;
+  readonly version: 2;
   readonly checkId: string;
   readonly targetId: string;
   readonly mode: string;
@@ -111,50 +62,39 @@ export interface CheckResult {
   readonly entryUrl: string;
   readonly verdict: Verdict;
   readonly summary: string;
+  readonly coverageMet: boolean;
+  readonly deadlineReached: boolean;
   readonly durationMs: number;
   readonly claims: readonly ClaimOutcome[];
-  readonly regressions: readonly CandidateOutcome[];
-  readonly findings: readonly Finding[];
-  readonly unverifiedFindings: readonly Finding[];
-  readonly referee: RefereeReport;
+  readonly regressions: readonly RegressionOutcome[];
+  readonly gaps: readonly string[];
   readonly artifactsDir: string;
-  readonly artifacts: CheckArtifacts;
+  readonly artifacts: Readonly<Record<string, string>>;
   readonly cleanup: CheckCleanup;
 }
 
 interface CheckInput {
   readonly paths: TargetPaths;
-  readonly manifest: ReturnType<typeof readManifest>;
+  readonly manifest: TargetManifest;
   readonly modeId: string;
   readonly base: string | null;
   readonly profile: VerificationProfile | null;
-  readonly invariantBinding: InvariantProfileBinding;
   readonly claims: readonly VerificationClaim[];
   readonly regressions: readonly RegressionScenario[];
-  readonly availableRegressionIds: readonly string[];
   readonly browserEngine: BrowserEngine;
   readonly shellBackend: ShellBackend;
   readonly faultPlan: string | null;
   readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
   readonly checkId: string;
   readonly instanceName: string;
   readonly artifactsDir: string;
-  readonly usesModeProbe: boolean;
-  readonly usesBaseProbe: boolean;
-}
-
-interface CheckAttempt {
-  readonly referee: RefereeResult;
-  readonly entryUrl: string;
-  readonly revision: string;
-  readonly cleanup: CheckCleanup;
 }
 
 const DEFAULT_TIMEOUT_MS = 900_000;
 const TIMEOUT_MIN_MS = 1_000;
 const TIMEOUT_MAX_MS = 3_600_000;
-const MAX_CHECK_REGRESSIONS = MAX_CANDIDATE_FINDINGS + REGRESSION_SELECTED_MAX;
-const MAX_ARTIFACT_CHARS = 1_000_000;
+const ARTIFACT_CHARS_MAX = 2_000_000;
 const ARTIFACTS_KEPT_MAX = 20;
 const ROOT_CHARS_MAX = 500;
 const BASE_PATTERN = /^[A-Za-z0-9._/@{}^~-]{1,100}$/;
@@ -254,7 +194,7 @@ function normalizeShellBackend(raw: unknown): ShellBackend {
   return value as ShellBackend;
 }
 
-function normalizeMode(manifest: ReturnType<typeof readManifest>, raw: unknown): string {
+function normalizeMode(manifest: TargetManifest, raw: unknown): string {
   assert(manifest.id.length > 0, "mode lookup needs a valid manifest");
   if (raw !== undefined && raw !== null && typeof raw !== "string") {
     throw new CheckInputError("mode must be a target mode id");
@@ -317,19 +257,6 @@ function selectItems<T extends { readonly id: string }>(
   }
   assert(selected.length === seen.size, "selected items must be unique");
   return selected;
-}
-
-function selectionOracles(
-  claims: readonly VerificationClaim[],
-  regressions: readonly RegressionScenario[],
-): OracleSpec[] {
-  const oracles = [
-    ...claims.map((claim) => claim.oracle),
-    ...regressions.map((regression) => regression.oracle),
-  ];
-  assert(oracles.length <= 400, "check oracle list must stay bounded");
-  assert(oracles.every((oracle) => oracle.kind.length > 0), "check oracles must have kinds");
-  return oracles;
 }
 
 function newCheckId(): string {
@@ -395,435 +322,221 @@ function prepareArtifactsDir(
   return dir;
 }
 
-function prepareCheck(options: CheckRunOptions): CheckInput {
-  assert(options !== null && typeof options === "object", "check options must be an object");
-  const root = normalizeRoot(options.root);
-  const paths = targetPaths(root);
-  const manifest = readManifest(paths);
-  const modeId = normalizeMode(manifest, options.mode ?? null);
-  const profile = loadProfile(paths.root);
-  let invariantBinding: InvariantProfileBinding;
-  try {
-    invariantBinding = resolveInvariantProfile(paths.root, null);
-  } catch (error) {
-    throw new CheckInputError(`invariant profile: ${errorMessage(error)}`);
-  }
-  const allRegressions = loadRegressions(paths.root);
-  const claims = selectItems(profile?.claims ?? [], options.claimIds ?? null, "claim");
-  const regressions = selectItems(allRegressions, options.regressionIds ?? null, "regression");
-  if (claims.length === 0 && regressions.length === 0) {
+function assertDifferentialBase(
+  claims: readonly VerificationClaim[],
+  regressions: readonly RegressionScenario[],
+  base: string | null,
+): void {
+  const total = claims.length + regressions.length;
+  assert(total <= 400, "selected checks must stay bounded");
+  if (total === 0) {
     throw new CheckInputError(
       "no deterministic checks selected; add claims to .replay/target/verify.json or a regression",
     );
   }
-  if (regressions.length > MAX_CHECK_REGRESSIONS) {
-    throw new CheckInputError(
-      `check runs at most ${MAX_CHECK_REGRESSIONS} regressions; select a subset with --regression`,
-    );
-  }
-  const base = normalizeBase(options.base ?? null);
-  const oracles = selectionOracles(claims, regressions);
-  const usesBaseProbe = oracles.some((oracle) => oracle.kind === "differential_json");
-  if (usesBaseProbe && base === null) {
+  assert(base === null || base.length > 0, "base ref must not be empty");
+  if (base === null && usesOracle({ claims, regressions }, "differential_json")) {
     throw new CheckInputError("differential_json checks require --base");
   }
-  const browserEngine = normalizeBrowserEngine(options.browserEngine ?? "chromium");
-  const shellBackend = normalizeShellBackend(options.shellBackend ?? "target-exec");
-  const faultPlan = normalizeFaultPlan(profile, options.faultPlan ?? null);
-  const timeoutMs = normalizeTimeout(options.timeoutMs);
+}
+
+function usesOracle(
+  input: Pick<CheckInput, "claims" | "regressions">,
+  kind: "mode_parity" | "differential_json",
+): boolean {
+  assert(kind.length > 0, "oracle lookup needs a kind");
+  return [...input.claims, ...input.regressions].some((item) => item.oracle.kind === kind);
+}
+
+function prepareCheck(options: CheckRunOptions): CheckInput {
+  const paths = targetPaths(normalizeRoot(options.root));
+  const manifest = readManifest(paths);
+  const modeId = normalizeMode(manifest, options.mode);
+  const profile = loadProfile(paths.root);
+  const claims = selectItems(profile?.claims ?? [], options.claimIds, "claim");
+  const regressions = selectItems(
+    loadRegressions(paths.root), options.regressionIds, "regression",
+  );
+  const base = normalizeBase(options.base);
+  assertDifferentialBase(claims, regressions, base);
   const checkId = newCheckId();
-  const artifactsDir = prepareArtifactsDir(paths.root, options.artifactsDir ?? null, checkId);
-  const effectiveProfile = profile === null ? null : { ...profile, claims };
-  assert(effectiveProfile === null || effectiveProfile.claims.length === claims.length, "profile");
-  assert(artifactsDir.length > 0, "check artifacts dir must be non-empty");
-  return {
+  const input: Omit<CheckInput, "artifactsDir"> = {
     paths,
     manifest,
     modeId,
     base,
-    profile: effectiveProfile,
-    invariantBinding,
+    profile,
     claims,
     regressions,
-    availableRegressionIds: allRegressions.map((scenario) => scenario.id),
-    browserEngine,
-    shellBackend,
-    faultPlan,
-    timeoutMs,
+    browserEngine: normalizeBrowserEngine(options.browserEngine),
+    shellBackend: normalizeShellBackend(options.shellBackend),
+    faultPlan: normalizeFaultPlan(profile, options.faultPlan),
+    timeoutMs: normalizeTimeout(options.timeoutMs),
+    signal: options.signal,
     checkId,
-    instanceName: checkInstanceName(checkId),
-    artifactsDir,
-    usesModeProbe: oracles.some((oracle) => oracle.kind === "mode_parity"),
-    usesBaseProbe,
+    instanceName: options.instance ?? checkInstanceName(checkId),
   };
+  const artifactsDir = prepareArtifactsDir(paths.root, options.artifactsDir, checkId);
+  assert(artifactsDir.length > 0, "check needs an artifacts directory");
+  return { ...input, artifactsDir };
 }
 
-function writeArtifact(file: string, text: string): void {
-  assert(file.length > 0, "artifact path must not be empty");
-  assert(text.length > 0 && text.length <= MAX_ARTIFACT_CHARS, "artifact text must be bounded");
-  writeFileSync(file, text);
-  assert(existsSync(file), "written artifact must exist");
+function writeArtifact(input: CheckInput, name: string, text: string): string {
+  assert(name.length > 0 && !name.startsWith("/"), "artifact name must be relative");
+  assert(text.length > 0 && text.length <= ARTIFACT_CHARS_MAX, "artifact text must be bounded");
+  mkdirSync(join(input.artifactsDir, "exports"), { recursive: true });
+  writeFileSync(join(input.artifactsDir, name), text);
+  return name;
 }
 
-async function cleanupAttempt(
-  input: CheckInput,
-  instanceStarted: boolean,
-  modeProbe: TargetModeProbe | null,
-  baseProbe: BaseTargetProbe | null,
-  proxy: FaultProxyServer | null,
-): Promise<CheckCleanup> {
-  assert(input.instanceName.length > 0, "cleanup needs a check instance name");
-  assert(typeof instanceStarted === "boolean", "cleanup needs an instance flag");
-  let error: string | null = null;
-  for (const action of [
-    async () => { await modeProbe?.close(); },
-    async () => { await baseProbe?.close(); },
-    async () => { await proxy?.close(); },
-  ]) {
-    try {
-      await action();
-    } catch (caught) {
-      error = error ?? errorMessage(caught);
+class CheckRuntime {
+  private readonly closers: (() => Promise<unknown>)[] = [];
+  private started = false;
+  revision = "";
+  entryUrl = "";
+
+  constructor(private readonly input: CheckInput) {
+    assert(input.instanceName.length > 0, "check runtime needs an instance name");
+  }
+
+  async start(): Promise<void> {
+    const { paths, manifest, instanceName, modeId, signal } = this.input;
+    signal?.throwIfAborted();
+    this.revision = (await buildTarget(paths, manifest)).rev;
+    signal?.throwIfAborted();
+    this.started = true;
+    if (readInstanceState(paths, instanceName) !== null) {
+      await downTarget(paths, manifest, { name: instanceName, all: false });
     }
-  }
-  if (!instanceStarted) {
-    return { removed: true, error };
-  }
-  let removed = false;
-  try {
-    await downTarget(input.paths, input.manifest, {
-      name: input.instanceName,
-      all: false,
+    const up = await upTarget(paths, manifest, {
+      name: instanceName, port: null, skipBuild: true, mode: modeId, rev: this.revision,
     });
-    removed = readInstanceState(input.paths, input.instanceName) === null;
-    if (!removed) {
-      error = error ?? "target instance still exists after cleanup";
+    this.entryUrl = up.state.entryUrl;
+    if (this.input.profile?.reset.strategy === "snapshot") {
+      await prepareTargetSnapshot(paths, manifest, instanceName);
     }
-  } catch (caught) {
-    error = error ?? `cleanup failed: ${errorMessage(caught)}`;
+    assert(this.revision.length > 0, "started check target needs a revision");
+    assert(this.entryUrl.length > 0, "started check target needs an entry URL");
   }
-  assert(typeof removed === "boolean", "cleanup removed flag must be boolean");
-  assert(error === null || error.length > 0, "cleanup error must be null or non-empty");
-  return { removed, error };
-}
 
-interface CheckRuntime {
-  instanceStarted: boolean;
-  entryUrl: string;
-  revision: string;
-  modeProbe: TargetModeProbe | null;
-  baseProbe: BaseTargetProbe | null;
-  proxy: FaultProxyServer | null;
-}
-
-function createRuntime(): CheckRuntime {
-  const runtime: CheckRuntime = {
-    instanceStarted: false,
-    entryUrl: "",
-    revision: "",
-    modeProbe: null,
-    baseProbe: null,
-    proxy: null,
-  };
-  assert(runtime.instanceStarted === false, "check runtime starts without an instance");
-  assert(runtime.entryUrl.length === 0, "check runtime starts without an entry URL");
-  return runtime;
-}
-
-async function startCheckTarget(input: CheckInput, runtime: CheckRuntime): Promise<void> {
-  const built = await buildTarget(input.paths, input.manifest);
-  runtime.revision = built.rev;
-  const up = await upTarget(input.paths, input.manifest, {
-    name: input.instanceName,
-    port: null,
-    skipBuild: true,
-    mode: input.modeId,
-    rev: runtime.revision,
-  });
-  runtime.instanceStarted = true;
-  runtime.entryUrl = up.state.entryUrl;
-  if (input.profile?.reset.strategy === "snapshot") {
-    await prepareTargetSnapshot(input.paths, input.manifest, input.instanceName);
+  private async startProxy(): Promise<string | null> {
+    const rules = this.input.profile?.proxyFaults ?? [];
+    assert(this.entryUrl.length > 0, "fault proxy needs a running target");
+    if (rules.length === 0) return null;
+    const proxy = new FaultProxyServer({ targetUrl: this.entryUrl, rules, onLog: () => {} });
+    this.closers.push(() => proxy.close());
+    const url = await proxy.start();
+    assert(url.startsWith("http://127.0.0.1:"), "fault proxy must listen on loopback");
+    return url;
   }
-  assert(runtime.revision.length > 0, "started check target needs a revision");
-  assert(runtime.entryUrl.length > 0, "started check target needs an entry URL");
-}
 
-async function startCheckProbes(
-  input: CheckInput,
-  runtime: CheckRuntime,
-): Promise<string | null> {
-  assert(runtime.entryUrl.length > 0, "check probes need a running target");
-  assert(input.instanceName.length > 0, "check probes need an instance name");
-  let proxyUrl: string | null = null;
-  if (input.profile !== null && input.profile.proxyFaults.length > 0) {
-    const proxy = new FaultProxyServer({
-      targetUrl: runtime.entryUrl,
-      rules: input.profile.proxyFaults,
-      onLog: () => {},
+  async run(): Promise<CheckReport> {
+    const { input } = this;
+    const proxyUrl = await this.startProxy();
+    let modeProbe: TargetModeProbe | null = null;
+    let baseProbe: BaseTargetProbe | null = null;
+    if (usesOracle(input, "mode_parity")) {
+      modeProbe = new TargetModeProbe(input.paths, input.manifest, input.instanceName);
+      this.closers.push(() => modeProbe?.close() ?? Promise.resolve());
+    }
+    if (usesOracle(input, "differential_json") && input.base !== null) {
+      baseProbe = new BaseTargetProbe({
+        root: input.paths.root, baseRef: input.base, modeId: input.modeId,
+      });
+      this.closers.push(() => baseProbe?.close() ?? Promise.resolve());
+      await baseProbe.provision();
+    }
+    assert(this.entryUrl.length > 0, "check needs a running target");
+    return runCheckLane({
+      ...input,
+      instance: input.instanceName,
+      engine: input.browserEngine,
+      proxyUrl,
+      probeMode: modeProbe?.fetchMode.bind(modeProbe),
+      probeBase: baseProbe?.fetchBase.bind(baseProbe),
     });
-    runtime.proxy = proxy;
-    proxyUrl = await proxy.start();
   }
-  if (input.usesModeProbe) {
-    runtime.modeProbe = new TargetModeProbe(input.paths, input.manifest, input.instanceName);
+
+  async stop(): Promise<CheckCleanup> {
+    const { paths, manifest, instanceName: name } = this.input;
+    const closed = await Promise.allSettled(this.closers.map((close) => close()));
+    const failed = closed.find((result) => result.status === "rejected");
+    let error = failed === undefined ? null : errorMessage(failed.reason);
+    if (this.started && readInstanceState(paths, name) !== null) {
+      await downTarget(paths, manifest, { name, all: false })
+        .catch((caught: unknown) => { error ??= `cleanup failed: ${errorMessage(caught)}`; });
+    }
+    const removed = readInstanceState(paths, name) === null;
+    if (!removed) error ??= "target instance still exists after cleanup";
+    assert(removed || error !== null, "failed cleanup must report an error");
+    return { removed, error };
   }
-  if (input.usesBaseProbe && input.base !== null) {
-    const baseProbe = new BaseTargetProbe({
-      root: input.paths.root,
-      baseRef: input.base,
-      modeId: input.modeId,
-    });
-    runtime.baseProbe = baseProbe;
-    await baseProbe.provision();
-  }
-  assert(proxyUrl === null || proxyUrl.startsWith("http://127.0.0.1:"), "proxy URL loopback");
-  return proxyUrl;
 }
 
-function refereeOptionsFor(
-  input: CheckInput,
-  runtime: CheckRuntime,
-  proxyUrl: string | null,
-): RefereeOptions {
-  const modeProbe = runtime.modeProbe;
-  const baseProbe = runtime.baseProbe;
-  const invariantContext = buildPlanningInvariants({
-    binding: input.invariantBinding,
-    arm: "black-box",
-    targetId: input.manifest.id,
-    targetName: input.manifest.name,
-    targetDescription: null,
-    targetUrl: runtime.entryUrl,
-    instruction: "",
-    source: null,
-    revision: null,
-    base: null,
-  });
-  const options: RefereeOptions = {
-    sessionId: input.checkId,
-    artifactsDir: input.artifactsDir,
-    mode: "verified",
-    target: { root: input.paths.root, instance: input.instanceName },
-    profile: input.profile,
-    invariants: invariantContext.invariants,
-    arm: "black-box",
-    scenario: [],
-    scenarioOverflow: false,
-    candidates: [],
-    legacyFindings: [],
-    detectors: emptyDetectors(),
-    budgetExhausted: false,
-    claimIds: input.claims.map((claim) => claim.id),
-    regressionScenarios: input.regressions,
-    symbolExtractors: profileExtractors(input.invariantBinding.config),
-    invariantProfile: {
-      id: input.invariantBinding.id,
-      revision: input.invariantBinding.revision,
-      hash: input.invariantBinding.hash,
-    },
-    invariantProfileConfig: input.invariantBinding.config,
-    probeMode: modeProbe === null ? undefined : (mode, path) => modeProbe.fetchMode(mode, path),
-    probeBase: baseProbe === null ? undefined : (path) => baseProbe.fetchBase(path),
-    shellBackend: input.shellBackend,
-    faultPlan: input.faultPlan,
-    proxyUrl,
-    timeoutMs: input.timeoutMs,
-    shrink: input.invariantBinding.config.explorationPolicy.shrink,
-    reproductionRetries: input.invariantBinding.config.explorationPolicy.retry,
-    signal: new AbortController().signal,
-  };
-  assert(options.mode === "verified", "check referee runs in verified mode");
-  assert(options.timeoutMs !== undefined, "check referee timeout must be set");
-  return options;
-}
-
-async function runCheckAttempt(input: CheckInput): Promise<CheckAttempt> {
-  const runtime = createRuntime();
-  let referee: RefereeResult | null = null;
-  let primaryError: unknown = null;
+async function runAttempt(input: CheckInput, runtime: CheckRuntime): Promise<{
+  readonly report: CheckReport;
+  readonly cleanup: CheckCleanup;
+}> {
+  assert(runtime.entryUrl.length === 0, "check runtime must start only once");
+  let report: CheckReport;
   try {
-    await startCheckTarget(input, runtime);
-    const proxyUrl = await startCheckProbes(input, runtime);
-    referee = await runReferee(refereeOptionsFor(input, runtime, proxyUrl));
+    await runtime.start();
+    report = await runtime.run();
   } catch (error) {
-    primaryError = error;
-  }
-  const cleanup = await cleanupAttempt(
-    input,
-    runtime.instanceStarted,
-    runtime.modeProbe,
-    runtime.baseProbe,
-    runtime.proxy,
-  );
-  if (primaryError !== null) {
-    if (cleanup.error !== null) {
-      throw new Error(
-        `check failed: ${errorMessage(primaryError)}; cleanup failed: ${cleanup.error}`,
-        { cause: primaryError },
-      );
-    }
-    throw primaryError;
-  }
-  if (referee === null) {
-    throw new Error("check referee result is missing");
-  }
-  assert(runtime.entryUrl.length > 0, "check attempt needs an entry URL");
-  assert(runtime.revision.length > 0, "check attempt needs a revision");
-  return { referee, entryUrl: runtime.entryUrl, revision: runtime.revision, cleanup };
-}
-
-function regressionOutcomes(
-  input: CheckInput,
-  referee: RefereeResult,
-): CandidateOutcome[] {
-  assert(input.regressions.length <= MAX_CHECK_REGRESSIONS, "check regressions must stay bounded");
-  assert(referee.report.candidates.length <= MAX_CANDIDATE_FINDINGS * 2, "candidates bounded");
-  const outcomes = input.regressions.map((scenario) => {
-    const outcome = referee.report.candidates.find(
-      (candidate) => candidate.candidateId === scenario.id,
+    const cleanup = await runtime.stop();
+    if (cleanup.error === null) throw error;
+    throw new Error(
+      `check failed: ${errorMessage(error)}; cleanup failed: ${cleanup.error}`, { cause: error },
     );
-    if (outcome === undefined) {
-      throw new Error(`regression ${scenario.id} has no referee outcome`);
-    }
-    return outcome;
-  });
-  assert(outcomes.length === input.regressions.length, "regression outcomes must match selection");
-  return outcomes;
-}
-
-function writeCheckExports(
-  input: CheckInput,
-): Pick<CheckArtifacts, "playwrightExport" | "pytestExport"> {
-  assert(input.artifactsDir.length > 0, "check exports need an artifacts directory");
-  assert(input.regressions.length <= MAX_CHECK_REGRESSIONS, "check exports stay bounded");
-  if (input.regressions.length === 0) {
-    return { playwrightExport: null, pytestExport: null };
   }
-  const exportDir = join(input.artifactsDir, "exports");
-  mkdirSync(exportDir, { recursive: true });
-  writeArtifact(
-    join(exportDir, "regressions.playwright.ts"),
-    renderPlaywrightExport(input.regressions),
-  );
-  writeArtifact(
-    join(exportDir, "regressions.pytest.py"),
-    renderPytestExport(input.regressions),
-  );
-  assert(existsSync(join(exportDir, "regressions.playwright.ts")), "playwright export exists");
-  return {
-    playwrightExport: "exports/regressions.playwright.ts",
-    pytestExport: "exports/regressions.pytest.py",
-  };
-}
-
-function finalizeCheck(
-  input: CheckInput,
-  plan: VerificationPlan,
-  attempt: CheckAttempt,
-  startedAt: number,
-): CheckResult {
-  const { referee, cleanup } = attempt;
-  const regressions = regressionOutcomes(input, referee);
-  const graph = new StateGraph();
-  const statesText = `${JSON.stringify(graph.toSnapshot(), null, 2)}\n`;
-  writeArtifact(join(input.artifactsDir, "states.json"), statesText);
-  const reportText = `${JSON.stringify({
-    version: 1,
-    sessionId: input.checkId,
-    plan,
-    referee: referee.report,
-    findings: referee.findings,
-    unverifiedFindings: referee.unverifiedFindings,
-    scenario: "scenario.json",
-  }, null, 2)}\n`;
-  writeArtifact(join(input.artifactsDir, "report.json"), reportText);
-  const coverage = buildCoverageReport({
-    sessionId: input.checkId,
-    states: { nodes: 0, edges: 0, frontier: 0, overflow: false },
-    selectedClaims: input.claims.map((claim) => claim.id),
-    selectedRegressionIds: input.regressions.map((scenario) => scenario.id),
-    claims: referee.report.claims,
-    regressions,
-    detectorIssues: referee.report.detectorIssues,
-    gaps: plan.gaps,
-  });
-  writeArtifact(
-    join(input.artifactsDir, "coverage.json"),
-    `${JSON.stringify(coverage, null, 2)}\n`,
-  );
-  const exports = writeCheckExports(input);
-  const durationMs = Math.round(performance.now() - startedAt);
-  assert(durationMs >= 0, "check duration must be non-negative");
-  assert(referee.report.claims.length === input.claims.length, "claim outcomes must match");
-  return {
-    version: 1,
-    checkId: input.checkId,
-    targetId: input.manifest.id,
-    mode: input.modeId,
-    revision: attempt.revision,
-    base: input.base,
-    entryUrl: attempt.entryUrl,
-    verdict: referee.verdict,
-    summary: referee.summary,
-    durationMs,
-    claims: referee.report.claims,
-    regressions,
-    findings: referee.findings,
-    unverifiedFindings: referee.unverifiedFindings,
-    referee: referee.report,
-    artifactsDir: input.artifactsDir,
-    artifacts: {
-      plan: "plan.json",
-      scenario: "scenario.json",
-      report: "report.json",
-      coverage: "coverage.json",
-      states: "states.json",
-      ...exports,
-    },
-    cleanup,
-  };
+  assert(report.claims.length === input.claims.length, "every claim must have an outcome");
+  return { report, cleanup: await runtime.stop() };
 }
 
 export async function runCheck(options: CheckRunOptions): Promise<CheckResult> {
   const startedAt = performance.now();
   const input = prepareCheck(options);
-  const revision = await resolveRepositoryRevision(input.paths.root, null);
-  const plan = buildCheckPlan({
-    profile: input.profile,
-    revision,
+  const runtime = new CheckRuntime(input);
+  const { report, cleanup } = await runAttempt(input, runtime);
+  const artifacts: Record<string, string> = {};
+  if (input.regressions.length > 0) {
+    artifacts["playwrightExport"] = writeArtifact(
+      input, "exports/regressions.playwright.ts", renderPlaywrightExport(input.regressions),
+    );
+    artifacts["pytestExport"] = writeArtifact(
+      input, "exports/regressions.pytest.py", renderPytestExport(input.regressions),
+    );
+  }
+  artifacts["report"] = "report.json";
+  const { version: reportVersion, ...outcome } = report;
+  assert(reportVersion === 3, "check report version must be 3");
+  const result: CheckResult = {
+    ...outcome,
+    version: 2,
+    checkId: input.checkId,
+    targetId: input.manifest.id,
+    mode: input.modeId,
+    revision: runtime.revision,
     base: input.base,
-    targetMode: input.modeId,
-    claimIds: input.claims.map((claim) => claim.id),
-    regressionIds: input.regressions.map((scenario) => scenario.id),
-    availableRegressionIds: input.availableRegressionIds,
-    manifestGaps: input.manifest.gaps,
-  });
-  writeVerificationPlan(input.artifactsDir, plan);
-  const attempt = await runCheckAttempt(input);
-  assert(attempt.revision === revision, "check plan and built target revisions must match");
-  const result = finalizeCheck(input, plan, attempt, startedAt);
+    entryUrl: runtime.entryUrl,
+    durationMs: Math.round(performance.now() - startedAt),
+    gaps: [...input.manifest.gaps, ...(input.profile?.gaps ?? [])],
+    artifactsDir: input.artifactsDir,
+    artifacts,
+    cleanup,
+  };
+  writeArtifact(input, "report.json", `${JSON.stringify(result, null, 2)}\n`);
   assert(result.checkId === input.checkId, "check id must round-trip");
   return result;
 }
 
 export function checkExitCode(result: CheckResult): number {
-  assert(result !== null && typeof result === "object", "check exit code needs a result");
   assert(result.checkId.length > 0, "check result needs an id");
-  if (result.cleanup.error !== null || !result.cleanup.removed) {
-    return 1;
-  }
-  if (result.verdict === "passed") {
-    return 0;
-  }
-  if (result.verdict === "failed") {
-    return 1;
-  }
-  if (result.verdict === "blocked") {
-    return 3;
-  }
-  if (result.verdict === "inconclusive") {
-    return 4;
-  }
-  return 5;
+  if (result.cleanup.error !== null || !result.cleanup.removed) return 1;
+  const codes: Readonly<Record<Verdict, number>> = {
+    passed: 0, failed: 1, blocked: 3, inconclusive: 4,
+  };
+  const code = codes[result.verdict];
+  assert(Number.isInteger(code), "check verdict must have an exit code");
+  return code;
 }

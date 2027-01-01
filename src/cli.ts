@@ -1,4 +1,3 @@
-import { readFileSync, statSync } from "node:fs";
 import {
   buildTarget,
   downTarget,
@@ -13,15 +12,6 @@ import { TargetError, UsageError } from "./errors.ts";
 import { assert, ManifestError } from "./manifest.ts";
 import { targetPaths, readManifest } from "./state.ts";
 import { closeSharedBrowsers } from "./server/browser.ts";
-import {
-  InvariantProfileFileError,
-  invariantProfilePath,
-  readInvariantProfileLayer,
-  resolveInvariantProfile,
-  writeInvariantProfileFile,
-} from "./server/invariant-profile.ts";
-import { InvariantProfileError } from "./core/invariants/profile.ts";
-import { INVARIANT_PROFILE_BYTES_MAX } from "./core/invariants/limits.ts";
 import { checkExitCode, runCheck as runDeterministicCheck } from "./verifier/check.ts";
 import { assertBrowserEngine, type ShellBackend } from "./verifier/contracts.ts";
 import {
@@ -63,7 +53,6 @@ Target commands:
   exec    Run a command inside the instance: exec -- <cmd...>
   verify  Build, boot, probe, reset, probe, destroy and report timings
   check   Run deterministic claims and regressions from fresh state, without an agent
-  invariant-profile  Read or write the target invariant profile
 
 Flags:
   --root <dir>      Project root containing .replay/target.json (default: cwd)
@@ -88,11 +77,6 @@ Check flags:
   --browser-engine <engine>  chromium, firefox or webkit (default chromium)
   --shell-driver <driver>    target-exec or remote-http (default target-exec)
   --fault-plan <name>        Fault plan from the verification profile
-
-Invariant profile flags:
-  --file <path>              Write an invariant profile from a JSON file
-  --set <json>               Write an invariant profile from inline JSON
-  --json                     Machine-readable output
 `;
 
 function assertArgvBounded(argv: readonly string[]): void {
@@ -508,8 +492,6 @@ function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): 
       result.verdict.toUpperCase(),
     `  claims ${claimsPassed}/${result.claims.length} passed`,
     `  regressions ${regressionsPassed}/${result.regressions.length} passed`,
-    `  findings ${result.findings.length} confirmed, ` +
-      `${result.unverifiedFindings.length} unverified`,
     `  duration ${formatMs(result.durationMs)} artifacts ${result.artifactsDir}`,
   ];
   for (const claim of result.claims) {
@@ -520,7 +502,7 @@ function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): 
   for (const regression of result.regressions) {
     if (regression.outcome !== "passed") {
       lines.push(
-        `  regression ${regression.candidateId}: ${regression.outcome} ` +
+        `  regression ${regression.regressionId}: ${regression.outcome} ` +
           `${clip(regression.reason, 160)}`,
       );
     }
@@ -598,66 +580,6 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
   process.exitCode = checkExitCode(result);
 }
 
-function parseInvariantProfileJson(text: string, label: string): Record<string, unknown> {
-  assert(label.length > 0, "profile json input needs a label");
-  assert(typeof text === "string", "profile json input must be text");
-  if (Buffer.byteLength(text, "utf8") > INVARIANT_PROFILE_BYTES_MAX) {
-    throw new UsageError(`${label} exceeds ${INVARIANT_PROFILE_BYTES_MAX} bytes`);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new UsageError(`${label} must be valid JSON`);
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new UsageError(`${label} must be a JSON object`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-async function runInvariantProfile(flags: Flags, rest: string[]): Promise<void> {
-  assert(flags !== undefined, "invariant profile flags required");
-  assert(rest.length === 0, "invariant-profile takes no positional args");
-  const root = stringFlag(flags, "root", process.cwd());
-  const file = optionalStringFlag(flags, "file");
-  const set = optionalStringFlag(flags, "set");
-  if (file !== null && set !== null) {
-    throw new UsageError("use either --file or --set for invariant-profile");
-  }
-  if (file !== null) {
-    if (file.length > 1_000) throw new UsageError("--file path is too long");
-    const size = statSync(file).size;
-    if (size > INVARIANT_PROFILE_BYTES_MAX) {
-      throw new UsageError(`--file exceeds ${INVARIANT_PROFILE_BYTES_MAX} bytes`);
-    }
-    writeInvariantProfileFile(root, parseInvariantProfileJson(
-      readFileSync(file, "utf8"),
-      "--file",
-    ));
-  } else if (set !== null) {
-    writeInvariantProfileFile(root, parseInvariantProfileJson(set, "--set"));
-  }
-  const layer = readInvariantProfileLayer(root);
-  const binding = resolveInvariantProfile(root, null);
-  if (boolFlag(flags, "json")) {
-    printJson({
-      path: invariantProfilePath(root),
-      profile: layer,
-      effective: binding.config,
-      id: binding.id,
-      revision: binding.revision,
-      hash: binding.hash,
-      source: binding.source,
-    });
-    return;
-  }
-  printLine(
-    `invariant profile ${binding.id} rev=${binding.revision} hash=${binding.hash.slice(0, 12)} ` +
-      `source=${binding.source} path=${invariantProfilePath(root)}`,
-  );
-}
-
 const COMMANDS: Record<string, CommandSpec> = {
   build: { flags: { ...COMMON_FLAGS }, handler: runBuild },
   up: {
@@ -703,10 +625,6 @@ const COMMANDS: Record<string, CommandSpec> = {
     },
     handler: runCheck,
   },
-  "invariant-profile": {
-    flags: { ...COMMON_FLAGS, file: "string", set: "string" },
-    handler: runInvariantProfile,
-  },
 };
 
 export function isTargetCommand(command: string): boolean {
@@ -743,8 +661,7 @@ if (import.meta.main) {
       process.exitCode = 2;
       return;
     }
-    if (error instanceof ManifestError || error instanceof TargetError ||
-      error instanceof InvariantProfileError || error instanceof InvariantProfileFileError) {
+    if (error instanceof ManifestError || error instanceof TargetError) {
       process.stderr.write(`error: ${error.message}\n`);
       process.exitCode = 1;
       return;

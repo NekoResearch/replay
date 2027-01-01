@@ -35,27 +35,3 @@ export class CliError extends Error {
   }
 }
 
-export function classifyRuntimeFailure(error: unknown): TargetFailureKind {
-  if (error instanceof TargetError) {
-    return error.kind;
-  }
-  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  if (message.includes("quota") || message.includes("401") || message.includes("403") ||
-    message.includes("api key") || message.includes("unauthorized") ||
-    message.includes("authentication")) {
-    return "quota_or_auth_failure";
-  }
-  if (message.includes("timed out") || message.includes("timeout") ||
-    message.includes("deadline")) {
-    return "agent_timeout";
-  }
-  if (message.includes("browser") || message.includes("playwright") ||
-    message.includes("chromium") || message.includes("page")) {
-    return "browser_failure";
-  }
-  if (message.includes("model") || message.includes("provider") ||
-    message.includes("ai_api") || message.includes("generate")) {
-    return "model_provider_failure";
-  }
-  return "agent_error";
-}

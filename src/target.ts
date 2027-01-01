@@ -37,7 +37,6 @@ import {
   prepareTelemetryDir,
   writeComposeOverride,
 } from "./telemetry.ts";
-import type { DeadlineView } from "./core/time-budget.ts";
 
 export { TargetError };
 
@@ -81,6 +80,8 @@ export interface ProbeResult {
   readonly error: string | null;
 }
 
+const REMOVE_ATTEMPTS_MAX = 60;
+const REMOVE_WAIT_MS = 500;
 const DOCKER_QUERY_TIMEOUT_MS = 30_000;
 const MAX_PORT_ATTEMPTS = 5;
 const HEALTH_POLL_MS = 250;
@@ -779,13 +780,27 @@ interface ContainerAttempt {
   readonly signal?: AbortSignal;
 }
 
+async function removeContainer(container: string, signal?: AbortSignal): Promise<void> {
+  assert(container.length > 0, "a removed container needs a name");
+  let detail = "";
+  for (let attempt = 1; attempt <= REMOVE_ATTEMPTS_MAX; attempt += 1) {
+    const result = await dockerCapture(["rm", "-f", "-v", container], 30_000, signal);
+    signal?.throwIfAborted();
+    detail = `${result.stderr}${result.stdout}`.trim();
+    if (result.code === 0 || detail.includes("No such container")) return;
+    if (!detail.includes("already in progress")) break;
+    await sleep(REMOVE_WAIT_MS, undefined, { signal });
+  }
+  throw new TargetError(`docker rm failed: ${detail}`);
+}
+
 async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceState | null> {
   assert(ctx.image.length > 0, "image must not be empty");
   assert(ctx.name.length > 0, "instance name must not be empty");
   const container = containerName(ctx.manifest, ctx.paths.root, ctx.name);
   const port = ctx.fixedPort ?? (await allocatePort());
   const startedAt = performance.now();
-  await dockerCapture(["rm", "-f", "-v", container], 15_000, ctx.signal);
+  await removeContainer(container, ctx.signal);
   const runArgs = containerRunArgs(
     ctx.manifest,
     ctx.paths.root,
@@ -1482,11 +1497,7 @@ export async function destroyInstance(
   assert(paths.root.length > 0, "root must not be empty");
   if (state.mode === "container") {
     if (state.containerName !== null) {
-      const result = await dockerCapture(["rm", "-f", "-v", state.containerName], 30_000, signal);
-      const detail = `${result.stderr}${result.stdout}`;
-      if (result.code !== 0 && !detail.includes("No such container")) {
-        throw new TargetError(`docker rm failed: ${detail.trim()}`);
-      }
+      await removeContainer(state.containerName, signal);
     }
   } else if (state.composeFile !== null && state.projectName !== null) {
     const mode = manifest.modes.find((candidate) => candidate.id === state.targetMode);
@@ -1633,55 +1644,94 @@ export async function statusTarget(
   return reports;
 }
 
+interface ResetOptions {
+  readonly signal?: AbortSignal;
+}
+
+function resetImageFor(
+  paths: TargetPaths,
+  state: InstanceState,
+  fromSnapshot: boolean,
+): Pick<InstanceState, "image" | "imageId" | "imageFingerprint"> {
+  assert(state.name.length > 0, "reset image needs an instance name");
+  if (!fromSnapshot) return state;
+  if (state.mode !== "container") {
+    throw new TargetError("snapshot reset supports Dockerfile container targets only");
+  }
+  const record = readSnapshotRecord(paths, state.name);
+  if (record === null) {
+    throw new TargetError("snapshot reset called before snapshot preparation");
+  }
+  assert(record.image.length > 0, "snapshot record needs an image");
+  return record;
+}
+
 async function resetTargetLocked(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
+  fromSnapshot: boolean,
   signal?: AbortSignal,
 ): Promise<{ state: InstanceState; resetMs: number }> {
-  assert(name.length > 0, "reset needs an instance name");
+  signal?.throwIfAborted();
   const state = readInstanceState(paths, name);
-  if (state === null) {
-    throw new TargetError(`no such target instance: ${name}`);
-  }
+  if (state === null) throw new TargetError(`no such target instance: ${name}`);
   const mode = resolveMode(manifest, state.targetMode);
+  const source = resetImageFor(paths, state, fromSnapshot);
+  const interrupted: InstanceState = { ...state, resetInterrupted: true };
   const startedAt = performance.now();
-  writeInstanceState(paths, { ...state, resetInterrupted: true });
+  const event = { targetId: manifest.id, strategy: fromSnapshot ? "snapshot" : "fresh" };
+  writeInstanceState(paths, interrupted);
   try {
     if (state.resetInterrupted === true) {
-      appendRuntimeEvent(paths, name, "reset.recovering", { targetId: manifest.id });
+      appendRuntimeEvent(paths, name, "reset.recovering", event);
     }
     await destroyInstance(paths, manifest, state, signal);
-    let next: InstanceState;
-    if (state.mode === "container") {
-      if (state.image === null) {
-        throw new TargetError(`instance ${name} has no built image`);
-      }
-      next = await startContainer(
-        paths, manifest, name, state.image, state.imageId, state.imageFingerprint,
-        state.rev, state.entryPort, mode, signal,
-      );
-    } else {
-      next = await startCompose(paths, manifest, name, state.rev, state.entryPort, mode, signal);
+    if (state.mode === "container" && source.image === null) {
+      throw new TargetError(`instance ${name} has no built image`);
     }
+    const next = state.mode === "container" && source.image !== null
+      ? await startContainer(
+        paths, manifest, name, source.image, source.imageId, source.imageFingerprint,
+        state.rev, state.entryPort, mode, signal,
+      )
+      : await startCompose(paths, manifest, name, state.rev, state.entryPort, mode, signal);
     assert(next.entryUrl === state.entryUrl, "reset must keep the same entry url");
-    const resetMs = performance.now() - startedAt;
-    const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
+    const resetMs = Math.round(performance.now() - startedAt);
+    const cleaned: InstanceState = { ...next, lastResetMs: resetMs };
     writeInstanceState(paths, cleaned);
-    assert(resetMs >= 0, "reset duration must not be negative");
-    appendRuntimeEvent(paths, name, "target.reset", {
-      targetId: manifest.id,
-      mode: next.targetMode,
-      resetMs: Math.round(resetMs),
-    });
+    appendRuntimeEvent(paths, name, "target.reset", { ...event, mode: next.targetMode, resetMs });
     return { state: cleaned, resetMs };
   } catch (error) {
+    writeInstanceState(paths, interrupted);
     const reason = error instanceof Error ? error.message : String(error);
     appendRuntimeEvent(paths, name, "reset.interrupted", {
-      targetId: manifest.id,
-      reason: reason.slice(0, 400),
+      ...event, reason: reason.slice(0, 400),
     });
+    assert(readInstanceState(paths, name) !== null, "an interrupted reset must stay recoverable");
     throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
+  }
+}
+
+async function resetWith(
+  paths: TargetPaths,
+  manifest: TargetManifest,
+  name: string,
+  fromSnapshot: boolean,
+  options: ResetOptions,
+): Promise<{ state: InstanceState; resetMs: number }> {
+  assertInstanceName(name);
+  assert(paths.root.length > 0, "reset needs a target root");
+  const lockOptions = { ...instanceLockOptions(manifest), signal: options.signal };
+  try {
+    preflightTargetPlatform(manifest, paths);
+    return await withTransientRetry("reset", paths, name, () =>
+      withLock(paths, instanceLockKey(name), lockOptions, () =>
+        resetTargetLocked(paths, manifest, name, fromSnapshot, options.signal)), options.signal);
+  } catch (error) {
+    if (error instanceof TargetError && error.kind === "platform_incompatible") throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new TargetError(reason, "target_reset_failure");
   }
 }
 
@@ -1689,41 +1739,9 @@ export async function resetTarget(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
-  options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
+  options: ResetOptions = {},
 ): Promise<{ state: InstanceState; resetMs: number }> {
-  assertInstanceName(name);
-  const controller = new AbortController();
-  const onAbort = (): void => controller.abort();
-  if (options.signal?.aborted === true) controller.abort();
-  else options.signal?.addEventListener("abort", onAbort, { once: true });
-  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
-  if (options.deadline !== undefined) {
-    const remaining = options.deadline.remainingMs();
-    if (remaining <= 0) controller.abort();
-    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
-  }
-  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
-  try {
-    preflightTargetPlatform(manifest, paths);
-    return await withTransientRetry("reset", paths, name, () =>
-      withLock(paths, instanceLockKey(name), lockOptions, async () => {
-        if (controller.signal.aborted) {
-          throw new TargetError("target reset aborted before start", "target_reset_failure");
-        }
-        return resetTargetLocked(paths, manifest, name, controller.signal);
-      }), controller.signal,
-    );
-  } catch (error) {
-    if (error instanceof TargetError) {
-      throw error.kind === "platform_incompatible"
-        ? error
-        : new TargetError(error.message, "target_reset_failure");
-    }
-    throw error;
-  } finally {
-    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
-    options.signal?.removeEventListener("abort", onAbort);
-  }
+  return resetWith(paths, manifest, name, false, options);
 }
 
 export async function readLogs(
@@ -2089,88 +2107,9 @@ export async function resetTargetSnapshot(
   paths: TargetPaths,
   manifest: TargetManifest,
   name: string,
-  options: { readonly signal?: AbortSignal; readonly deadline?: DeadlineView } = {},
+  options: ResetOptions = {},
 ): Promise<InstanceState> {
-  assertInstanceName(name);
-  const controller = new AbortController();
-  const onAbort = (): void => controller.abort();
-  if (options.signal?.aborted === true) controller.abort();
-  else options.signal?.addEventListener("abort", onAbort, { once: true });
-  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
-  if (options.deadline !== undefined) {
-    const remaining = options.deadline.remainingMs();
-    if (remaining <= 0) controller.abort();
-    else deadlineTimer = setTimeout(() => controller.abort(), remaining);
-  }
-  const lockOptions = { ...instanceLockOptions(manifest), signal: controller.signal };
-  try {
-    preflightTargetPlatform(manifest, paths);
-    return await withTransientRetry("snapshot-reset", paths, name, () =>
-      withLock(paths, instanceLockKey(name), lockOptions, async () => {
-    if (controller.signal.aborted) {
-      throw new TargetError("snapshot reset aborted before start", "target_reset_failure");
-    }
-    const state = readInstanceState(paths, name);
-    if (state === null) {
-      throw new TargetError(`no such target instance: ${name}`);
-    }
-    const record = readSnapshotRecord(paths, name);
-    if (record === null) {
-      throw new TargetError("snapshot reset called before snapshot preparation");
-    }
-    if (state.mode !== "container") {
-      throw new TargetError("snapshot reset supports Dockerfile container targets only");
-    }
-    const mode = resolveMode(manifest, state.targetMode);
-    const startedAt = performance.now();
-    writeInstanceState(paths, { ...state, resetInterrupted: true });
-    try {
-      await destroyInstance(paths, manifest, state, controller.signal);
-      const next = await startContainer(
-        paths,
-        manifest,
-        name,
-        record.image,
-        record.imageId,
-        record.imageFingerprint,
-        state.rev,
-        state.entryPort,
-        mode,
-        controller.signal,
-      );
-      assert(next.entryUrl === state.entryUrl, "snapshot reset must keep entry url");
-      const resetMs = performance.now() - startedAt;
-      const cleaned: InstanceState = { ...next, lastResetMs: Math.round(resetMs) };
-      writeInstanceState(paths, cleaned);
-      appendRuntimeEvent(paths, name, "target.reset", {
-        targetId: manifest.id,
-        mode: next.targetMode,
-        resetMs: Math.round(resetMs),
-        strategy: "snapshot",
-      });
-      return cleaned;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      appendRuntimeEvent(paths, name, "reset.interrupted", {
-        targetId: manifest.id,
-        reason: reason.slice(0, 400),
-        strategy: "snapshot",
-      });
-      throw new TargetError(`reset_interrupted: ${reason}`, "target_reset_failure");
-    }
-      }), controller.signal,
-    );
-  } catch (error) {
-    if (error instanceof TargetError) {
-      throw error.kind === "platform_incompatible"
-        ? error
-        : new TargetError(error.message, "target_reset_failure");
-    }
-    throw error;
-  } finally {
-    if (deadlineTimer !== null) clearTimeout(deadlineTimer);
-    options.signal?.removeEventListener("abort", onAbort);
-  }
+  return (await resetWith(paths, manifest, name, true, options)).state;
 }
 
 export async function cleanupTargetSnapshot(
