@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/NekoResearch/replay/actions/workflows/ci.yml/badge.svg)](https://github.com/NekoResearch/replay/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.1-black?logo=bun)](https://bun.sh)
+[![Bun](https://img.shields.io/badge/Bun-%3E%3D1.5-black?logo=bun)](https://bun.sh)
 
 </div>
 
