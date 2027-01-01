@@ -301,6 +301,11 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       this.signals.note("a new tab opened and closed at once");
       return;
     }
+    if (this.current !== null && page.url() === "") {
+      this.signals.note("a new tab never loaded a page, as a download does, and was closed");
+      void page.close().catch(() => undefined);
+      return;
+    }
     page.setDefaultTimeout(ACTION_TIMEOUT_MS);
     this.signals.attach(page);
     page.on("framenavigated", (frame) => {
