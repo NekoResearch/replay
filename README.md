@@ -38,7 +38,7 @@ A target can be a single Dockerfile container or a full Docker Compose stack wit
 
 ### Requirements
 
-- Bun 1.1 or newer
+- Bun 1.5 or newer
 - Docker Engine with Compose v2 (for target commands)
 - Git
 - Chromium (for browser runs; `replay run` offers to install it)

@@ -60,7 +60,7 @@ web app from a coding agent.
 
 ## Local checks
 
-Requires Bun 1.1+ and Docker with Compose v2 reachable from the shell.
+Requires Bun 1.5+ and Docker with Compose v2 reachable from the shell.
 
 ```sh
 bun install

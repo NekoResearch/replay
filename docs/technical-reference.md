@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Bun 1.1 or newer.
+- Bun 1.5 or newer.
 - Docker Engine with Compose v2 for target commands.
 - Git for revision-tagged target images. Without Git, image tags use `nogit`.
 - macOS or Linux. Windows is not supported.
