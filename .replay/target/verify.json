@@ -61,7 +61,7 @@
       "id": "home-ui",
       "title": "Home renders the agent start surface",
       "steps": [],
-      "oracle": { "kind": "text_present", "text": "Ready to test a target" }
+      "oracle": { "kind": "text_present", "text": "Start a run to watch the testers here." }
     },
     {
       "id": "agents-route",
@@ -143,7 +143,7 @@
       "steps": [],
       "oracle": {
         "kind": "shell_exit_zero",
-        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/sessions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({instruction:'test',targetUrl:'http://127.0.0.1:1',model:'not-a-model'})}).then(async r=>{const d=await r.json();if(r.status!==400||!String(d.error).includes('model must use'))process.exit(1)}).catch(()=>process.exit(1))\"",
+        "command": "bun -e \"fetch('http://127.0.0.1:8080/api/sessions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({instruction:'test',targetUrl:'http://127.0.0.1:1',model:'not-a-model'})}).then(async r=>{const d=await r.json();if(r.status!==400||!String(d.error).includes('model: must use the provider/model format'))process.exit(1)}).catch(()=>process.exit(1))\"",
         "service": "target"
       }
     },

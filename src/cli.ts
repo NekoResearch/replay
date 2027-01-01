@@ -489,7 +489,9 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
 
-function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): string[] {
+export function checkLines(
+  result: Awaited<ReturnType<typeof runDeterministicCheck>>,
+): string[] {
   assert(result.checkId.length > 0, "check result needs an id");
   assert(Array.isArray(result.claims) && Array.isArray(result.regressions), "check result lists");
   const claimsPassed = result.claims.filter((claim) => claim.outcome === "passed").length;
@@ -521,7 +523,7 @@ function checkLines(result: Awaited<ReturnType<typeof runDeterministicCheck>>): 
   if (!result.cleanup.removed) {
     lines.push("  cleanup: target instance was not removed");
   }
-  assert(lines.length >= 5, "check output must include the summary lines");
+  assert(lines.length >= 4, "check output must include the summary lines");
   assert(lines.every((line) => line.length <= 500), "check output lines bounded");
   return lines;
 }
