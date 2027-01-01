@@ -34,6 +34,7 @@ const PAGES: Readonly<Record<string, string>> = {
     <button onclick="console.error('broken widget')">Log</button>
     <button onclick="setTimeout(()=>{throw new Error('boom')})">Throw</button>`,
   "/slow-tab": "<a href=/slow target=_blank>Report</a>",
+  "/download-tab": "<a href=/export.csv target=_blank>Export</a>",
   "/flash-tab": `<button onclick="for (let n = 0; n < 8; n += 1) window.open('/twins').close()">
     Flash</button>`,
   "/slow": "<h1>Slow page</h1><a href=https://example.invalid/ target=_blank>Outside</a>",
@@ -68,6 +69,11 @@ beforeAll(() => {
       const path = new URL(request.url).pathname;
       if (path === "/slow") await Bun.sleep(900);
       if (path === "/echo" && server.upgrade(request, { data: undefined })) return undefined;
+      if (path === "/export.csv") {
+        return new Response("a,b", {
+          headers: { "content-disposition": "attachment; filename=export.csv" },
+        });
+      }
       if (path === "/leave") return Response.redirect(`http://localhost:${other.port}/login`);
       const body = PAGES[path];
       if (body === undefined) return new Response("nope", { status: 503 });
@@ -193,6 +199,15 @@ test("tabs that close at once leave the first page current", () =>
   withBrowser("/flash-tab", async (browser, first) => {
     const flashed = await browser.execute("click", { ref: refOf(first, "Flash") }, 1);
     expect(flashed.snapshot?.title).toBe("/flash-tab");
+    const after = await browser.execute("navigate", { url: "/twins" }, 2);
+    expect(after.snapshot?.title).toBe("/twins");
+  }), 30_000);
+
+test("a download that opens in a new tab is reported and the browser stays usable", () =>
+  withBrowser("/download-tab", async (browser, first) => {
+    const clicked = await browser.execute("click", { ref: refOf(first, "Export") }, 1);
+    expect(clicked.signals.join()).toContain("download started: export.csv");
+    expect(clicked.snapshot?.title).toBe("/download-tab");
     const after = await browser.execute("navigate", { url: "/twins" }, 2);
     expect(after.snapshot?.title).toBe("/twins");
   }), 30_000);
