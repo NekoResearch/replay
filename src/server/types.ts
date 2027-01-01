@@ -1,4 +1,6 @@
 import type { DiscoveryArm } from "../core/arms.ts";
+import type { JobWork } from "../qa/ledger.ts";
+import type { Charter } from "../qa/notebook.ts";
 import type { VerificationKind } from "../core/verification.ts";
 import type { CheckResult } from "../verifier/check.ts";
 import type { ShellBackend } from "../verifier/contracts.ts";
@@ -95,6 +97,8 @@ export interface SessionRecording {
   readonly trace: string | null;
 }
 
+export type SessionCharter = Pick<Charter, "id" | "area" | "origin" | "status">;
+
 export interface SessionArtifacts {
   readonly recordings: readonly SessionRecording[];
   readonly telemetry: string | null;
@@ -161,6 +165,10 @@ export interface SessionRecord {
   readonly arm: DiscoveryArm;
   readonly runsChecks: boolean;
   readonly recording: "full" | "fast";
+  readonly confirmsElsewhere?: boolean;
+  readonly duplicates?: readonly (readonly string[])[];
+  readonly jobs?: readonly JobWork[];
+  readonly charters?: readonly SessionCharter[];
   readonly verification: NormalizedVerification | null;
   readonly targetBinding: TargetBinding | null;
   readonly model: string;

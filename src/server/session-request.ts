@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import { carriedNotesSchema, type CarriedNotes } from "../qa/carry.ts";
 import {
   parseVerificationRequest,
   VerificationRequestError,
@@ -52,6 +53,8 @@ const requestSchema = z.object({
     "must use the provider/model format",
   ),
   recording: z.enum(["full", "fast"]).nullish(),
+  confirmsElsewhere: z.boolean().nullish(),
+  notes: carriedNotesSchema.nullish(),
 });
 
 export interface SessionInput {
@@ -69,6 +72,8 @@ export interface SessionInput {
   readonly model: string | null;
   readonly recording: "full" | "fast";
   readonly verification: ParsedVerificationRequest;
+  readonly confirmsElsewhere: boolean;
+  readonly notes: CarriedNotes | null;
 }
 
 function parseVerification(raw: unknown): ParsedVerificationRequest {
@@ -123,5 +128,7 @@ export function parseSessionInput(raw: unknown, targets: TargetStore): SessionIn
     model: request.model,
     recording: request.recording ?? "full",
     verification,
+    confirmsElsewhere: request.confirmsElsewhere ?? false,
+    notes: request.notes ?? null,
   };
 }

@@ -1205,7 +1205,7 @@ async function startComposeAttempt(ctx: ComposeAttempt): Promise<InstanceState |
     [ctx.files.composeFile, ctx.overrideFile],
     ctx.project,
     ctx.mode.profiles,
-    ["up", "-d", "--build", "--remove-orphans", "--wait"],
+    ["up", "-d", "--build", "--force-recreate", "--remove-orphans", "--wait"],
   );
   const up = await runCapture(dockerArgs(upArgs), {
     cwd: ctx.paths.root,

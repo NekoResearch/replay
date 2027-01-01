@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
@@ -447,6 +448,16 @@ function costFlag(args: readonly string[]): number | undefined {
   return cost;
 }
 
+function notesFlag(args: readonly string[]): unknown {
+  const file = flagValue(args, "--notes");
+  if (file === null) return undefined;
+  assert(file.length > 0, "a notes file needs a name");
+  if (!existsSync(file)) throw new CliError(`--notes file not found: ${file}`, 2);
+  const notes: unknown = JSON.parse(readFileSync(file, "utf8"));
+  assert(notes !== undefined, "parsed notes must exist");
+  return notes;
+}
+
 function runBody(args: readonly string[]): Record<string, unknown> {
   for (const flag of REMOVED_RUN_FLAGS) {
     if (!hasFlag(args, flag)) continue;
@@ -476,6 +487,8 @@ function runBody(args: readonly string[]): Record<string, unknown> {
     targetRoot,
     targetInstance: flagValue(args, "--target-instance"),
     verification: verification ?? undefined,
+    confirmsElsewhere: hasFlag(args, "--confirm-elsewhere") || undefined,
+    notes: notesFlag(args),
   };
 }
 
@@ -502,6 +515,17 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const final = await waitForSessions(sessions.map((session) => session.id), timeoutSec);
   printRun(args, { groupId: started["groupId"] ?? null, sessions: final }, final);
   return runExitCode(final);
+}
+
+async function commandNotebook(args: readonly string[]): Promise<number> {
+  const id = args.find((arg) => !arg.startsWith("--"));
+  if (id === undefined) throw new CliError("notebook needs a session id", 2);
+  const path = `/api/sessions/${encodeURIComponent(id)}/notebook?full=1`;
+  const { notebook } = await request("GET", path);
+  if (notebook === null || notebook === undefined) throw new CliError("no notebook yet", 4);
+  assert(typeof notebook === "object", "a notebook is an object");
+  process.stdout.write(`${JSON.stringify(notebook)}\n`);
+  return 0;
 }
 
 async function commandStop(args: readonly string[]): Promise<number> {
@@ -551,7 +575,9 @@ Session commands:
       [--browser-engine chromium|firefox|webkit] [--shell|--no-shell]
       [--shell-driver target-exec|remote-http] [--fault-plan NAME]
       [--arms black-box|white-box|both|comma-list]
+      [--notes FILE] [--confirm-elsewhere]
       [--wait] [--timeout seconds] [--json]
+  notebook <id>                            Print the full notes of a session as JSON
   stop <id>                                Stop a running session
   pause <id>                               Pause before the next agent action
   resume <id>                              Resume a paused session
@@ -566,6 +592,7 @@ const WEB_COMMANDS: Readonly<Record<string, (args: readonly string[]) => Promise
   list: commandList,
   show: commandShow,
   run: commandRun,
+  notebook: commandNotebook,
   stop: commandStop,
   pause: (args) => commandPauseResume(args, false),
   resume: (args) => commandPauseResume(args, true),

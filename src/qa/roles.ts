@@ -40,10 +40,20 @@ export const finishCharterSchema = z.object({
   outcome: z.string().trim().min(1).max(1_500)
     .describe("Which scenarios you ran, what worked, and what you could not check"),
 });
-function intentProblem(outcome: "confirmed" | "not_a_bug", holds: boolean | null): string | null {
-  if (holds === null) return "test in the application whether this is by design, then answer again";
-  if (holds === (outcome === "not_a_bug")) return null;
-  return holds
+function intentProblem(
+  outcome: "confirmed" | "not_a_bug",
+  intent: z.infer<typeof intentSchema> | null,
+): string | null {
+  assert(outcome.length > 0, "an intent is judged for an outcome");
+  if (intent === null) {
+    return "test in the application whether this is by design, then answer again";
+  }
+  assert(intent.test.length > 0, "an intent needs a test");
+  if (intent.holds === (outcome === "not_a_bug")) {
+    return intent.holds && intent.proof === null
+      ? "quote the words in the application that show it is by design, or confirm the claim" : null;
+  }
+  return intent.holds
     ? "by design means not_a_bug; if users lose work without warning, set holds to false instead"
     : "nothing in the application shows that this is by design, so it is confirmed";
 }
@@ -52,7 +62,8 @@ export function verdictReason({ reason, intent }: Verdict): string {
   assert(reason.length > 0, "a verdict needs a reason");
   if (intent === null) return reason;
   assert(intent.test.length > 0, "an intent needs a test");
-  return `${reason}\nCould it be by design? ${intent.explanation}\nTested: ${intent.test}`;
+  const proof = intent.holds ? `\nThe application shows: "${intent.proof}"` : "";
+  return `${reason}\nCould it be by design? ${intent.explanation}\nTested: ${intent.test}${proof}`;
 }
 
 const intentSchema = z.object({
@@ -61,6 +72,9 @@ const intentSchema = z.object({
   test: z.string().trim().min(1).max(400)
     .describe("What you did in the application to test that reason, and what it showed"),
   holds: z.boolean().describe("True only if the application itself showed that it is by design"),
+  proof: z.string().trim().min(1).max(200).nullable().default(null).describe(
+    "Needed when holds is true: a short piece copied exactly from a page you saw that shows it",
+  ),
 });
 export const verdictSchema = z.object({
   outcome: z.enum(["confirmed", "not_reproduced", "not_a_bug", "blocked"]),
@@ -75,7 +89,7 @@ export const verdictSchema = z.object({
     .describe("Required for confirmed and not_a_bug, otherwise null"),
 }).superRefine(({ outcome, intent }, context) => {
   if (outcome !== "confirmed" && outcome !== "not_a_bug") return;
-  const problem = intentProblem(outcome, intent?.holds ?? null);
+  const problem = intentProblem(outcome, intent);
   if (problem !== null) context.addIssue({ code: "custom", path: ["intent"], message: problem });
 });
 export type Verdict = z.infer<typeof verdictSchema>;
@@ -112,10 +126,11 @@ an action in the application, not in your head:
 - a change that was not saved may be saved by the next step: close the menu, leave the field, wait
 - an item that is missing, old or not counted may be in another state: read its label, icon,
   tooltip and help text, and move it to the other state and back
-It is by design only if the application shows it, through what it says, a visible state, or a step
-that completes the action. The claimed behaviour is not proof of itself: that the application
-accepted something, or did it without an error, shows nothing about intent. Neither does knowing
-the product or others like it. If the test settles nothing, it is not by design. It is always a
+It is by design only if the application shows it, through what it says or a visible state, and you
+can quote those words from the page. The claimed behaviour is not proof of itself: that the
+application accepted something, or did it without an error, shows nothing about intent. Neither
+does knowing the product or others like it, or that it does the same elsewhere. If the test
+settles nothing, it is not by design. It is always a
 defect when users lose work without warning, when two places disagree about the same fact, or when
 a raw error or broken page appears.`;
 
@@ -199,22 +214,29 @@ your charter. Call finish_charter when the scenarios are done.`,
   };
 }
 
+const SIGNED_OUT = "You have a fresh browser with no login.";
+const SIGNED_IN = `You have a fresh browser that starts with the team's login.
+Others share that login, so do not log out or change the password. If you are signed out, sign in.`;
+
 export function reproducerPrompt(
   brief: MissionBrief,
   notebook: Notebook,
   claim: Suspicion,
   page: string,
+  signedIn: boolean,
 ): RolePrompt {
   assert(claim.steps.length > 0, "a claim needs steps");
   assert(page.length > 0, "a reproduction starts from a page");
   const steps = claim.steps.map((item, index) => `${index + 1}. ${item}`).join("\n");
   return {
     system: `${SHARED}\n\nYou are the reproducer. A tester claims to have seen a defect. Find out
-whether it is real. You have a fresh browser with no login. Use your own new data, with names nobody
-else would use. Follow the claimed steps, and if the problem does not appear, try once or twice more
-with the most likely variation. Judge only what you see yourself.
+whether it is real. ${signedIn ? SIGNED_IN : SIGNED_OUT}
+Use your own new data, with names nobody else would use. Follow the claimed steps, and if the
+problem does not appear, try once or twice more with the most likely variation. Judge only what you
+see yourself.
 - confirmed: you saw the wrong behaviour, and it is wrong for a reasonable user
-- not_reproduced: you did the steps and the application behaved correctly
+- not_reproduced: you did the steps, or the step that completes the action, and the claimed
+  behaviour did not happen. Never use it for behaviour you saw
 - not_a_bug: the behaviour is real, and the application showed you that it is by design
 - blocked: something outside the claim stopped you from trying
 

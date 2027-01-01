@@ -98,7 +98,7 @@ replay check     --root . --json
 
 `replay verify` runs the full proof loop: build, boot, health probe, reset, health probe, destroy. It reports timings for each step and whether everything was cleaned up.
 
-`replay check` runs the claims in `.replay/target/verify.json` and the saved regressions without a model or web server. It boots one fresh target, runs every check from fresh state, writes `report.json`, evidence and exports under `.replay/.state/verify/checks/<id>/`, then destroys the target. Exit codes are `0` passed, `1` failed or cleanup failure, `2` usage error, `3` blocked and `4` inconclusive. Use `--claim` and `--regression` with comma-separated ids to rerun a subset.
+`replay check` runs the claims in `.replay/target/verify.json` and the saved regressions without a model or web server. It boots one fresh target, runs every check from fresh state, writes `report.json`, evidence and exports under `.replay/.state/verify/checks/<id>/`, then destroys the target. Exit codes are `0` passed, `1` failed or cleanup failure, `2` usage error, `3` blocked and `4` inconclusive. Use `--claim` and `--regression` with comma-separated ids to rerun a subset, and `--attach <name>` to check an instance that is already running.
 
 Source checkouts store sessions and traces under `<repo>/data`. Installed packages use `~/.replay/data`. Environment variables override both; see the [technical reference](docs/technical-reference.md#web-server-configuration).
 

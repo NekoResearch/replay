@@ -47,6 +47,27 @@ async function call(
   return { status: response.status, body: parsed };
 }
 
+describe("the size of a request", () => {
+  const padding = "x".repeat(300_000);
+
+  test("a run may carry long notes", async () => {
+    const { handler } = makeHandler();
+    const asked = await call(handler, "POST", "/api/sessions", { instruction: "", padding });
+    expect(asked.status).toBe(400);
+    expect(String(asked.body["error"])).not.toContain("exceeds");
+  });
+
+  test("a run has a limit too, and other requests stay small", async () => {
+    const { handler } = makeHandler();
+    const huge = { padding: "x".repeat(17 * 1024 * 1024) };
+    const asked = await call(handler, "POST", "/api/sessions", huge);
+    expect(asked).toMatchObject({ status: 400 });
+    expect(String(asked.body["error"])).toContain("exceeds");
+    const saved = await call(handler, "POST", "/api/targets", { padding });
+    expect(String(saved.body["error"])).toContain("exceeds 64000");
+  });
+});
+
 describe("targets store", () => {
   test("persists create, update and delete across store reloads", () => {
     const file = join(root, "store-targets.json");

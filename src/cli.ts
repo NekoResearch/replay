@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   buildTarget,
   downTarget,
@@ -10,6 +12,7 @@ import {
 } from "./target.ts";
 import { TargetError, UsageError } from "./errors.ts";
 import { assert, ManifestError } from "./manifest.ts";
+import { claimSchema, reproduceClaim } from "./qa/reproduce.ts";
 import { targetPaths, readManifest } from "./state.ts";
 import { closeSharedBrowsers } from "./server/browser.ts";
 import { checkExitCode, runCheck as runDeterministicCheck } from "./verifier/check.ts";
@@ -32,6 +35,7 @@ interface CommandSpec {
 }
 
 const MAX_ARGV_TOKENS = 256;
+const REPRODUCE_TIMEOUT_MS = 8 * 60_000;
 
 const COMMON_FLAGS: Record<string, FlagType> = {
   root: "string",
@@ -77,6 +81,10 @@ Check flags:
   --browser-engine <engine>  chromium, firefox or webkit (default chromium)
   --shell-driver <driver>    target-exec or remote-http (default target-exec)
   --fault-plan <name>        Fault plan from the verification profile
+  --attach <name>            Use a running instance and leave it running
+
+Reproduce flags:
+  --claim <file> --url <url> --model <id>  Try one claimed bug once and print a verdict
 `;
 
 function assertArgvBounded(argv: readonly string[]): void {
@@ -553,6 +561,7 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
   if (timeoutMs !== null && (timeoutMs < 1_000 || timeoutMs > 3_600_000)) {
     throw new UsageError("--timeout-ms must be in [1000, 3600000]");
   }
+  const attached = optionalStringFlag(flags, "attach");
   let result: Awaited<ReturnType<typeof runDeterministicCheck>>;
   try {
     result = await runDeterministicCheck({
@@ -566,6 +575,7 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
       faultPlan: optionalStringFlag(flags, "fault-plan"),
       artifactsDir: optionalStringFlag(flags, "artifacts"),
       timeoutMs: timeoutMs ?? undefined,
+      ...(attached === null ? {} : { instance: attached, attach: true }),
     });
   } finally {
     await closeSharedBrowsers();
@@ -578,6 +588,31 @@ async function runCheck(flags: Flags, rest: string[]): Promise<void> {
     }
   }
   process.exitCode = checkExitCode(result);
+}
+
+async function runReproduce(flags: Flags, rest: string[]): Promise<void> {
+  assert(rest.length === 0, "reproduce takes no positional args");
+  const claimFile = stringFlag(flags, "claim", "");
+  const url = stringFlag(flags, "url", "");
+  const model = optionalStringFlag(flags, "model") ?? process.env["REPLAY_AGENT_MODEL"] ?? "";
+  if (claimFile.length === 0 || !/^https?:\/\//.test(url) || model.length === 0) {
+    throw new UsageError("reproduce needs --claim <file>, --url <http url> and --model");
+  }
+  const parsed = claimSchema.safeParse(JSON.parse(readFileSync(claimFile, "utf8")));
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new UsageError(`claim ${issue?.path.join(".")}: ${issue?.message}`);
+  }
+  const artifactsDir = resolve(stringFlag(flags, "artifacts", "replay-claim"));
+  const signal = AbortSignal.timeout(REPRODUCE_TIMEOUT_MS);
+  try {
+    const verdict = await reproduceClaim({ file: parsed.data, url, model, artifactsDir, signal });
+    if (boolFlag(flags, "json")) printJson(verdict);
+    else printLine(`${verdict.outcome}: ${verdict.reason}`);
+  } finally {
+    await closeSharedBrowsers();
+  }
+  assert(artifactsDir.length > 0, "evidence needs a directory");
 }
 
 const COMMANDS: Record<string, CommandSpec> = {
@@ -622,8 +657,19 @@ const COMMANDS: Record<string, CommandSpec> = {
       "browser-engine": "string",
       "shell-driver": "string",
       "fault-plan": "string",
+      attach: "string",
     },
     handler: runCheck,
+  },
+  reproduce: {
+    flags: {
+      claim: "string",
+      url: "string",
+      model: "string",
+      artifacts: "string",
+      json: "boolean",
+    },
+    handler: runReproduce,
   },
 };
 

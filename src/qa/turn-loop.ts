@@ -42,6 +42,7 @@ export interface TurnLoopOptions {
   readonly beforeTurn?: (signal: AbortSignal) => Promise<void>;
   readonly onText?: (text: string) => void;
   readonly onUsage?: (usage: UsageTotals) => void;
+  readonly onTurn?: (modelMs: number) => void;
   readonly retryDelayMs?: number;
 }
 
@@ -287,8 +288,10 @@ class TurnLoop {
   }
 
   private async turn(): Promise<{ readonly calls: number; readonly ended: boolean }> {
-    const { session, onText, onUsage } = this.options;
-    const reply = await this.callWithRetry();
+    const { session, onText, onUsage, onTurn } = this.options;
+    const askedAt = Date.now();
+    const reply = await this.callWithRetry()
+      .finally(() => onTurn?.(Math.max(0, Date.now() - askedAt)));
     const usage = session.usage.add({
       inputTokens: reply.usage.inputTokens,
       cachedInputTokens: reply.usage.inputTokenDetails.cacheReadTokens,

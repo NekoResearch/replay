@@ -33,6 +33,9 @@ export const suspicionDraftSchema = z.object({
   steps: z.array(line(400)).min(1).max(30)
     .describe("Steps from a fresh browser that show the problem, with exact data"),
   startPath: path,
+  signedOut: z.boolean().optional().describe(
+    "True only if the steps must start signed out, like sign-in, sign-up or another user's view",
+  ),
 });
 
 export type CharterDraft = z.infer<typeof charterDraftSchema>;

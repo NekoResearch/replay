@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { assert } from "../manifest.ts";
+import { JOBS_MAX, type JobWork } from "../qa/ledger.ts";
 import { SecretMask } from "../qa/secrets.ts";
 import { createNotebook, recoverNotebook, viewNotebook, type Notebook } from "../qa/notebook.ts";
 import { Mission, missionSchedule, type MissionResult, type MissionState } from "../qa/mission.ts";
@@ -145,6 +146,10 @@ class SessionRun {
       this.recordings.push(data as unknown as SessionRecording);
       this.update({ artifacts: { ...this.record.artifacts, recordings: [...this.recordings] } });
     }
+    const jobs = this.record.jobs ?? [];
+    if (type === "job" && data["work"] !== undefined && jobs.length < JOBS_MAX) {
+      this.update({ jobs: [...jobs, data["work"] as JobWork] });
+    }
     if (type === "step") {
       const seq = this.record.stepCount + 1;
       this.record = { ...this.record, stepCount: seq };
@@ -237,6 +242,7 @@ class SessionRun {
       beforeTurn: (jobSignal) => gate.waitIfPaused(jobSignal),
       onState: (state) => store.writeAgentState(id, state),
       onEvent: (type, data) => this.onMissionEvent(type, data),
+      confirmsElsewhere: this.record.confirmsElsewhere === true,
     });
     emit("mission", { deadlineAtMs, parallel: this.record.parallel, resumed: saved !== null });
     return mission.run();
@@ -305,19 +311,21 @@ class SessionRun {
     const secrets = new SecretMask(result.state.secrets);
     const notebook = secrets.hideNotebook(result.state.notebook);
     const report = buildReport(notebook, result.groups);
-    const { id } = this.record;
     const listed = (findings: readonly Finding[]): readonly Finding[] => findings.slice(0, 96);
     this.update({
       findings: listed(report.confirmed),
       unverifiedFindings: listed(report.unverified),
       dismissedFindings: listed(report.dismissed),
       checks,
+      duplicates: result.groups,
+      charters: notebook.charters.map(({ id, area, origin, status }) =>
+        ({ id, area, origin, status })),
       candidateReport: candidateReport(report),
       verdict: sessionVerdict(report, checks, result.end),
       summary: summarize(notebook, report, checks),
     });
     writeFileSync(
-      this.options.store.artifactPath(id, "report.json"),
+      this.options.store.artifactPath(this.record.id, "report.json"),
       `${JSON.stringify({ ...report, checks, notebook: viewNotebook(notebook) }, null, 2)}\n`,
       { mode: 0o600 },
     );

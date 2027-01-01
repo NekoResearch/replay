@@ -16,6 +16,7 @@ import { repoRoot, SessionStore } from "./store.ts";
 import { handleTargetAuxApi } from "./runtime-api.ts";
 
 const MAX_BODY_BYTES = 64_000;
+const MAX_RUN_BODY_BYTES = 16 * 1024 * 1024;
 const SERVER_IDLE_TIMEOUT_SECONDS = 255;
 const DEFAULT_PORT = 4174;
 const DEFAULT_HOST = "127.0.0.1";
@@ -65,13 +66,16 @@ function contentTypeFor(path: string): string {
   return type;
 }
 
-async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
+async function readJsonObject(
+  request: Request,
+  bytesMax = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const text = await request.text();
   if (text.length === 0) {
     throw new SessionInputError("request body must be JSON");
   }
-  if (Buffer.byteLength(text) > MAX_BODY_BYTES) {
-    throw new SessionInputError(`request body exceeds ${MAX_BODY_BYTES} bytes`);
+  if (Buffer.byteLength(text) > bytesMax) {
+    throw new SessionInputError(`request body exceeds ${bytesMax} bytes`);
   }
   let parsed: unknown;
   try {
@@ -82,7 +86,7 @@ async function readJsonObject(request: Request): Promise<Record<string, unknown>
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new SessionInputError("request body must be a JSON object");
   }
-  assert(text.length <= MAX_BODY_BYTES, "request body text must stay bounded");
+  assert(text.length <= bytesMax, "request body text must stay bounded");
   assert(typeof parsed === "object", "parsed body must be an object");
   return parsed as Record<string, unknown>;
 }
@@ -664,7 +668,7 @@ async function handleSessionApi(
   }
   if (pathname === "/api/sessions" && method === "POST") {
     try {
-      const body = await readJsonObject(request);
+      const body = await readJsonObject(request, MAX_RUN_BODY_BYTES);
       return jsonResponse(await manager.start(body), 201);
     } catch (error) {
       if (error instanceof SessionInputError) {
@@ -692,7 +696,8 @@ async function handleSessionApi(
     return sessionEventsResponse(request, url, id, store, manager);
   }
   if (rest === "notebook" && method === "GET") {
-    return jsonResponse({ notebook: manager.notebook(id) });
+    const isFull = url.searchParams.get("full") === "1";
+    return jsonResponse({ notebook: isFull ? manager.fullNotebook(id) : manager.notebook(id) });
   }
   if (rest === "artifacts" && method === "GET") {
     return artifactManifestResponse(store, id) ?? errorResponse("session not found", 404);
