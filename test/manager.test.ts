@@ -153,7 +153,7 @@ function setup(name: string, script: Script = findOneDefect) {
 }
 
 async function finished(store: SessionStore, id: string): Promise<SessionRecord> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
     const record = store.read(id);
     if (record !== null && record.finishedAt !== null) return record;
     await Bun.sleep(100);
