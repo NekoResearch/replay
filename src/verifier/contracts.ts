@@ -64,6 +64,7 @@ export interface DriverObservation {
 export interface BrowserToolArtifacts {
   readonly video: string | null;
   readonly trace: string | null;
+  readonly timeline: string | null;
 }
 
 export class BrowserLostError extends Error {

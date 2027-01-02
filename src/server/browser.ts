@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -36,6 +36,7 @@ import { CURSOR_OVERLAY_SCRIPT } from "./browser-overlay.ts";
 import { acquireBrowser } from "./browser-pool.ts";
 import { unchangedForMs, watchPages } from "./browser-render.ts";
 import { BrowserSignals, type BrowserLogEntry } from "./browser-signals.ts";
+import { BrowserTimeline } from "./browser-timeline.ts";
 import { watchSharedWorkers } from "./browser-workers.ts";
 import { chromiumStatus } from "./chromium.ts";
 
@@ -48,6 +49,7 @@ export interface BrowserOptions {
   readonly targetUrl: string;
   readonly artifactsDir: string;
   readonly recording: "full" | "fast";
+  readonly keepsTimeline?: boolean;
   readonly engine?: BrowserEngine;
   readonly faults?: readonly FaultRule[];
   readonly refMode?: "snapshot" | "position";
@@ -130,6 +132,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
   private context: BrowserContext | null = null;
   private current: Page | null = null;
   private videoDir: string | null = null;
+  private timeline: BrowserTimeline | null = null;
   private lost: string | null = null;
   private returns = 0;
   private openingTab: Request | null = null;
@@ -208,6 +211,10 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });
+      const hide = this.options.hide ?? ((text: string): string => text);
+      if (this.options.keepsTimeline === true) {
+        this.timeline = new BrowserTimeline(this.context, Date.now(), hide);
+      }
     }
     await watchPages(this.context);
     if (this.engine === "chromium") {
@@ -623,11 +630,13 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
 
   private async finish(): Promise<BrowserToolArtifacts> {
     this.options.signal?.removeEventListener("abort", this.onAbort);
-    if (!this.lifecycle.close()) return { video: null, trace: null };
+    const nothing = { video: null, trace: null, timeline: null };
+    if (!this.lifecycle.close()) return nothing;
     const context = this.context;
     const video = this.current?.video() ?? null;
-    if (context === null) return { video: null, trace: null };
+    if (context === null) return nothing;
     await this.stopWorkerWatch?.();
+    const timeline = await this.saveTimeline();
     const trace = await this.saveTrace(context);
     const closed = context.close().catch(() => undefined);
     await Promise.race([closed, new Promise((done) => setTimeout(done, CLOSE_TIMEOUT_MS))]);
@@ -638,10 +647,21 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       const path = join(this.options.artifactsDir, "video.webm");
       await video.saveAs(path).catch(() => undefined);
       savedVideo = existsSync(path) ? "video.webm" : null;
+      if (savedVideo !== null) chmodSync(path, 0o600);
     }
     if (this.videoDir !== null) rmSync(this.videoDir, { recursive: true, force: true });
     assert(this.lifecycle.current === "closed", "closed browser must be in the closed state");
-    return { video: savedVideo, trace };
+    return { video: savedVideo, trace, timeline };
+  }
+
+  private async saveTimeline(): Promise<string | null> {
+    if (this.timeline === null) return null;
+    const name = "timeline.json";
+    const path = join(this.options.artifactsDir, name);
+    assert(this.options.recording === "full", "only a full recording has a timeline");
+    await this.timeline.save(path, this.current).catch(() => undefined);
+    assert(!name.startsWith("/"), "a timeline path must be relative");
+    return existsSync(path) ? name : null;
   }
 
   private async saveTrace(context: BrowserContext): Promise<string | null> {
@@ -652,6 +672,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const stopped = context.tracing.stop({ path: partial }).catch(() => undefined);
     await Promise.race([stopped, new Promise((done) => setTimeout(done, CLOSE_TIMEOUT_MS))]);
     if (!existsSync(partial)) return null;
+    chmodSync(partial, 0o600);
     renameSync(partial, path);
     assert(existsSync(path), "saved trace must exist");
     return "trace.zip";

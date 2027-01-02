@@ -608,9 +608,19 @@ async function runReproduce(flags: Flags, rest: string[]): Promise<void> {
   const artifactsDir = resolve(stringFlag(flags, "artifacts", "replay-claim"));
   const signal = AbortSignal.timeout(REPRODUCE_TIMEOUT_MS);
   try {
-    const verdict = await reproduceClaim({ file: parsed.data, url, model, artifactsDir, signal });
+    const isRecorded = boolFlag(flags, "record") || process.env["REPLAY_RECORD"] === "1";
+    const verdict = await reproduceClaim({
+      file: parsed.data, url, model, artifactsDir, signal, isRecorded,
+    });
     if (boolFlag(flags, "json")) printJson(verdict);
     else printLine(`${verdict.outcome}: ${verdict.reason}`);
+    if (verdict.recordingError !== null) {
+      process.stderr.write(`The recording was not saved: ${verdict.recordingError}\n`);
+    }
+    if (verdict.recording !== null) {
+      process.stderr.write(`Recording saved in ${artifactsDir}. ` +
+        "The trace and video are not masked and can hold passwords and cookies.\n");
+    }
   } finally {
     await closeSharedBrowsers();
   }
@@ -670,6 +680,7 @@ const COMMANDS: Record<string, CommandSpec> = {
       model: "string",
       artifacts: "string",
       json: "boolean",
+      record: "boolean",
     },
     handler: runReproduce,
   },
