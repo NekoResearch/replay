@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { assert } from "../manifest.ts";
+import { assert, type TargetManifest } from "../manifest.ts";
 import { OracleError, parseOracle, type OracleSpec } from "./oracle.ts";
 import type { RoleLoginSpec } from "./contracts.ts";
 import { SCENARIO_STEPS_MAX } from "../core/limits.ts";
@@ -23,6 +23,8 @@ export class VerificationProfileError extends Error {
     this.name = "VerificationProfileError";
   }
 }
+
+const TERMINAL_SERVICE = "target";
 
 export interface ShellProfile {
   readonly enabled: boolean;
@@ -793,6 +795,20 @@ export function writeVerificationProfile(
   assert(existsSync(file), "verification profile must exist after write");
   assert(statSync(file).size <= MAX_PROFILE_BYTES, "written profile must stay bounded");
   return profile;
+}
+
+export function withTerminal(
+  profile: VerificationProfile | null,
+  manifest: TargetManifest,
+): VerificationProfile | null {
+  assert(manifest.version === 1, "a terminal belongs to a target");
+  if (manifest.entryPort !== null || profile?.shell.enabled === true) return profile;
+  const shell = {
+    enabled: true, defaultService: TERMINAL_SERVICE, allowedServices: [TERMINAL_SERVICE],
+  };
+  const open = parseVerificationProfile({ version: 1, shell });
+  assert(open.shell.enabled, "an application without a port is always used in its terminal");
+  return profile === null ? open : { ...profile, shell: open.shell };
 }
 
 export function shellServiceAllowed(profile: VerificationProfile, service: string): boolean {

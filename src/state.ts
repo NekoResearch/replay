@@ -94,8 +94,8 @@ export interface InstanceState {
   readonly root: string;
   readonly mode: EntryMode;
   readonly targetMode: string;
-  readonly entryPort: number;
-  readonly entryUrl: string;
+  readonly entryPort: number | null;
+  readonly entryUrl: string | null;
   readonly containerName: string | null;
   readonly projectName: string | null;
   readonly composeFile: string | null;
@@ -140,6 +140,18 @@ function readOptionalNullableString(
   return readNullableString(raw, key);
 }
 
+function readEntry(
+  raw: Record<string, unknown>,
+): Pick<InstanceState, "entryPort" | "entryUrl"> | null {
+  const { entryPort, entryUrl } = raw;
+  if (entryPort === null && entryUrl === null) return { entryPort, entryUrl };
+  if (typeof entryPort !== "number" || !Number.isInteger(entryPort)) return null;
+  if (entryPort < 1 || entryPort > 65_535 || typeof entryUrl !== "string") return null;
+  assert(entryPort >= 1, "a stored entry port must be valid");
+  assert(typeof entryUrl === "string", "a stored entry port has a URL");
+  return { entryPort, entryUrl };
+}
+
 export function parseInstanceState(raw: unknown, expectedName: string): InstanceState | null {
   assert(expectedName.length > 0, "expected name must not be empty");
   if (!isRecord(raw)) {
@@ -154,21 +166,14 @@ export function parseInstanceState(raw: unknown, expectedName: string): Instance
   const root = raw["root"];
   const targetId = raw["targetId"];
   const targetMode = raw["targetMode"];
-  const entryUrl = raw["entryUrl"];
-  const entryPort = raw["entryPort"];
+  const entry = readEntry(raw);
   const rev = raw["rev"];
   const createdAt = readStateNumber(raw, "createdAt");
   const readyMs = readStateNumber(raw, "readyMs");
-  if (typeof root !== "string" || typeof targetId !== "string" || typeof entryUrl !== "string") {
+  if (typeof root !== "string" || typeof targetId !== "string" || entry === null) {
     return null;
   }
   if (typeof targetMode !== "string" || targetMode.length === 0) {
-    return null;
-  }
-  if (typeof entryPort !== "number" || !Number.isInteger(entryPort)) {
-    return null;
-  }
-  if (entryPort < 1 || entryPort > 65_535) {
     return null;
   }
   if (typeof rev !== "string" || createdAt === null || readyMs === null) {
@@ -201,8 +206,7 @@ export function parseInstanceState(raw: unknown, expectedName: string): Instance
     root,
     mode: raw["mode"],
     targetMode,
-    entryPort,
-    entryUrl,
+    ...entry,
     containerName,
     projectName,
     composeFile,

@@ -33,7 +33,7 @@ export function quoteProblem(
   claim: string,
   typed: readonly string[],
 ): string | null {
-  assert(seen.length > 0, "a job always sees its first page");
+  assert(seen.every((part) => part.length > 0), "remembered words have a boundary");
   assert(claim.length > 0, "a quote is weighed against a claim");
   const words = plainWords(quote);
   if (wordsCount(quote) < QUOTE_WORDS_MIN) {

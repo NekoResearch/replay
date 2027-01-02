@@ -20,7 +20,7 @@ export const charterDraftSchema = z.object({
   scenarios: z.array(line(400)).min(1).max(8)
     .describe("Concrete scenarios with data and the expected result"),
   risks: z.array(line(300)).max(6).describe("What could plausibly be broken here, and why"),
-  startPath: path.describe("Path to open first"),
+  startPath: path.describe("Path to open first, or / when there is no page"),
   modifies: z.array(line(80)).max(6).default([])
     .describe("Shared things this changes for other testers, like 'account settings'"),
 });
@@ -31,7 +31,7 @@ export const suspicionDraftSchema = z.object({
   expected: line(800),
   actual: line(800),
   steps: z.array(line(400)).min(1).max(30)
-    .describe("Steps from a fresh browser that show the problem, with exact data"),
+    .describe("Steps from a fresh start that show the problem, with exact data"),
   startPath: path,
   signedOut: z.boolean().optional(),
 });

@@ -71,8 +71,8 @@ The manifest lives at `<root>/.replay/target.json`. Unknown keys, invalid types 
 | `id` | string | Matches `^[a-z0-9][a-z0-9-]{0,39}$`. |
 | `name` | string | Non-empty display name. |
 | `build` | object | Dockerfile or Compose build definition. |
-| `entryPort` | integer | Port inside the target in `[1, 65535]`. |
-| `health` | object | Optional. Defaults to path `/` and expected status `200`. |
+| `entryPort` | integer | Port inside the target in `[1, 65535]`. Leave it out for an application that is used in a terminal. Required for `compose`. |
+| `health` | object | Optional. Defaults to path `/` and expected status `200`. Needs `entryPort`. |
 | `env` | string map | Optional. Base environment for the target. |
 | `limits` | object | Optional. Runtime and timeout bounds. |
 | `modes` | array | Optional. 1 to 16 modes when present. Exactly one mode must have `default: true`. If omitted, the target gets one mode named `default`. |
@@ -90,6 +90,14 @@ The manifest lives at `<root>/.replay/target.json`. Unknown keys, invalid types 
 ### Health
 
 `health.path` must start with `/`. `health.expectStatus` is an integer in `[100, 599]`. Both default to `/` and `200`.
+
+### Terminal applications
+
+A `dockerfile` target without `entryPort` is used in a terminal. Replay replaces the image's entrypoint with an idle shell, so the container keeps running, and publishes no port. The image needs `sh` and `timeout`. The target is ready when a command runs in it, and healthy while the container runs.
+
+Every tester gets `run_command` and no browser, in black-box sessions too, without a `verify.json`. Checks get the same terminal. Turning the shell off for such a session is an error. A terminal application is always tested as a fresh build, because there is no address to open.
+
+The terminal is the application's own container, so a black-box tester could read code that is installed there. It is told not to. Nothing prevents it.
 
 ### Limits
 
@@ -372,8 +380,8 @@ An optional `.replay/target/verify.json` in the target root enables deterministi
 - `proxy_faults` is an optional ordered list of up to 16 target-side HTTP proxy fault rules using the same rule schema. When non-empty, fresh/attached target sessions start a bounded loopback proxy in front of the target for the browser and HTTP oracles, apply method/path rules, log `proxy_fault` audit events with rule id and remaining count, reject request bodies over 1 MiB, cap upstream timeout at 30 seconds, forward after counts expire and stop the proxy when the session finalizes. Injected proxy abort rules return HTTP 502 with an `x-replay-fault` header.
 - `fault_plans` is an optional object of up to 8 named plans selected with `driverConfig.faults.plan` or `replay run --fault-plan NAME`. Each plan has up to 8 ordered rules with the same schema and bounds as `faults`. Unknown plan names fail closed.
 - `reset` defaults to `{ "strategy": "fresh" }`, which destroys and recreates the target instance. `{ "strategy": "endpoint", "path": "/__reset", "method": "POST" }` calls a bounded same-origin reset endpoint and probes target health; a failed reset blocks that reproduction. `{ "strategy": "snapshot" }` commits a bounded Dockerfile-container baseline before the first check and recreates from that image; it is rejected for Compose targets.
-- Claim steps are typed `browser` or `shell` actions.
-- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value, `persists_after_reload` for post-reload state, `mode_parity` comparing a JSON field in the active mode and a bounded reference-mode probe instance, and `differential_json` comparing a JSON field between the current fresh target and a bounded base-revision probe built from a temporary `git archive` checkout when the verification provides `base`.
+- Claim steps are typed `browser`, `shell` or `http` actions.
+- Oracle kinds: `text_present`, `text_absent`, `url_contains`, `url_absent`, `detector` (`any`, `page_error`, `console_error`, `http_5xx`, `request_failure`), `shell_exit_zero`, `http_response_contains`, `http_response_absent`, `shell_stdout_contains`, `shell_stdout_absent`, `http_status` with a target-relative path and expected status, `http_json_equals` with a target-relative path, dot-separated object field and scalar expected value, `persists_after_reload` for post-reload state, `mode_parity` comparing a JSON field in the active mode and a bounded reference-mode probe instance, and `differential_json` comparing a JSON field between the current fresh target and a bounded base-revision probe built from a temporary `git archive` checkout when the verification provides `base`.
 
 Every claim starts from fresh state. A saved regression is replayed twice: it fails when both attempts show the defect, passes when neither does, and is inconclusive otherwise. Mode parity starts at most four reference instances and removes them before the check ends.
 
@@ -407,7 +415,8 @@ Event types are `session.status`, `target.binding`, `mission`, `job`, `notebook`
 ### Agent tools
 
 - Browser: `look`, `click`, `type`, `select`, `hover`, `drag`, `upload`, `press`, `navigate`, `history`, `scroll`, `resize`, `wait`, `tab` and `dialog`. Elements are addressed by the refs in the latest page state. Actions time out after 10 seconds.
-- Shell: `run_command`, when the profile enables a shell. A black-box session gets it only when `driverConfig.shell.enabled` is `true`. Testers are told the allowed services, the default first. The answer holds the exit code, stdout and stderr under their own headings. Commands are 1 to 2,000 characters. A job may run 500 commands.
+- Shell: `run_command`, when the profile enables a shell. A terminal application always has it. For any other target, a black-box session gets it only when `driverConfig.shell.enabled` is `true`. Testers are told the allowed services, the default first. The answer holds the exit code, stdout and stderr under their own headings. Commands are 1 to 2,000 characters. A job may run 500 commands.
+- HTTP: `http_request`, when the target address answers with something other than HTML. It takes a method, a path, up to 20 headers and a body of up to 8,000 characters, stays on the target origin, does not follow redirects and times out after 20 seconds. The answer holds the status line, `content-type`, `location`, `retry-after`, `allow` and up to 16,000 characters of the body. A job may send 500 requests. Values of headers and JSON fields that look like credentials are hidden everywhere, and a job that used one saves no check.
 - Source, white-box only: `search_source` returns up to 60 matches, `read_source` up to 400 lines. Only files tracked by Git can be read. Paths outside the repository, `.git` and binary files are rejected.
 - Role tools: `add_charters` and `finish_survey` for the surveyor, `file_suspicion`, `propose_charter` and `finish_charter` for investigators, `submit_verdict` for reproducers, `finish_planning` for the planner.
 

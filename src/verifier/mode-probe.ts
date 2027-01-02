@@ -11,7 +11,7 @@ export interface ModeProbe {
 
 interface ProbeInstance {
   readonly name: string;
-  readonly entryUrl: string;
+  readonly entryUrl: string | null;
 }
 
 const MODES_PROBED_MAX = 4;
@@ -81,10 +81,10 @@ export class TargetModeProbe implements ModeProbe {
       return null;
     }
     if (mode === base.targetMode) {
-      return fetchHttpOracle(base.entryUrl, path);
+      return base.entryUrl === null ? null : fetchHttpOracle(base.entryUrl, path);
     }
     const entry = await this.probeMode(mode);
-    if (entry === null) {
+    if (entry === null || entry.entryUrl === null) {
       return null;
     }
     return fetchHttpOracle(entry.entryUrl, path);

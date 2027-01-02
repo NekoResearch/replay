@@ -18,6 +18,7 @@ import { TargetModeProbe } from "./mode-probe.ts";
 import {
   faultRulesFor,
   readVerificationProfile,
+  withTerminal,
   type VerificationClaim,
   type VerificationProfile,
 } from "./profile.ts";
@@ -61,7 +62,7 @@ export interface CheckResult {
   readonly mode: string;
   readonly revision: string;
   readonly base: string | null;
-  readonly entryUrl: string;
+  readonly entryUrl: string | null;
   readonly verdict: Verdict;
   readonly summary: string;
   readonly coverageMet: boolean;
@@ -356,7 +357,7 @@ function prepareCheck(options: CheckRunOptions): CheckInput {
   const paths = targetPaths(normalizeRoot(options.root));
   const manifest = readManifest(paths);
   const modeId = normalizeMode(manifest, options.mode);
-  const profile = loadProfile(paths.root);
+  const profile = withTerminal(loadProfile(paths.root), manifest);
   const claims = selectItems(profile?.claims ?? [], options.claimIds, "claim");
   const regressions = selectItems(
     loadRegressions(paths.root), options.regressionIds, "regression",
@@ -399,7 +400,7 @@ class CheckRuntime {
   private readonly closers: (() => Promise<unknown>)[] = [];
   private started = false;
   revision = "";
-  entryUrl = "";
+  entryUrl: string | null = null;
 
   constructor(private readonly input: CheckInput) {
     assert(input.instanceName.length > 0, "check runtime needs an instance name");
@@ -414,7 +415,7 @@ class CheckRuntime {
     if (this.input.profile?.reset.strategy === "snapshot") {
       await prepareTargetSnapshot(paths, manifest, instanceName);
     }
-    assert(this.entryUrl.length > 0, "an attached target needs an entry URL");
+    assert(this.revision.length > 0, "an attached target needs a revision");
     assert(!this.started, "an attached target is not ours to remove");
   }
 
@@ -436,13 +437,13 @@ class CheckRuntime {
       await prepareTargetSnapshot(paths, manifest, instanceName);
     }
     assert(this.revision.length > 0, "started check target needs a revision");
-    assert(this.entryUrl.length > 0, "started check target needs an entry URL");
+    assert(this.entryUrl !== "", "started check target needs an entry URL");
   }
 
   private async startProxy(): Promise<string | null> {
     const rules = this.input.profile?.proxyFaults ?? [];
-    assert(this.entryUrl.length > 0, "fault proxy needs a running target");
-    if (rules.length === 0) return null;
+    assert(this.revision.length > 0, "fault proxy needs a running target");
+    if (rules.length === 0 || this.entryUrl === null) return null;
     const proxy = new FaultProxyServer({ targetUrl: this.entryUrl, rules, onLog: () => {} });
     this.closers.push(() => proxy.close());
     const url = await proxy.start();
@@ -466,7 +467,7 @@ class CheckRuntime {
       this.closers.push(() => baseProbe?.close() ?? Promise.resolve());
       await baseProbe.provision();
     }
-    assert(this.entryUrl.length > 0, "check needs a running target");
+    assert(this.revision.length > 0, "check needs a running target");
     return runCheckLane({
       ...input,
       instance: input.instanceName,
@@ -497,7 +498,7 @@ async function runAttempt(input: CheckInput, runtime: CheckRuntime): Promise<{
   readonly report: CheckReport;
   readonly cleanup: CheckCleanup;
 }> {
-  assert(runtime.entryUrl.length === 0, "check runtime must start only once");
+  assert(runtime.revision.length === 0, "check runtime must start only once");
   let report: CheckReport;
   try {
     await runtime.start();

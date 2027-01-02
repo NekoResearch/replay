@@ -5,8 +5,10 @@ import { SecretMask } from "../qa/secrets.ts";
 import { createNotebook, recoverNotebook, viewNotebook, type Notebook } from "../qa/notebook.ts";
 import { Mission, missionSchedule, type MissionResult, type MissionState } from "../qa/mission.ts";
 import { buildReport, regressionsFrom, type QaReport } from "../qa/report.ts";
+import { entryKind } from "../qa/entry-kind.ts";
 import { UsageMeter, type UsageTotals } from "../qa/usage.ts";
-import { readManifest, targetPaths } from "../state.ts";
+import { readInstanceState, readManifest, targetPaths } from "../state.ts";
+import { isHealthyProbe, probeInstance } from "../target.ts";
 import { readTelemetry } from "../telemetry.ts";
 import { runCheck, type CheckResult } from "../verifier/check.ts";
 import { FaultProxyServer } from "../verifier/fault-proxy.ts";
@@ -19,6 +21,7 @@ import {
 import {
   faultRulesFor,
   readVerificationProfile,
+  withTerminal,
   type VerificationProfile,
 } from "../verifier/profile.ts";
 import { loadRegressions, upsertRegressions } from "../verifier/regressions.ts";
@@ -46,6 +49,7 @@ export interface SessionRunOptions {
 const CANDIDATES_REPORTED_MAX = 30;
 const TELEMETRY_EVENTS_MAX = 2_000;
 const RECORDINGS_MAX = 400;
+const PROBE_TIMEOUT_MS = 5_000;
 const CHECK_TIMEOUT_MIN_MS = 1_000;
 const CHECK_TIMEOUT_MAX_MS = 3_600_000;
 
@@ -170,14 +174,15 @@ class SessionRun {
     this.lease = await this.options.provisioner.provision(id, context, this.options.signal);
     const { binding } = this.lease;
     this.update({
-      targetUrl: binding.entryUrl, targetInstance: binding.instance, targetBinding: binding,
+      targetUrl: binding.entryUrl ?? "", targetInstance: binding.instance, targetBinding: binding,
     });
     this.options.emit("target.binding", { ...binding });
     assert(this.record.targetInstance === binding.instance, "a fresh target must be bound");
   }
 
-  private async entryUrl(profile: VerificationProfile | null): Promise<string> {
-    assert(this.record.targetUrl.length > 0, "a mission needs a target URL");
+  private async entryUrl(profile: VerificationProfile | null): Promise<string | null> {
+    if (this.record.targetUrl.length === 0) return null;
+    assert(this.record.targetUrl.startsWith("http"), "a target URL is a web address");
     if (profile === null || profile.proxyFaults.length === 0) return this.record.targetUrl;
     this.proxy = new FaultProxyServer({
       targetUrl: this.record.targetUrl,
@@ -191,12 +196,16 @@ class SessionRun {
 
   private shell(profile: VerificationProfile | null) {
     const { targetRoot, targetInstance, verification } = this.record;
+    const hasPage = this.record.targetUrl.length > 0;
     const wanted = verification?.driverConfig.shell.enabled ??
-      (this.record.arm === "black-box" ? false : null);
+      (this.record.arm === "black-box" && hasPage ? false : null);
     const available = profile?.shell.enabled === true && targetRoot !== null &&
       targetInstance !== null;
     if (wanted === true && !available) {
       throw new Error("shell was requested but the target profile does not enable it");
+    }
+    if (!hasPage && (wanted === false || !available)) {
+      throw new Error("this application has no web page, so it can only be tested in a terminal");
     }
     if (wanted === false || !available) return null;
     assert(profile !== null, "an available shell has a profile");
@@ -206,6 +215,28 @@ class SessionRun {
     assert(targetInstance.length > 0, "an available shell has an instance");
     return (artifactsDir: string) =>
       startShell({ paths, manifest, instance: targetInstance, profile, artifactsDir, backend });
+  }
+
+  private profile(): VerificationProfile | null {
+    const { targetRoot, targetUrl } = this.record;
+    if (targetRoot === null) return null;
+    assert(targetRoot.length > 0, "a target root must not be empty");
+    const profile = readVerificationProfile(targetRoot);
+    if (targetUrl.length > 0) return profile;
+    const opened = withTerminal(profile, readManifest(targetPaths(targetRoot)));
+    assert(opened !== null, "an application without an address has a terminal");
+    return opened;
+  }
+
+  private async isAlive(): Promise<boolean> {
+    const { targetRoot, targetInstance } = this.record;
+    if (targetRoot === null || targetInstance === null) return true;
+    const paths = targetPaths(targetRoot);
+    const state = readInstanceState(paths, targetInstance);
+    assert(PROBE_TIMEOUT_MS > 0, "a probe needs time");
+    if (state === null) return false;
+    const manifest = readManifest(paths);
+    return isHealthyProbe(await probeInstance(state, manifest, PROBE_TIMEOUT_MS), manifest);
   }
 
   private commandServices(shell: unknown, profile: VerificationProfile | null): string[] {
@@ -218,9 +249,9 @@ class SessionRun {
 
   private async explore(): Promise<MissionResult> {
     const { store, signal, gate, emit, createModel = createLanguageModel } = this.options;
-    const { id, targetRoot, verification, maxTokens, maxCostUsd } = this.record;
+    const { id, verification, maxTokens, maxCostUsd } = this.record;
     const saved = readMissionState(store, id);
-    const profile = targetRoot === null ? null : readVerificationProfile(targetRoot);
+    const profile = this.profile();
     const deadlineAtMs = this.record.deadlineAtMs ?? Date.now() + this.record.timeBudgetMs;
     this.update({ deadlineAtMs });
     const usage = new UsageMeter(
@@ -234,6 +265,7 @@ class SessionRun {
       brief: {
         instruction: this.record.instruction, targetUrl, arm: this.record.arm,
         source: this.record.source, services: this.commandServices(shell, profile),
+        isApi: targetUrl !== null && await entryKind(targetUrl) === "api",
       },
       state: {
         notebook: saved === null ? createNotebook() : recoverNotebook(saved.notebook),
@@ -250,6 +282,7 @@ class SessionRun {
       engine: verification?.driverConfig.browser.engine ?? "chromium",
       faults: faultRulesFor(profile, verification?.driverConfig.faults.plan ?? null),
       shell,
+      isAlive: () => this.isAlive(),
       beforeTurn: (jobSignal) => gate.waitIfPaused(jobSignal),
       onState: (state) => store.writeAgentState(id, state),
       onEvent: (type, data) => this.onMissionEvent(type, data),

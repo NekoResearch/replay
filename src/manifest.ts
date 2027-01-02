@@ -80,7 +80,7 @@ export interface TargetManifest {
   readonly id: string;
   readonly name: string;
   readonly build: BuildSpec;
-  readonly entryPort: number;
+  readonly entryPort: number | null;
   readonly health: HealthSpec;
   readonly env: Readonly<Record<string, string>>;
   readonly limits: Limits;
@@ -645,6 +645,20 @@ function parsePlatform(raw: unknown, issues: string[]): PlatformSpec {
   };
 }
 
+function parseEntryPort(raw: Record<string, unknown>, issues: string[]): number | null {
+  assert(issues.length <= 1_000, "manifest issues must stay bounded");
+  if (raw["entryPort"] !== undefined) {
+    const port = readBoundedNumber(raw, "entryPort", "manifest", 1, 65_535, issues);
+    return port === null ? null : Math.trunc(port);
+  }
+  if (raw["health"] !== undefined) issues.push("health: needs entryPort");
+  if (isRecord(raw["build"]) && raw["build"]["kind"] === "compose") {
+    issues.push("entryPort: is required for a compose build");
+  }
+  assert(raw["entryPort"] === undefined, "only a missing port means a terminal application");
+  return null;
+}
+
 export function parseManifest(raw: unknown): TargetManifest {
   const issues: string[] = [];
   if (!isRecord(raw)) {
@@ -660,13 +674,7 @@ export function parseManifest(raw: unknown): TargetManifest {
   }
   const name = readString(raw, "name", "manifest", issues);
   const build = parseBuild(raw["build"], issues);
-  const entryPortRaw =
-    raw["entryPort"] === undefined
-      ? null
-      : readBoundedNumber(raw, "entryPort", "manifest", 1, 65_535, issues);
-  if (entryPortRaw === null && raw["entryPort"] === undefined) {
-    issues.push("entryPort: must be a number in [1, 65535]");
-  }
+  const entryPort = parseEntryPort(raw, issues);
   const health = parseHealth(raw["health"], issues);
   const env = readStringMap(raw["env"], "env", issues);
   const limits = parseLimits(raw["limits"], issues);
@@ -682,7 +690,6 @@ export function parseManifest(raw: unknown): TargetManifest {
     id === null ||
     name === null ||
     build === null ||
-    entryPortRaw === null ||
     health === null ||
     env === null
   ) {
@@ -696,7 +703,7 @@ export function parseManifest(raw: unknown): TargetManifest {
     id,
     name,
     build,
-    entryPort: Math.trunc(entryPortRaw),
+    entryPort,
     health,
     env,
     limits,

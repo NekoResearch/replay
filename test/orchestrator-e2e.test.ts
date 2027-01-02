@@ -77,7 +77,7 @@ describe("fresh target orchestrator e2e", () => {
       expect(first.binding.revision).toBe("nogit");
       expect(first.binding.instance).toBe(freshInstanceName("s-aaaa-1111111111111111"));
       expect(first.binding.imageId).toMatch(/^sha256:/);
-      expect(first.binding.entryUrl.startsWith("http://127.0.0.1:")).toBe(true);
+      expect(first.binding.entryUrl?.startsWith("http://127.0.0.1:")).toBe(true);
       const second = await orchestrator.provision("s-bbbb-2222222222222222", context);
       leases.push(second);
       expect(second.binding.instance).not.toBe(first.binding.instance);

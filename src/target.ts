@@ -65,7 +65,7 @@ export interface StatusReport {
   readonly targetId: string;
   readonly mode: string;
   readonly targetMode: string;
-  readonly entryUrl: string;
+  readonly entryUrl: string | null;
   readonly healthy: boolean;
   readonly live: boolean;
   readonly readyMs: number;
@@ -576,6 +576,51 @@ function containerFailed(status: string | null): boolean {
   return status === "exited" || status === "dead";
 }
 
+const KEEP_RUNNING = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
+
+async function waitForTerminal(
+  container: string,
+  manifest: TargetManifest,
+  signal?: AbortSignal,
+): Promise<void> {
+  assert(manifest.entryPort === null, "only an application without a port waits for its terminal");
+  assert(manifest.limits.readyTimeoutMs > 0, "ready timeout must be positive");
+  const deadline = performance.now() + manifest.limits.readyTimeoutMs;
+  let detail = "not tried";
+  while (performance.now() < deadline) {
+    signal?.throwIfAborted();
+    const command = timeoutWrappedCommand(["sh", "-c", "true"], SHELL_TIMEOUT_MIN_MS);
+    const tried = await dockerCapture(["exec", container, ...command], 5_000, signal);
+    if (tried.code === 0) return;
+    detail = `${tried.stderr}${tried.stdout}`.trim().slice(0, 500) || `exit ${tried.code}`;
+    if (containerFailed(await containerStatus(container))) break;
+    await sleep(HEALTH_POLL_MS);
+  }
+  throw new TargetError(
+    `the terminal of ${container} is not ready; its image needs sh and timeout: ${detail}`,
+  );
+}
+
+export async function probeInstance(
+  state: InstanceState,
+  manifest: TargetManifest,
+  timeoutMs: number,
+): Promise<ProbeResult> {
+  assert(timeoutMs > 0, "probe timeout must be positive");
+  if (state.entryUrl !== null) {
+    return probeHttp(`${state.entryUrl}${manifest.health.path}`, timeoutMs);
+  }
+  assert(state.containerName !== null, "a terminal application runs in one container");
+  const ok = await containerRunning(state.containerName);
+  return { ok, status: null, bytes: 0, contentType: null, error: ok ? null : "not running" };
+}
+
+export function isHealthyProbe(probe: ProbeResult, manifest: TargetManifest): boolean {
+  assert(probe.bytes >= 0, "a probe reads a non-negative size");
+  assert(manifest.health.expectStatus >= 100, "expected status must be a valid HTTP status");
+  return probe.ok && (manifest.entryPort === null || probe.status === manifest.health.expectStatus);
+}
+
 async function waitHealthy(
   entryUrl: string,
   manifest: TargetManifest,
@@ -671,12 +716,12 @@ function containerRunArgs(
   root: string,
   name: string,
   image: string,
-  port: number,
+  port: number | null,
   mode: ModeSpec,
   telemetryHostDir: string,
 ): string[] {
-  assert(port >= 1 && port <= 65_535, "host port must be valid");
-  assert(manifest.entryPort >= 1 && manifest.entryPort <= 65_535, "entry port must be valid");
+  assert((port === null) === (manifest.entryPort === null), "only an entry port is published");
+  assert(port === null || (port >= 1 && port <= 65_535), "host port must be valid");
   assert(!telemetryHostDir.includes(","), "telemetry host path must not contain a comma");
   const target = manifest.observability.telemetryDir;
   assert(!target.includes(","), "telemetry target path must not contain a comma");
@@ -698,8 +743,8 @@ function containerRunArgs(
     `replay.root=${rootHash(root)}`,
     "--label",
     `replay.instance=${name}`,
-    "-p",
-    `127.0.0.1:${port}:${manifest.entryPort}`,
+    ...(port === null
+      ? ["--init", "--entrypoint", "sh"] : ["-p", `127.0.0.1:${port}:${manifest.entryPort}`]),
     "--cpus",
     String(limits.cpus),
     "--memory",
@@ -716,6 +761,7 @@ function containerRunArgs(
     `type=bind,source=${telemetryHostDir},target=${target}`,
     ...containerEnvArgs(manifest, mode, name),
     image,
+    ...(port === null ? ["-c", KEEP_RUNNING] : []),
   ];
 }
 
@@ -732,12 +778,12 @@ function stateFromContainer(
   imageId: string | null,
   imageFingerprint: string | null,
   rev: string,
-  port: number,
+  port: number | null,
   mode: ModeSpec,
   createdAt: number,
   readyMs: number,
 ): InstanceState {
-  assert(port >= 1 && port <= 65_535, "state port must be valid");
+  assert(port === null || (port >= 1 && port <= 65_535), "state port must be valid");
   assert(manifest.id.length > 0, "state target id must not be empty");
   return {
     version: 1,
@@ -747,7 +793,7 @@ function stateFromContainer(
     mode: "container",
     targetMode: mode.id,
     entryPort: port,
-    entryUrl: `http://127.0.0.1:${port}`,
+    entryUrl: port === null ? null : `http://127.0.0.1:${port}`,
     containerName: containerName(manifest, paths.root, name),
     projectName: null,
     composeFile: null,
@@ -798,7 +844,7 @@ async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceSta
   assert(ctx.image.length > 0, "image must not be empty");
   assert(ctx.name.length > 0, "instance name must not be empty");
   const container = containerName(ctx.manifest, ctx.paths.root, ctx.name);
-  const port = ctx.fixedPort ?? (await allocatePort());
+  const port = ctx.manifest.entryPort === null ? null : ctx.fixedPort ?? (await allocatePort());
   const startedAt = performance.now();
   await removeContainer(container, ctx.signal);
   const runArgs = containerRunArgs(
@@ -836,7 +882,8 @@ async function startContainerAttempt(ctx: ContainerAttempt): Promise<InstanceSta
     initialMs,
   );
   try {
-    await waitHealthy(state.entryUrl, ctx.manifest, container, ctx.signal);
+    if (state.entryUrl === null) await waitForTerminal(container, ctx.manifest, ctx.signal);
+    else await waitHealthy(state.entryUrl, ctx.manifest, container, ctx.signal);
   } catch (error) {
     const logs = await tailContainerLogs(container);
     await dockerCapture(["rm", "-f", "-v", container], 15_000, ctx.signal);
@@ -1151,6 +1198,7 @@ async function awaitComposeHealthy(
   assert(files.composeFile !== null, "compose file required for health");
   assert(state.mode === "compose", "compose state required for health");
   try {
+    assert(state.entryUrl !== null, "a compose target has an entry URL");
     await waitHealthy(state.entryUrl, manifest, null);
   } catch (error) {
     const profiles = allModeProfiles(manifest);
@@ -1359,7 +1407,9 @@ async function composeRunning(state: InstanceState): Promise<boolean> {
 }
 
 async function instanceHealthy(state: InstanceState, manifest: TargetManifest): Promise<boolean> {
-  assert(state.entryUrl.startsWith("http://127.0.0.1:"), "state entry must be loopback");
+  const { entryUrl } = state;
+  assert(entryUrl === null || entryUrl.startsWith("http://127.0.0.1:"), "entry must be loopback");
+  if ((entryUrl === null) !== (manifest.entryPort === null)) return false;
   if (state.mode === "container") {
     if (state.containerName === null) {
       return false;
@@ -1368,8 +1418,7 @@ async function instanceHealthy(state: InstanceState, manifest: TargetManifest): 
       return false;
     }
   }
-  const probe = await probeHttp(`${state.entryUrl}${manifest.health.path}`, 3_000);
-  return probe.ok && probe.status === manifest.health.expectStatus;
+  return isHealthyProbe(await probeInstance(state, manifest, 3_000), manifest);
 }
 
 async function startContainerForUp(
@@ -1627,14 +1676,14 @@ export async function statusTarget(
     const live = state.mode === "container" && state.containerName !== null
       ? await containerRunning(state.containerName)
       : await composeRunning(state);
-    const probe = await probeHttp(`${state.entryUrl}${manifest.health.path}`, 3_000);
+    const probe = await probeInstance(state, manifest, 3_000);
     reports.push({
       name: state.name,
       targetId: state.targetId,
       mode: state.mode,
       targetMode: state.targetMode,
       entryUrl: state.entryUrl,
-      healthy: probe.ok && probe.status === manifest.health.expectStatus,
+      healthy: isHealthyProbe(probe, manifest),
       live,
       readyMs: state.readyMs,
       image: state.image,

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { provenCommandCheck, type SeenCommand } from "../src/qa/command-check.ts";
+import { provenOutputCheck, type SeenOutput } from "../src/qa/output-check.ts";
 import { LoginWatch } from "../src/qa/login-watch.ts";
+import { pageCheckProblem } from "../src/qa/page-check.ts";
 import { pageWords, quoteProblem } from "../src/qa/quote.ts";
 
 const page = pageWords({
@@ -34,31 +35,58 @@ describe("a quote that shows intent", () => {
 
 describe("a check of a command's output", () => {
   const command = "tool write a hello && cat a";
-  const seen: SeenCommand = { command, service: null, exitCode: 0, stdout: "wrong\n" };
+  const seen: SeenOutput = {
+    kind: "command", command, service: null, exitCode: 0, text: "wrong\n",
+  };
   const step = (text: string) =>
     ({ driver: "shell", action: "exec", args: { command: text }, evidence: [] }) as const;
   const steps = [step("tool init"), step(command)];
   const expected = "The file holds hello";
 
   test("names the command and leaves it out of the steps", () => {
-    expect(provenCommandCheck("output_contains", "wrong", expected, seen, steps)).toEqual({
+    expect(provenOutputCheck("output_contains", "wrong", expected, seen, steps)).toEqual({
       oracle: { kind: "shell_stdout_contains", command, text: "wrong" },
       steps: [step("tool init")],
     });
-    expect(provenCommandCheck("output_absent", "hello", expected, seen, steps)?.oracle)
+    expect(provenOutputCheck("output_absent", "hello", expected, seen, steps)?.oracle)
       .toEqual({ kind: "shell_stdout_absent", command, text: "hello" });
   });
 
   test("is refused when it proves nothing", () => {
     const refused = [
-      provenCommandCheck("output_contains", "hello", expected, seen, steps),
-      provenCommandCheck("output_absent", "wrong", expected, seen, steps),
-      provenCommandCheck("output_absent", "banana", expected, seen, steps),
-      provenCommandCheck("output_contains", "wrong", expected, { ...seen, exitCode: 1 }, steps),
-      provenCommandCheck("output_contains", "wrong", expected, seen, [step(command), step("ls")]),
-      provenCommandCheck("output_contains", "wrong", expected, null, steps),
+      provenOutputCheck("output_contains", "hello", expected, seen, steps),
+      provenOutputCheck("output_absent", "wrong", expected, seen, steps),
+      provenOutputCheck("output_absent", "banana", expected, seen, steps),
+      provenOutputCheck("output_contains", "wrong", expected, { ...seen, exitCode: 1 }, steps),
+      provenOutputCheck("output_contains", "wrong", expected, seen, [step(command), step("ls")]),
+      provenOutputCheck("output_contains", "wrong", expected, null, steps),
     ];
     expect(refused).toEqual(refused.map(() => null));
+  });
+});
+
+describe("a check of the final page", () => {
+  const snapshot = (text: string) => ({
+    url: "http://app.test/", title: "", tree: "", text, viewport: { width: 1, height: 1 },
+  });
+  const problemAfter = async (texts: readonly (string | null)[]) => {
+    const looks: number[] = [];
+    const execute = async (_: string, __: unknown, seq: number) => {
+      const text = texts[looks.push(seq) - 1] ?? null;
+      return { snapshot: text === null ? null : snapshot(text) } as never;
+    };
+    const oracle = { kind: "text_present", text: "Total 1" } as const;
+    return { problem: await pageCheckProblem({ execute }, oracle, 1, 1), looks: looks.length };
+  };
+
+  test("is not lost to one page that could not be read", async () => {
+    expect(await problemAfter([null, "Total 1"])).toEqual({ problem: null, looks: 2 });
+    expect(await problemAfter(["Total 1"])).toEqual({ problem: null, looks: 1 });
+  });
+
+  test("gives up after four looks and says why", async () => {
+    const missing = await problemAfter(["Total 2", "Total 2", "Total 2", "Total 2", "Total 1"]);
+    expect(missing).toEqual({ problem: "visible page did not contain text", looks: 4 });
   });
 });
 

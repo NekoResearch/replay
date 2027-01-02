@@ -83,7 +83,7 @@ export interface NormalizedVerification {
 export interface TargetBinding {
   readonly fresh: boolean;
   readonly instance: string;
-  readonly entryUrl: string;
+  readonly entryUrl: string | null;
   readonly mode: string;
   readonly revision: string;
   readonly imageId: string | null;

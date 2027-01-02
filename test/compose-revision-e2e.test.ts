@@ -43,7 +43,7 @@ async function start(version: string): Promise<{ boot: string; log: string; port
   const read = async (path: string): Promise<string> =>
     (await fetch(`${state.entryUrl}${path}`)).text();
   expect(state.entryPort).toBeGreaterThan(0);
-  return { boot: await read("/boot"), log: await read("/data/log"), port: state.entryPort };
+  return { boot: await read("/boot"), log: await read("/data/log"), port: Number(state.entryPort) };
 }
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));

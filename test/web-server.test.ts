@@ -95,6 +95,18 @@ describe("targets store", () => {
     expect(() => store.create({ name: "", url: "http://127.0.0.1:1" })).toThrow(TargetInputError);
     expect(() => store.create({ name: "Bad", url: "ftp://127.0.0.1" })).toThrow(TargetInputError);
     expect(() => store.create({ name: "Bad", url: "not a url" })).toThrow(TargetInputError);
+    expect(() => store.create({ name: "Bad", url: "" })).toThrow(TargetInputError);
+  });
+
+  test("an application without a URL needs a repository", () => {
+    const file = join(root, "terminal-targets.json");
+    const repoRoot = mkdtempSync(join(root, "terminal-app-"));
+    Bun.spawnSync(["git", "-C", repoRoot, "init", "-q"]);
+    const created = new TargetStore(file).create({ name: "Tool", url: "", repoRoot });
+    expect(created.url).toBe("");
+    const store = new TargetStore(file);
+    expect(store.get(created.id)?.url).toBe("");
+    expect(() => store.update(created.id, { repoRoot: null })).toThrow(TargetInputError);
   });
 
   test("seeds the self-host target once when the store file is missing", () => {

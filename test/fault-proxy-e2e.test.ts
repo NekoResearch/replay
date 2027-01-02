@@ -131,7 +131,7 @@ describe("target-side fault proxy Docker and referee e2e", () => {
     const profile = proxyProfile();
     const entries: ProxyFaultEntry[] = [];
     const proxy = new FaultProxyServer({
-      targetUrl: up.state.entryUrl,
+      targetUrl: String(up.state.entryUrl),
       rules: profile.proxyFaults,
       onLog: (entry) => entries.push(entry),
     });

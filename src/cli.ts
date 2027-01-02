@@ -202,7 +202,7 @@ function statusLine(report: StatusReport, verbose: boolean): string {
   assert(report.name.length > 0, "status report needs a name");
   const state = report.healthy && report.live ? "healthy" : "unhealthy";
   const base = `${report.name}\t${report.targetId}\t${report.mode}\t${report.targetMode}\t${state}`;
-  const line = `${base}\t${report.entryUrl}`;
+  const line = `${base}\t${report.entryUrl ?? "terminal"}`;
   return verbose ? `${line}\tready=${formatMs(report.readyMs)}` : line;
 }
 
@@ -276,7 +276,7 @@ async function runUp(flags: Flags): Promise<void> {
   const state = result.state;
   printLine(
     `target ${state.targetId} instance=${state.name} mode=${state.targetMode} ${verb} at ` +
-      `${state.entryUrl} (ready ${formatMs(state.readyMs)})`,
+      `${state.entryUrl ?? "its terminal"} (ready ${formatMs(state.readyMs)})`,
   );
 }
 
@@ -386,7 +386,8 @@ async function runReset(flags: Flags, rest: string[]): Promise<void> {
     return;
   }
   const state = result.state;
-  const summary = `reset ${state.name} mode=${state.targetMode} at ${state.entryUrl}`;
+  const place = state.entryUrl ?? "its terminal";
+  const summary = `reset ${state.name} mode=${state.targetMode} at ${place}`;
   printLine(`${summary} in ${formatMs(result.resetMs)}`);
 }
 

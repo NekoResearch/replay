@@ -8,6 +8,7 @@ import { readInstanceState, type TargetPaths } from "../state.ts";
 import { probeHttp, resetTarget, resetTargetSnapshot } from "../target.ts";
 import type { BrowserEngine, ShellBackend, ShellCapability } from "./contracts.ts";
 import { fetchHttpOracle } from "./http-oracle.ts";
+import { requestOfStep, sendHttp, type HttpRequest } from "./http-request.ts";
 import {
   emptyDetectors,
   evaluateOracle,
@@ -84,6 +85,7 @@ async function resetByEndpoint(
 ): Promise<string> {
   const current = readInstanceState(lane.paths, lane.instance);
   if (current === null) throw new TargetError(`no such target instance: ${lane.instance}`);
+  if (current.entryUrl === null) throw new Error("an endpoint reset needs an entry port");
   const url = new URL(path, current.entryUrl);
   assert(url.origin === new URL(current.entryUrl).origin, "reset must stay on the target");
   const response = await fetch(url, {
@@ -102,7 +104,7 @@ async function resetByEndpoint(
   return current.entryUrl;
 }
 
-async function resetState(lane: CheckLaneOptions, signal: AbortSignal): Promise<string> {
+async function resetState(lane: CheckLaneOptions, signal: AbortSignal): Promise<string | null> {
   assert(lane.instance.length > 0, "reset needs a target instance");
   signal.throwIfAborted();
   const reset = lane.profile?.reset ?? { strategy: "fresh" as const };
@@ -110,7 +112,7 @@ async function resetState(lane: CheckLaneOptions, signal: AbortSignal): Promise<
   const state = reset.strategy === "snapshot"
     ? await resetTargetSnapshot(lane.paths, lane.manifest, lane.instance, { signal })
     : (await resetTarget(lane.paths, lane.manifest, lane.instance, { signal })).state;
-  assert(state.entryUrl.length > 0, "reset target needs an entry URL");
+  assert(state.entryUrl !== "", "reset target needs an entry URL");
   return state.entryUrl;
 }
 
@@ -129,11 +131,11 @@ class ScenarioSession {
 
   constructor(
     private readonly lane: CheckLaneOptions,
-    private readonly entryUrl: string,
+    private readonly entryUrl: string | null,
     private readonly dir: string,
     private readonly signal: AbortSignal,
   ) {
-    assert(entryUrl.startsWith("http"), "scenario session needs an entry URL");
+    assert(entryUrl === null || entryUrl.startsWith("http"), "an entry URL must be a web address");
     mkdirSync(join(lane.artifactsDir, dir), { recursive: true });
   }
 
@@ -144,6 +146,7 @@ class ScenarioSession {
 
   private async browser(): Promise<BrowserDriver> {
     if (this.driver !== null) return this.driver;
+    if (this.entryUrl === null) throw new Error("this application has no web page");
     this.driver = new BrowserDriver({
       targetUrl: this.entryUrl,
       artifactsDir: join(this.lane.artifactsDir, this.dir),
@@ -185,10 +188,20 @@ class ScenarioSession {
       );
       return result.exitCode === -1 ? "shell step was rejected" : null;
     }
+    if (step.driver === "http") {
+      await this.send(requestOfStep(step.args));
+      return null;
+    }
     const outcome = await (await this.browser()).execute(step.action, { ...step.args }, seq);
     this.snapshot = outcome.snapshot ?? this.snapshot;
     this.screenshot = outcome.screenshot ?? this.screenshot;
     return outcome.error;
+  }
+
+  private async send(request: HttpRequest): Promise<string> {
+    if (this.entryUrl === null) throw new Error("this application has no web address");
+    assert(request.path.startsWith("/"), "a request needs an absolute path");
+    return sendHttp(this.entryUrl, request, this.signal);
   }
 
   private async exec(
@@ -216,7 +229,9 @@ class ScenarioSession {
       snapshot: this.snapshot,
       detectors: this.driver?.detectors() ?? emptyDetectors(),
       runShell: (command, service) => this.exec(command, service),
-      fetchHttp: (path) => fetchHttpOracle(this.entryUrl, path),
+      sendHttp: (request) => this.send(request),
+      fetchHttp: async (path) =>
+        this.entryUrl === null ? null : fetchHttpOracle(this.entryUrl, path),
       fetchMode: this.lane.probeMode,
       fetchBase: this.lane.probeBase,
     });

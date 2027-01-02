@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assert } from "../manifest.ts";
+import { httpRequestSchema, type HttpRequest } from "./http-request.ts";
 import { visibleText, type BrowserSnapshot } from "../core/browser-snapshot.ts";
 
 export class OracleError extends Error {
@@ -32,6 +33,11 @@ const serviceSchema = z
   .max(64)
   .regex(SERVICE_PATTERN)
   .optional();
+
+const responseFields = {
+  request: httpRequestSchema,
+  text: z.string().min(1).max(MAX_TEXT_CHARS),
+};
 
 export const oracleSchema = z.discriminatedUnion("kind", [
   z
@@ -70,6 +76,8 @@ export const oracleSchema = z.discriminatedUnion("kind", [
       service: serviceSchema,
     })
     .strict(),
+  z.object({ kind: z.literal("http_response_contains"), ...responseFields }).strict(),
+  z.object({ kind: z.literal("http_response_absent"), ...responseFields }).strict(),
   z
     .object({
       kind: z.literal("http_status"),
@@ -226,6 +234,7 @@ export interface OracleContext {
     command: string,
     service: string | null,
   ) => Promise<ShellOracleResult>;
+  readonly sendHttp?: (request: HttpRequest) => Promise<string>;
   readonly fetchHttp?: (path: string) => Promise<HttpOracleResponse | null>;
   readonly fetchMode?: (mode: string, path: string) => Promise<HttpOracleResponse | null>;
   readonly fetchBase?: (path: string) => Promise<HttpOracleResponse | null>;
@@ -250,6 +259,27 @@ function snapshotEvaluation(
   const matched = check(snapshot);
   assert(typeof matched === "boolean", "oracle check must be boolean");
   return { passed: matched, blocked: false, reason: matched ? success : failure };
+}
+
+async function responseEvaluation(
+  oracle: Extract<OracleSpec, { readonly kind: `http_response_${string}` }>,
+  ctx: OracleContext,
+): Promise<OracleEvaluation> {
+  assert(oracle.text.length > 0, "a response check needs text");
+  assert(oracle.request.path.startsWith("/"), "a response check needs an absolute path");
+  if (ctx.sendHttp === undefined) {
+    return { passed: false, blocked: true, reason: "HTTP requests are unavailable" };
+  }
+  let answer: string;
+  try {
+    answer = await ctx.sendHttp(oracle.request);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { passed: false, blocked: true, reason: `request failed: ${reason.slice(0, 300)}` };
+  }
+  const passed = answer.includes(oracle.text) === (oracle.kind === "http_response_contains");
+  const verb = passed ? "matched" : "did not match";
+  return { passed, blocked: false, reason: `the response ${verb} the check` };
 }
 
 async function shellEvaluation(
@@ -499,6 +529,9 @@ export async function evaluateOracle(
         ? `detector ${oracle.detector} observed ${issues.length} issue(s)`
         : `detector ${oracle.detector} was clean`,
     };
+  }
+  if (oracle.kind === "http_response_contains" || oracle.kind === "http_response_absent") {
+    return responseEvaluation(oracle, ctx);
   }
   if (oracle.kind === "http_status" || oracle.kind === "http_json_equals") {
     return httpOracleEvaluation(oracle, ctx);

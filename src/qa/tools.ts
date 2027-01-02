@@ -8,9 +8,12 @@ import type { BrowserDriver } from "../server/browser.ts";
 import { readSourceFile, searchSource } from "../server/source.ts";
 import type { SourceContext } from "../server/types.ts";
 import type { BrowserActionName, ShellCapability } from "../verifier/contracts.ts";
+import {
+  httpRequestSchema, sendHttp, stepArgsOf, type HttpRequest,
+} from "../verifier/http-request.ts";
 import type { ScenarioStep } from "../verifier/scenario.ts";
 import type { LoginWatch } from "./login-watch.ts";
-import type { SeenCommand } from "./command-check.ts";
+import type { SeenOutput } from "./output-check.ts";
 import { pageWords, plainWords, quoteProblem } from "./quote.ts";
 import type { AgentTool, ToolOutput } from "./turn-loop.ts";
 
@@ -26,11 +29,13 @@ export interface StepEvent {
 }
 
 export interface ToolboxOptions {
-  readonly browser: BrowserDriver;
+  readonly browser: BrowserDriver | null;
   readonly artifactsDir: string;
   readonly jobDir: string;
   readonly shell: (() => ShellCapability) | null;
   readonly services: readonly string[];
+  readonly apiUrl: string | null;
+  readonly onSecret: (secret: string) => void;
   readonly source: SourceContext | null;
   readonly signal: AbortSignal;
   readonly login: LoginWatch | null;
@@ -41,6 +46,9 @@ const PAGE_CHARS_MAX = 24_000;
 const FIND_LINES_MAX = 80;
 const FIND_CONTEXT_LINES = 2;
 const SHELL_CALLS_MAX = 500;
+const REQUESTS_MAX = 500;
+const SECRET_NAME = /authorization|cookie|token|secret|password|api-?key/i;
+const SECRET_FIELDS = /"[^"]{0,40}(?:password|secret|token)[^"]{0,40}"\s*:\s*"([^"]{1,500})"/gi;
 const SEEN_KEPT_MAX = 40;
 const TYPED_KEPT_MAX = 1_000;
 
@@ -176,11 +184,12 @@ export class Toolbox {
   readonly steps: ScenarioStep[] = [];
   readonly screenshots: string[] = [];
   typedSecret = false;
-  lastCommand: SeenCommand | null = null;
+  lastOutput: SeenOutput | null = null;
   private readonly seen: string[] = [];
   private readonly typed: string[] = [];
   private stepSeq = 0;
   private shellCalls = 0;
+  private requests = 0;
   private shell: ShellCapability | null = null;
 
   constructor(private readonly options: ToolboxOptions) {
@@ -188,18 +197,24 @@ export class Toolbox {
     assert(!options.jobDir.startsWith("/"), "job directory must be relative");
   }
 
+  private browserTools(browser: BrowserDriver): Record<string, AgentTool> {
+    const tools = Object.entries(BROWSER_TOOLS).map(([name, { description, schema, action }]) => {
+      const run = (input: Record<string, unknown>) => this.act(browser, name, action, input);
+      return [name, { description, schema, run }] as const;
+    });
+    assert(tools.length > 0, "a browser comes with tools");
+    return Object.fromEntries(tools);
+  }
+
   tools(): Record<string, AgentTool> {
     const tools: Record<string, AgentTool> = {};
-    for (const [name, spec] of Object.entries(BROWSER_TOOLS)) {
-      tools[name] = {
-        description: spec.description,
-        schema: spec.schema,
-        run: (input: Record<string, unknown>) => this.act(name, spec.action, input),
-      };
-    }
+    const { browser } = this.options;
+    if (browser !== null) Object.assign(tools, this.browserTools(browser));
     if (this.options.shell !== null) tools["run_command"] = this.shellTool();
+    const { apiUrl } = this.options;
+    if (apiUrl !== null) tools["http_request"] = this.requestTool(apiUrl);
     if (this.options.source !== null) Object.assign(tools, sourceTools(this.options.source));
-    assert(Object.keys(tools).length >= Object.keys(BROWSER_TOOLS).length, "browser tools exist");
+    assert(Object.keys(tools).length >= 1, "a tester needs at least one tool");
     return tools;
   }
 
@@ -240,6 +255,7 @@ export class Toolbox {
   }
 
   private async act(
+    browser: BrowserDriver,
     name: string,
     action: BrowserActionName,
     input: Record<string, unknown>,
@@ -248,9 +264,9 @@ export class Toolbox {
     this.stepSeq += 1;
     const verb = name === "history" ? String(input["direction"]) : action;
     const { find: needle, ...args } = input;
-    this.lastCommand = null;
+    this.lastOutput = null;
     await this.options.login?.beforeStep();
-    const outcome = await this.options.browser.execute(verb, args, this.stepSeq);
+    const outcome = await browser.execute(verb, args, this.stepSeq);
     await this.options.login?.afterStep({
       typedSecret: outcome.secret && outcome.ok,
       opensPage: name === "navigate" || name === "history",
@@ -297,6 +313,51 @@ export class Toolbox {
     return existsSync(file) ? new Uint8Array(readFileSync(file)) : null;
   }
 
+  private noteSecrets(request: HttpRequest): void {
+    assert(SECRET_NAME.source.length > 0, "secrets are known by their names");
+    for (const [name, value] of Object.entries(request.headers ?? {})) {
+      if (!SECRET_NAME.test(name)) continue;
+      this.typedSecret = true;
+      this.options.onSecret(value.replace(/^(?:bearer|basic|token)\s+/i, ""));
+    }
+    for (const [, value] of (request.body ?? "").matchAll(SECRET_FIELDS)) {
+      this.typedSecret = true;
+      this.options.onSecret(value ?? "");
+    }
+    assert(request.path.startsWith("/"), "a request needs an absolute path");
+  }
+
+  private requestTool(apiUrl: string): AgentTool {
+    return {
+      description: "Send an HTTP request to the application and read the status and body.",
+      schema: httpRequestSchema,
+      run: async (request: HttpRequest) => {
+        this.requests += 1;
+        if (this.requests > REQUESTS_MAX) throw new Error("request limit reached");
+        this.noteSecrets(request);
+        const startedAtMs = performance.now();
+        const args = stepArgsOf(request);
+        const report = (ok: boolean, summary: string, error: string | null): void =>
+          this.options.onStep({
+            action: "http_request", args, ok, summary, error, screenshot: null, url: null,
+            durationMs: Math.round(performance.now() - startedAtMs),
+          });
+        const text = await sendHttp(apiUrl, request, this.options.signal)
+          .catch((error: unknown) => {
+            report(false, "request failed", String(error).slice(0, 500));
+            throw error;
+          });
+        assert(text.startsWith("HTTP "), "an answer starts with its status");
+        this.record({ driver: "http", action: "request", args, evidence: [], ok: true });
+        this.lastOutput = { kind: "response", request, text };
+        this.keep(plainWords(text));
+        this.keepTyped(`${request.path}\n${request.body ?? ""}`);
+        report(true, text.slice(0, text.indexOf("\n")), null);
+        return { text };
+      },
+    };
+  }
+
   private shellTool(): AgentTool {
     const places = this.options.services.join(", ") || "the default service";
     return {
@@ -316,8 +377,9 @@ export class Toolbox {
         );
         const { exitCode, stdout, stderr } = result;
         const ok = exitCode === 0;
-        this.lastCommand = {
-          command: input.command, service: input.service ?? null, exitCode, stdout,
+        this.lastOutput = {
+          kind: "command", command: input.command, service: input.service ?? null, exitCode,
+          text: stdout,
         };
         this.keep(plainWords(`${stdout}\n${stderr}`));
         this.keepTyped(input.command);

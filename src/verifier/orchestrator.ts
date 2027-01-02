@@ -285,7 +285,7 @@ function assertBinding(
       `mode mismatch: expected ${context.modeId}, got ${state.targetMode}`,
     );
   }
-  if (!state.entryUrl.startsWith("http://127.0.0.1:")) {
+  if (state.entryUrl?.startsWith("http://127.0.0.1:") === false) {
     throw new FreshTargetError(`target entry URL must be loopback, got ${state.entryUrl}`);
   }
   if (context.manifest.build.kind === "dockerfile") {
@@ -303,7 +303,7 @@ function assertBinding(
     imageFingerprint: state.imageFingerprint,
   };
   assert(binding.revision.length > 0, "binding revision must not be empty");
-  assert(binding.entryUrl.length > 0, "binding URL must not be empty");
+  assert(binding.entryUrl !== "", "binding URL must not be empty");
   return binding;
 }
 

@@ -102,9 +102,11 @@ export function parseSessionInput(raw: unknown, targets: TargetStore): SessionIn
   const target = request.targetId === null ? null : targets.get(request.targetId);
   if (request.targetId !== null && target === null) throw new SessionInputError("target not found");
   const repoRoot = request.targetRoot ?? target?.repoRoot ?? null;
-  const targetUrl = target?.url ?? request.targetUrl;
+  const targetUrl = (target?.url || null) ?? request.targetUrl;
   if (targetUrl === null && !verification.freshTargets) {
-    throw new SessionInputError("targetUrl: is required unless freshTargets is set");
+    throw new SessionInputError(
+      "targetUrl: is required for a running app; without one, test a fresh build",
+    );
   }
   if (verification.freshTargets && repoRoot === null) {
     throw new SessionInputError(

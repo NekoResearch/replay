@@ -142,14 +142,14 @@ function TargetFields({ form }: { readonly form: TargetFormState }) {
         />
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="target-url">URL</Label>
+        <Label htmlFor="target-url">URL (empty for a command line app)</Label>
         <Input
           autoComplete="off"
           id="target-url"
           maxLength={2000}
           onChange={(event) => form.setUrl(event.target.value)}
           placeholder="http://127.0.0.1:50700/"
-          required
+          required={form.repoRoot.trim().length === 0}
           value={form.url}
         />
       </div>

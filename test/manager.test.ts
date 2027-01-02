@@ -275,6 +275,27 @@ function commitVerification(shellEnabled: boolean | null): SessionRecord["verifi
   };
 }
 
+describe("an application without a web address", () => {
+  test("says so when the terminal was turned off", async () => {
+    const repo = featureRepo("terminal-off");
+    const file = join(repo, ".replay", "target.json");
+    const { entryPort: _, health: __, ...manifest } = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify(manifest));
+    const store = new SessionStore(join(root, "terminal-off-store"));
+    const record = sessionRecord({
+      id: "s-test-terminal2", targetUrl: "", targetRoot: repo,
+      verification: commitVerification(false),
+    });
+    store.create(record);
+    const result = await runSession(record, {
+      store, provisioner: {} as never, signal: new AbortController().signal,
+      gate: new PauseGate(), emit: () => undefined, createModel: () => scriptedModel(() => []),
+    });
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("only be tested in a terminal");
+  }, 30_000);
+});
+
 describe("a failed exploration", () => {
   async function run(id: string, change: Partial<SessionRecord>, script: Script) {
     const targetRoot = join(root, id);
