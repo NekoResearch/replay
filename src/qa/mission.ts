@@ -360,7 +360,7 @@ export class Mission {
       faults: options.faults, signal, ...(login === null ? {} : { storageState: login }),
       onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
       onSecret: (secret) => this.rememberSecret(secret),
-      hide: (text) => this.secrets.hide(text),
+      hide: (text, isCutOnly) => this.secrets.hide(text, isCutOnly),
     });
     const shell = options.shell;
     const toolbox = new Toolbox({

@@ -6,6 +6,7 @@ import { Mission } from "./mission.ts";
 import { Recorder, type Recording } from "./recording.ts";
 import { suspicionDraftSchema, type Notebook, type ReproductionOutcome } from "./notebook.ts";
 import { SecretMask } from "./secrets.ts";
+import type { Hide } from "../server/secret-fields.ts";
 import { UsageMeter } from "./usage.ts";
 
 const TIME_BUDGET_MS = 6 * 60_000;
@@ -50,7 +51,7 @@ function claimNotebook(file: ClaimFile): Notebook {
 }
 
 function saveRecording(
-  recorder: Recorder, hide: (text: string) => string, isRecorded: boolean,
+  recorder: Recorder, hide: Hide, isRecorded: boolean,
 ): Pick<ClaimVerdict, "recording" | "recordingError"> {
   assert(typeof hide === "function", "a recording hides secrets");
   if (!isRecorded) return { recording: null, recordingError: null };
@@ -97,6 +98,6 @@ export async function reproduceClaim(options: ReproduceOptions): Promise<ClaimVe
     reason: found?.reason ?? `Not verified: ${detail ?? "time ran out"}`,
     steps: found?.steps ?? [], evidence: found?.evidence ?? [],
     costUsd: usage.totals().costUsd,
-    ...saveRecording(recorder, (text) => mask.hide(text), isRecorded),
+    ...saveRecording(recorder, (text, isCutOnly) => mask.hide(text, isCutOnly), isRecorded),
   };
 }

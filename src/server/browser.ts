@@ -37,6 +37,7 @@ import { acquireBrowser } from "./browser-pool.ts";
 import { unchangedForMs, watchPages } from "./browser-render.ts";
 import { BrowserSignals, type BrowserLogEntry } from "./browser-signals.ts";
 import { BrowserTimeline } from "./browser-timeline.ts";
+import type { Hide } from "./secret-fields.ts";
 import { watchSharedWorkers } from "./browser-workers.ts";
 import { chromiumStatus } from "./chromium.ts";
 
@@ -57,7 +58,7 @@ export interface BrowserOptions {
   readonly signal?: AbortSignal;
   readonly onLog?: (entry: BrowserLogEntry) => void;
   readonly onSecret?: (secret: string) => void;
-  readonly hide?: (text: string) => string;
+  readonly hide?: Hide;
 }
 
 type SettleEnd = "settled" | "changing" | "loading";
@@ -116,6 +117,17 @@ function parseTargetUrl(raw: string): URL {
 
 const NO_WEBRTC_SCRIPT =
   "delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection;";
+
+export function keepPrivate(path: string): boolean {
+  assert(path.length > 0, "a file has a path");
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    return false;
+  }
+  assert(existsSync(path), "a private file still exists");
+  return true;
+}
 
 export class BrowserDriver implements BrowserCapability, ActionHost {
   readonly descriptor: DriverDescriptor;
@@ -211,7 +223,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });
-      const hide = this.options.hide ?? ((text: string): string => text);
+      const hide: Hide = this.options.hide ?? ((text) => text);
       if (this.options.keepsTimeline === true) {
         this.timeline = new BrowserTimeline(this.context, Date.now(), hide);
       }
@@ -647,7 +659,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       const path = join(this.options.artifactsDir, "video.webm");
       await video.saveAs(path).catch(() => undefined);
       savedVideo = existsSync(path) ? "video.webm" : null;
-      if (savedVideo !== null) chmodSync(path, 0o600);
+      if (savedVideo !== null) keepPrivate(path);
     }
     if (this.videoDir !== null) rmSync(this.videoDir, { recursive: true, force: true });
     assert(this.lifecycle.current === "closed", "closed browser must be in the closed state");
@@ -672,7 +684,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const stopped = context.tracing.stop({ path: partial }).catch(() => undefined);
     await Promise.race([stopped, new Promise((done) => setTimeout(done, CLOSE_TIMEOUT_MS))]);
     if (!existsSync(partial)) return null;
-    chmodSync(partial, 0o600);
+    keepPrivate(partial);
     renameSync(partial, path);
     assert(existsSync(path), "saved trace must exist");
     return "trace.zip";
