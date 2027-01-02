@@ -66,7 +66,7 @@ describe("a reset that is cancelled half way", () => {
         const next = await resetTarget(paths, manifest, name);
         expect(next.state.entryUrl).toBe(up.state.entryUrl);
         expect(next.state.resetInterrupted).toBeUndefined();
-        expect((await probeHttp(next.state.entryUrl)).status).toBe(200);
+        expect((await probeHttp(String(next.state.entryUrl))).status).toBe(200);
       } finally {
         await downTarget(paths, manifest, { name, all: false });
       }

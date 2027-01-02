@@ -3,7 +3,7 @@ import type { BrowserSnapshot } from "../core/browser-snapshot.ts";
 import { assert } from "../manifest.ts";
 import { BrowserDriver, type StorageState } from "../server/browser.ts";
 import type { BrowserEngine, ShellCapability } from "../verifier/contracts.ts";
-import { emptyDetectors, evaluateOracle, type OracleSpec } from "../verifier/oracle.ts";
+import type { OracleSpec } from "../verifier/oracle.ts";
 import type { FaultRule } from "../verifier/profile.ts";
 import type { ScenarioStep } from "../verifier/scenario.ts";
 import {
@@ -48,8 +48,9 @@ import {
   type RolePrompt,
   type Verdict,
 } from "./roles.ts";
-import { provenCommandCheck, type ProvenCheck } from "./command-check.ts";
+import { provenOutputCheck, type ProvenCheck } from "./output-check.ts";
 import { LoginWatch } from "./login-watch.ts";
+import { pageCheckProblem } from "./page-check.ts";
 import { SecretMask } from "./secrets.ts";
 import { renderPage, sourceTools, Toolbox, type StepEvent } from "./tools.ts";
 import {
@@ -82,6 +83,7 @@ export interface MissionOptions {
   readonly beforeTurn: (signal: AbortSignal) => Promise<void>;
   readonly onState: (state: MissionState) => void;
   readonly onEvent: (type: string, data: Record<string, unknown>) => void;
+  readonly isAlive?: () => Promise<boolean>;
   readonly retryDelayMs?: number;
   readonly confirmsElsewhere?: boolean;
 }
@@ -169,6 +171,14 @@ async function isAnswering(url: string): Promise<boolean> {
 function claimText(claim: Suspicion): string {
   assert(claim.title.length > 0, "a claim has a title");
   return [claim.title, claim.expected, claim.actual, ...claim.steps].join("\n");
+}
+
+function openStart(browser: BrowserDriver | null): ScenarioStep[] {
+  if (browser === null) return [];
+  const { pathname, search, hash } = new URL(browser.targetUrl);
+  const url = `${pathname}${search}${hash}`;
+  assert(url.startsWith("/"), "a scenario opens a path of the target");
+  return [{ driver: "browser", action: "navigate", args: { url }, evidence: [] }];
 }
 
 export class Mission {
@@ -299,12 +309,19 @@ export class Mission {
     assert(!this.busy.has(job.id), "a finished job must release its worker");
   }
 
+  private async isTargetAlive(): Promise<boolean> {
+    const { brief, isAlive } = this.options;
+    if (brief.targetUrl !== null) return isAnswering(brief.targetUrl);
+    assert(brief.targetUrl === null, "only a target without an address is checked another way");
+    return await isAlive?.() ?? true;
+  }
+
   private async checkTarget(): Promise<void> {
-    const healthy = await isAnswering(this.options.brief.targetUrl);
+    const healthy = await this.isTargetAlive();
     this.unhealthyProbes = healthy ? 0 : this.unhealthyProbes + 1;
     assert(this.unhealthyProbes <= UNHEALTHY_PROBES_MAX + this.options.parallel, "probes bounded");
     if (this.unhealthyProbes >= UNHEALTHY_PROBES_MAX) {
-      this.stop("target_unavailable", "the target stopped answering requests");
+      this.stop("target_unavailable", "the target stopped answering");
     }
   }
 
@@ -340,51 +357,75 @@ export class Mission {
     return { end: late ? "deadline" : "completed", detail: null };
   }
 
-  private async withBrowser(
+  private browserFor(
     job: Job,
     login: StorageState | null,
     startPath: string,
+    artifactsDir: string,
     signal: AbortSignal,
-    body: (browser: BrowserDriver, toolbox: Toolbox, page: string) => Promise<void>,
-  ): Promise<void> {
-    const { options } = this;
-    const jobDir = `jobs/${job.id}-${Date.now().toString(36)}`;
-    const artifactsDir = join(options.artifactsDir, jobDir);
-    const start = new URL(startPath, options.brief.targetUrl);
-    const target = new URL(options.brief.targetUrl);
+  ): BrowserDriver | null {
+    const { brief, recording, engine, faults } = this.options;
+    if (brief.targetUrl === null) return null;
+    const start = new URL(startPath, brief.targetUrl);
+    const target = new URL(brief.targetUrl);
     const targetUrl = start.origin === target.origin ? start.toString() : target.toString();
-    assert(jobDir.length > 0, "a job needs an artifacts directory");
-    const browser = new BrowserDriver({
-      targetUrl, artifactsDir, recording: options.recording, engine: options.engine,
-      faults: options.faults, signal, ...(login === null ? {} : { storageState: login }),
+    assert(targetUrl.startsWith("http"), "a browser opens a web address");
+    return new BrowserDriver({
+      targetUrl, artifactsDir, recording, engine, faults, signal,
+      ...(login === null ? {} : { storageState: login }),
       onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
       onSecret: (secret) => this.rememberSecret(secret),
       hide: (text) => this.secrets.hide(text),
     });
+  }
+
+  private async withTools(
+    job: Job,
+    login: StorageState | null,
+    startPath: string,
+    signal: AbortSignal,
+    body: (browser: BrowserDriver | null, toolbox: Toolbox, page: string) => Promise<void>,
+  ): Promise<void> {
+    const { options } = this;
+    const jobDir = `jobs/${job.id}-${Date.now().toString(36)}`;
+    const artifactsDir = join(options.artifactsDir, jobDir);
+    assert(jobDir.length > 0, "a job needs an artifacts directory");
+    const browser = this.browserFor(job, login, startPath, artifactsDir, signal);
     const shell = options.shell;
+    assert(browser !== null || shell !== null, "a job needs a browser or a terminal");
     const toolbox = new Toolbox({
       browser, artifactsDir: options.artifactsDir, jobDir, signal,
       shell: shell === null ? null : () => shell(artifactsDir),
       services: options.brief.services ?? [],
+      apiUrl: options.brief.isApi === true ? options.brief.targetUrl : null,
+      onSecret: (secret) => this.rememberSecret(secret),
       source: job.role === "reproducer" ? null : options.brief.source,
-      login: job.role === "surveyor" ? new LoginWatch(browser) : null,
+      login: job.role === "surveyor" && browser !== null ? new LoginWatch(browser) : null,
       onStep: (step) => this.emitStep(job, step),
     });
     try {
-      const first: BrowserSnapshot = await browser.launch();
-      const page = renderPage(first, null);
-      toolbox.remember(first);
-      await body(browser, toolbox, `CURRENT PAGE\n${page}`);
+      if (browser === null && !(await this.isTargetAlive())) {
+        throw new Error("the application is not running");
+      }
+      const first: BrowserSnapshot | null = await browser?.launch() ?? null;
+      if (first !== null) toolbox.remember(first);
+      await body(browser, toolbox, first === null
+        ? "Start in the terminal." : `CURRENT PAGE\n${renderPage(first, null)}`);
       this.unhealthyProbes = 0;
     } finally {
       await Promise.allSettled([toolbox.close()]);
-      const { video, trace } = await browser.close();
-      const inJob = (file: string | null): string | null =>
-        file === null ? null : `${jobDir}/${file}`;
-      this.emit("recording", {
-        job: job.id, role: job.role, video: inJob(video), trace: inJob(trace),
-      });
+      if (browser !== null) await this.saveRecording(job, browser, jobDir);
     }
+  }
+
+  private async saveRecording(job: Job, browser: BrowserDriver, jobDir: string): Promise<void> {
+    assert(jobDir.length > 0, "a recording belongs to a job");
+    const { video, trace } = await browser.close();
+    const inJob = (file: string | null): string | null =>
+      file === null ? null : `${jobDir}/${file}`;
+    this.emit("recording", {
+      job: job.id, role: job.role, video: inJob(video), trace: inJob(trace),
+    });
   }
 
   private emitStep(job: Job, step: StepEvent): void {
@@ -446,9 +487,10 @@ export class Mission {
     const wanted = Math.min(this.options.parallel * CHARTERS_PER_WORKER, 16);
     assert(wanted >= 1, "a survey must ask for charters");
     assert(this.notebook.surfaces === null, "a finished survey must not run again");
-    const path = this.options.brief.targetUrl;
-    await this.withBrowser(job, null, path, signal, async (browser, toolbox, page) => {
+    const path = this.options.brief.targetUrl ?? "/";
+    await this.withTools(job, null, path, signal, async (browser, toolbox, page) => {
       const saveLogin = async (): Promise<void> => {
+        if (browser === null) return;
         const login = await browser.storageState();
         this.state = { ...this.state, login, signedIn: toolbox.signedIn };
       };
@@ -518,7 +560,7 @@ export class Mission {
     try {
       this.save({}, `${charter.id} started`);
       const { login } = this.state;
-      await this.withBrowser(job, login, charter.startPath, signal, async (_, toolbox, page) => {
+      await this.withTools(job, login, charter.startPath, signal, async (_, toolbox, page) => {
         const prompt = investigatorPrompt(this.options.brief, this.notebook, charter, page);
         const end = await this.loop(job, prompt, {
           ...toolbox.tools(),
@@ -549,7 +591,7 @@ export class Mission {
   }
 
   private async confirmedOracle(
-    browser: BrowserDriver,
+    browser: BrowserDriver | null,
     toolbox: Toolbox,
     check: Verdict["check"],
     expected: string,
@@ -557,19 +599,17 @@ export class Mission {
     if (check === null || toolbox.typedSecret) return null;
     if (toolbox.steps.some((step) => step.action === "drag")) return null;
     const { kind, text } = check;
-    const { lastCommand, steps } = toolbox;
+    const { lastOutput, steps } = toolbox;
     if (kind === "output_contains" || kind === "output_absent") {
-      return provenCommandCheck(kind, text, expected, lastCommand, steps);
+      return provenOutputCheck(kind, text, expected, lastOutput, steps);
     }
-    if (lastCommand !== null) return null;
+    if (lastOutput !== null || browser === null) return null;
     const oracle: OracleSpec = { kind, text };
-    const seen = await browser.execute("snapshot", {}, toolbox.steps.length + 1_000);
     assert(oracle.kind.length > 0, "a regression check needs a kind");
-    const evaluation = await evaluateOracle(oracle, {
-      snapshot: seen.snapshot, detectors: emptyDetectors(),
-    });
-    assert(evaluation.reason.length > 0, "a check evaluation needs a reason");
-    return evaluation.passed ? { oracle, steps } : null;
+    const problem = await pageCheckProblem(browser, oracle, steps.length + 1_000);
+    if (problem === null) return { oracle, steps };
+    this.emit("log", { channel: "regressions", data: { reason: `check not saved: ${problem}` } });
+    return null;
   }
 
   private judge(suspicion: Suspicion, reproduction: Reproduction): void {
@@ -587,7 +627,7 @@ export class Mission {
     const start = claim.startPath;
     let end: TurnLoopEnd | null = null;
     try {
-      await this.withBrowser(job, login, start, signal, async (browser, toolbox, page) => {
+      await this.withTools(job, login, start, signal, async (browser, toolbox, page) => {
         const prompt = reproducerPrompt(this.options.brief, this.notebook, claim, page, signedIn);
         end = await this.loop(job, prompt, {
           ...toolbox.tools(),
@@ -607,11 +647,7 @@ export class Mission {
                 ? await this.confirmedOracle(browser, toolbox, check, claim.expected)
                 : null;
               const evidence = toolbox.screenshots.slice(-3);
-              const { pathname, search, hash } = new URL(browser.targetUrl);
-              const scenario: ScenarioStep[] = proven === null ? [] : [{
-                driver: "browser", action: "navigate",
-                args: { url: `${pathname}${search}${hash}` }, evidence: [],
-              }, ...proven.steps];
+              const scenario = proven === null ? [] : [...openStart(browser), ...proven.steps];
               this.judge(claim, {
                 outcome: outcome === "unclear" ? "blocked" : outcome,
                 reason, steps, evidence, scenario, oracle: proven?.oracle ?? null,

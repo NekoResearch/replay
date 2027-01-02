@@ -75,7 +75,10 @@ function normalizeName(raw: unknown): string {
   return name;
 }
 
-function normalizeUrl(raw: unknown): string {
+function normalizeUrl(raw: unknown, repoRoot: string | null): string {
+  assert(repoRoot === null || repoRoot.startsWith("/"), "a repository root must be absolute");
+  const isEmpty = raw === undefined || raw === null || raw === "";
+  if (isEmpty && repoRoot !== null) return "";
   if (typeof raw !== "string") {
     throw new TargetInputError("url must be a string");
   }
@@ -155,7 +158,10 @@ function parseTarget(raw: unknown): TargetRecord | null {
   if (typeof name !== "string" || name.length === 0 || name.length > MAX_NAME_CHARS) {
     return null;
   }
-  if (typeof url !== "string" || url.length === 0 || url.length > MAX_URL_CHARS) {
+  if (typeof url !== "string" || url.length > MAX_URL_CHARS) {
+    return null;
+  }
+  if (url.length === 0 && typeof repoRoot !== "string") {
     return null;
   }
   if (
@@ -251,9 +257,9 @@ export class TargetStore {
 
   create(input: TargetInput): TargetRecord {
     const name = normalizeName(input.name);
-    const url = normalizeUrl(input.url);
     const description = normalizeDescription(input.description ?? null);
     const repoRoot = normalizeRepoRoot(input.repoRoot);
+    const url = normalizeUrl(input.url, repoRoot);
     const targets = this.load();
     if (targets.length >= MAX_TARGETS) {
       throw new TargetInputError(`target limit reached (${MAX_TARGETS})`);
@@ -288,13 +294,13 @@ export class TargetStore {
     const current = targets[index];
     assert(current !== undefined, "target index must resolve");
     const name = input.name === undefined ? current.name : normalizeName(input.name);
-    const url = input.url === undefined ? current.url : normalizeUrl(input.url);
     const description =
       input.description === undefined
         ? current.description
         : normalizeDescription(input.description);
     const repoRoot =
       input.repoRoot === undefined ? current.repoRoot : normalizeRepoRoot(input.repoRoot);
+    const url = normalizeUrl(input.url === undefined ? current.url : input.url, repoRoot);
     const updated: TargetRecord = {
       ...current,
       name,

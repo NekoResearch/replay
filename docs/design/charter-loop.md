@@ -105,12 +105,29 @@ can read the code.
 target with typed oracles. A confirmed finding becomes a regression only when the reproducer
 states a typed check that is true at the end of its own steps, about the last thing it saw. Page
 checks count only when that was a page. `output_contains` and `output_absent` read the stdout of the
-last command, which must exit 0. They are saved as `shell_stdout_contains` or `shell_stdout_absent`,
-and the replay runs that command once, as the check. `output_absent` needs text that the claim
+last command, which must exit 0, or the last HTTP response with its status line. They are saved as
+`shell_stdout_*` or `http_response_*` checks, and the replay runs that command or request once, as
+the check. `output_absent` needs text that the claim
 expected, as any other missing text proves nothing. An earlier command is replayed even when it exited
 non-zero, because it may still have prepared something; one that was refused or timed out is not. Nothing is saved when the job typed
 into a password-like field, or when its steps or check contain a secret typed by any job. Stored regressions that use
 a removed oracle are dropped when the file is read.
+
+Replay finds out what a target offers before the survey, so nothing has to be configured:
+
+| The target | Its testers get |
+| --- | --- |
+| has an address that answers with HTML | the browser |
+| has an address that answers with anything else | `http_request` and the browser |
+| has no address | `run_command` |
+
+Requests are not offered for an application with pages. Its users go through the forms, and a bug
+that needs a request around a form is not one they can meet. Redirects on the same origin are
+followed first, and an address that does not answer counts as a web page.
+
+A target without an address is a terminal application. Its testers get `run_command` and no
+browser, and no recording is made. They share one container, so they are told to work in their own
+folder. Before each job Replay checks that the container still runs.
 
 ## Types
 
@@ -150,6 +167,8 @@ change, and is enough to resume a session after a restart.
 | `src/qa/tools.ts` | tool schemas and execution over browser, shell and source |
 | `src/qa/roles.ts` | prompts and tool sets for surveyor, investigator, reproducer, planner, editor |
 | `src/qa/mission.ts` | worker pool that runs a whole session over a notebook |
+| `src/qa/entry-kind.ts` | tells a web page from an API |
+| `src/qa/output-check.ts`, `page-check.ts` | decide whether a reproducer's check may be saved |
 | `src/qa/report.ts` | notebook to findings, summary and regressions |
 | `src/qa/carry.ts` | checks notes from an earlier session and turns them into a starting notebook |
 | `src/qa/reproduce.ts` | one reproducer for one claim, without a session |

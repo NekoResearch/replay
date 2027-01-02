@@ -92,7 +92,7 @@ Ask only facts that cannot be found in the repo. List what you already found fir
 - `id`: `^[a-z0-9][a-z0-9-]{0,39}$`
 - `name`: free text
 - `build`: `{ "kind": "compose", "file": "rel" }` or `{ "kind": "dockerfile", "dockerfile": "rel", "context": "rel", "args"?: {}, "target"?: "stage" }` for a static frontend with no backend
-- `entryPort`: container port the always-on proxy publishes on `127.0.0.1:${TARGET_ENTRY_PORT}`
+- `entryPort`: container port the always-on proxy publishes on `127.0.0.1:${TARGET_ENTRY_PORT}`. Leave out `entryPort` and `health` for a command line tool: use a `dockerfile` build whose image has the tool, `sh` and `timeout`. Do not add a web server for it.
 - `health`: `{ "path"?: "/", "expectStatus"?: 200 }` polled on the entry URL
 - `env`: base env for compose interpolation and container runtime
 - `limits`: `buildTimeoutMs`, `readyTimeoutMs`, `stopTimeoutSec`, `cpus`, `memoryMb`, `pidsLimit`. Compose mode enforces timeouts only; repeat CPU, memory and pids limits on every service in `compose.yaml`.

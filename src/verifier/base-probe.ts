@@ -121,7 +121,7 @@ export class BaseTargetProbe {
         mode: mode.id,
       });
       this.entryUrl = up.state.entryUrl;
-      assert(this.entryUrl.length > 0, "base probe entry URL must not be empty");
+      assert(this.entryUrl !== "", "base probe entry URL must not be empty");
       return true;
     } catch (error) {
       this.failedReason = errorMessage(error);

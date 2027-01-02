@@ -61,6 +61,15 @@ describe("parseManifest", () => {
     expect(manifest.health.expectStatus).toBe(204);
   });
 
+  test("an application without a port is used in a terminal", () => {
+    const { entryPort: _, ...terminal } = minimal;
+    expect(parseManifest(terminal).entryPort).toBeNull();
+    expect(parseManifest(minimal).entryPort).toBe(80);
+    expectInvalid({ ...terminal, health: { path: "/up" } }, "health: needs entryPort");
+    const build = { kind: "compose", file: ".replay/target/compose.yaml" };
+    expectInvalid({ ...terminal, build }, "entryPort: is required for a compose build");
+  });
+
   test("rejects unknown top-level keys", () => {
     expectInvalid({ ...minimal, image: "nginx" }, 'unknown key "image"');
   });

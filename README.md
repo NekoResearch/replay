@@ -81,7 +81,7 @@ bun add -g /tmp/replay-pack/nekoresearch-replay-0.2.0.tgz
 
 ## Targets
 
-A target lives in `.replay/target.json` with its authored files under `.replay/target/`. It declares the build source, entry port, health check, runtime limits, optional modes, a service inventory and any known gaps. Compose targets can define modes that toggle profiles and environment variables.
+A target lives in `.replay/target.json` with its authored files under `.replay/target/`. It declares the build source, entry port (left out for a command line tool), health check, runtime limits, optional modes, a service inventory and any known gaps. Compose targets can define modes that toggle profiles and environment variables.
 
 ```sh
 replay build     --root .

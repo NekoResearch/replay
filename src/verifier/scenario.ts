@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { SCENARIO_STEPS_MAX } from "../core/limits.ts";
 import { assert } from "../manifest.ts";
+import { requestOfStep } from "./http-request.ts";
 import { BROWSER_ACTIONS, SHELL_COMMAND_CHARS_MAX } from "./contracts.ts";
 
 export { SCENARIO_STEPS_MAX };
@@ -13,7 +14,7 @@ export class ScenarioError extends Error {
 }
 
 export interface ScenarioStep {
-  readonly driver: "browser" | "shell";
+  readonly driver: "browser" | "shell" | "http";
   readonly action: string;
   readonly args: Readonly<Record<string, string | number | boolean>>;
   readonly evidence: readonly string[];
@@ -28,7 +29,7 @@ const ELEMENT_ACTIONS: ReadonlySet<string> = new Set([
 const REQUIRED_ARGS: Readonly<Record<string, readonly string[]>> = {
   type: ["text"], select: ["value"], press: ["key"], navigate: ["url"], scroll: ["direction"],
   resize: ["width", "height"], drag: ["toRef"], upload: ["fileName", "fileContent"],
-  tab: ["index"], exec: ["command"],
+  tab: ["index"], exec: ["command"], request: ["method", "path"],
 };
 
 const evidencePath = z.string().max(500).regex(/^[A-Za-z0-9._/-]+$/)
@@ -38,6 +39,15 @@ const args = z.record(
   z.union([z.string().max(10_000), z.number().finite(), z.boolean()]),
 ).refine((value) => Object.keys(value).length <= ARG_KEYS_MAX, "has too many keys")
   .refine((value) => JSON.stringify(value).length <= ARGS_JSON_CHARS_MAX, "is too large");
+function isHttpRequest(value: Readonly<Record<string, string | number | boolean>>): boolean {
+  assert(ARG_KEYS_MAX >= 4, "a request fits into the step arguments");
+  try {
+    return requestOfStep(value).path.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 const common = { args, evidence: z.array(evidencePath).max(4).default([]), ok: z.boolean() };
 const stepSchema = z.discriminatedUnion("driver", [
   z.object({ ...common, driver: z.literal("browser"), action: z.enum(BROWSER_ACTIONS) }),
@@ -52,6 +62,12 @@ const stepSchema = z.discriminatedUnion("driver", [
         command.length <= SHELL_COMMAND_CHARS_MAX && !command.includes("\u0000") &&
         typeof timeoutMs === "number" && timeoutMs >= 1_000 && timeoutMs <= 60_000;
     }, "need a bounded command and timeout"),
+  }),
+  z.object({
+    ...common,
+    driver: z.literal("http"),
+    action: z.literal("request"),
+    args: args.refine(isHttpRequest, "need a bounded request"),
   }),
 ]);
 

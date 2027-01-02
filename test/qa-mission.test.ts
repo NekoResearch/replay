@@ -248,6 +248,104 @@ describe("an application without a page", () => {
   }, 60_000);
 });
 
+const terminalRun = (script: Script, extra: Partial<MissionOptions> = {}) => setup(script, {
+  shell: fakeShell, isAlive: async () => true, parallel: 1,
+  brief: {
+    instruction: "Test the tool", targetUrl: null, arm: "black-box", source: null,
+    services: ["target"],
+  },
+  ...extra,
+});
+
+describe("an API", () => {
+  test("is tested with requests, and its bug is saved as one", async () => {
+    const stored: string[] = [];
+    const api = Bun.serve({
+      port: 0,
+      fetch: async (request) => {
+        if (request.method === "POST") stored.push(await request.text());
+        return Response.json({ stored: stored.map(() => "wrong") });
+      },
+    });
+    servers.push(api);
+    const secret = { authorization: "Bearer key-12345" };
+    const post = { method: "POST", path: "/notes", body: "hello" };
+    const list = { method: "GET", path: "/notes" } as const;
+    const { mission, model, observed } = setup(({ role, turn }) => {
+      if (role === "surveyor") return survey("Notes");
+      if (role === "investigator") {
+        if (turn === 0) return [call("http_request", { ...list, headers: secret })];
+        return turn === 1 ? [call("file_suspicion", commandClaim)] : finish;
+      }
+      if (role !== "reproducer") return [call("finish_planning", { reason: "Done" })];
+      if (turn < 2) return [call("http_request", turn === 0 ? post : list)];
+      return [confirmWith("output_contains", "wrong")];
+    }, { brief: {
+      instruction: "Test the API", targetUrl: `http://127.0.0.1:${api.port}/`, arm: "black-box",
+      source: null, isApi: true,
+    } });
+    const { state } = await mission.run();
+    const reproduction = state.notebook.suspicions[0]?.reproduction;
+    expect(reproduction?.oracle).toEqual({
+      kind: "http_response_contains", request: list, text: "wrong",
+    });
+    expect(reproduction?.scenario.map(({ driver, args }) => [driver, args])).toEqual([
+      ["browser", { url: "/" }], ["http", post],
+    ]);
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("answers with data");
+    expect(JSON.stringify(observed.events)).not.toContain("key-12345");
+  }, 60_000);
+
+  test("requests are not offered for an application with pages", async () => {
+    const { mission, model } = setup(({ role }) => role === "surveyor" ? survey("One")
+      : role === "investigator" ? finish : [call("finish_planning", { reason: "Done" })]);
+    await mission.run();
+    const names = model.doGenerateCalls.flatMap(({ tools }) => (tools ?? []).map((t) => t.name));
+    expect(names).toContain("click");
+    expect(names).not.toContain("http_request");
+  }, 60_000);
+});
+
+describe("an application without an address", () => {
+  test("is tested in a terminal only, and its bug is saved without a page", async () => {
+    const { mission, model, observed } = terminalRun(({ role, turn }) => {
+      if (role === "surveyor") return survey("Write");
+      if (role === "investigator") {
+        return turn === 0 ? [call("file_suspicion", commandClaim)] : finish;
+      }
+      if (role !== "reproducer") return [call("finish_planning", { reason: "Done" })];
+      return turn === 0
+        ? [call("run_command", { command: SHOW })] : [confirmWith("output_contains", "wrong")];
+    });
+    const { end, state } = await mission.run();
+    expect(end).toBe("completed");
+    expect(state.login).toBeNull();
+    const reproduction = state.notebook.suspicions[0]?.reproduction;
+    expect(reproduction).toMatchObject({ outcome: "confirmed", scenario: [], evidence: [] });
+    expect(reproduction?.oracle).toEqual({
+      kind: "shell_stdout_contains", command: SHOW, text: "wrong",
+    });
+    for (const { tools, prompt } of model.doGenerateCalls) {
+      const names = (tools ?? []).map((tool) => tool.name);
+      expect(names).not.toContain("click");
+      expect(names).not.toContain("navigate");
+      expect(JSON.stringify(prompt)).not.toMatch(/browser|CURRENT PAGE|TARGET http/);
+    }
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("has no web page");
+    expect(observed.events.filter((event) => event.type === "recording")).toEqual([]);
+  }, 60_000);
+
+  test("ends when its container is gone", async () => {
+    let surveyed = false;
+    const { mission } = terminalRun(({ role }) => {
+      surveyed ||= role === "surveyor";
+      return role === "surveyor" ? survey("Write", "Read", "Remove", "List") : finish;
+    }, { isAlive: async () => !surveyed });
+    const { end } = await mission.run();
+    expect(end).toBe("target_unavailable");
+  }, 60_000);
+});
+
 suite("mission", () => {
   test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
     const { mission, observed, model, artifactsDir } = setup(happyPath);
