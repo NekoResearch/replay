@@ -376,11 +376,12 @@ export class Mission {
       this.unhealthyProbes = 0;
     } finally {
       await Promise.allSettled([toolbox.close()]);
-      const { video, trace } = await browser.close();
+      const { video, trace, timeline } = await browser.close();
       const inJob = (file: string | null): string | null =>
         file === null ? null : `${jobDir}/${file}`;
       this.emit("recording", {
         job: job.id, role: job.role, video: inJob(video), trace: inJob(trace),
+        timeline: inJob(timeline),
       });
     }
   }

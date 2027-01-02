@@ -211,7 +211,7 @@ describe("alternate browser engine contract", () => {
     });
     expect(reachable).toEqual([]);
     const closed = await driver.close();
-    expect(closed).toEqual({ video: null, trace: null });
+    expect(closed).toEqual({ video: null, trace: null, timeline: null });
     expect(driver.lifecycleState()).toBe("closed");
   }, 30_000);
 });

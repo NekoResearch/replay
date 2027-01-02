@@ -637,7 +637,9 @@ describe("signals and recording", () => {
       targetUrl: `http://127.0.0.1:${server.port}/twins`, artifactsDir, recording: "full",
     });
     await browser.launch();
-    expect(await browser.close()).toEqual({ video: "video.webm", trace: "trace.zip" });
+    expect(await browser.close()).toEqual({
+      video: "video.webm", trace: "trace.zip", timeline: "timeline.json",
+    });
     expect(existsSync(join(artifactsDir, "steps/0000.jpg"))).toBe(true);
     expect(readFileSync(join(artifactsDir, "trace.zip")).byteLength).toBeGreaterThan(1_000);
   }, 30_000);

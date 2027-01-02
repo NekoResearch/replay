@@ -9,6 +9,7 @@ const COMMON_WORDS: ReadonlySet<string> = new Set([
 const BEFORE = "(?<![\\p{L}\\p{N}])|(?<=%[0-9A-Fa-f]{2}|\\\\[bfnrt]|\\\\u[0-9A-Fa-f]{4})";
 const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   "job", "role", "id", "action", "state", "channel", "screenshot", "video", "trace",
+  "timeline",
 ]);
 
 function secretPattern(secret: string, whole: boolean): RegExp {
