@@ -34,8 +34,26 @@ import type {
   PublicSettings,
   SessionRecord,
 } from "@/types";
+import {
+  MINUTE_MS,
+  PARALLEL_DEFAULT,
+  PARALLEL_MAX,
+  PARALLEL_MIN,
+  TIME_BUDGET_DEFAULT_MS,
+  TIME_BUDGET_MAX_MS,
+  TIME_BUDGET_MIN_MS,
+} from "../../../src/session-limits.ts";
 
-const PARALLEL_DEFAULT = "4";
+interface NumberRange {
+  readonly min: number;
+  readonly max: number;
+}
+
+const MINUTES_RANGE: NumberRange = {
+  min: Math.ceil(TIME_BUDGET_MIN_MS / MINUTE_MS),
+  max: Math.floor(TIME_BUDGET_MAX_MS / MINUTE_MS),
+};
+const PARALLEL_RANGE: NumberRange = { min: PARALLEL_MIN, max: PARALLEL_MAX };
 const TEXTAREA_CLASS =
   "min-h-24 w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm " +
   "outline-none transition-colors placeholder:text-muted-foreground " +
@@ -120,8 +138,8 @@ const DEFAULT_FORM: RunForm = {
   instruction: "Test this app and report real defects.",
   kind: "explore",
   arms: "auto",
-  minutes: "30",
-  parallel: PARALLEL_DEFAULT,
+  minutes: String(TIME_BUDGET_DEFAULT_MS / MINUTE_MS),
+  parallel: String(PARALLEL_DEFAULT),
   fast: false,
   targetRoot: "",
   targetInstance: "",
@@ -186,13 +204,13 @@ function InputField({
   name,
   label,
   placeholder = "",
-  type = "text",
+  range,
   hint,
 }: FormProps & {
   readonly name: TextField;
   readonly label: string;
   readonly placeholder?: string;
-  readonly type?: "text" | "number";
+  readonly range?: NumberRange;
   readonly hint?: ReactNode;
 }) {
   return (
@@ -200,10 +218,12 @@ function InputField({
       <Label htmlFor={`run-${name}`}>{label}</Label>
       <Input
         id={`run-${name}`}
-        min={type === "number" ? 1 : undefined}
+        max={range?.max}
+        min={range?.min}
         onChange={(event) => setField(name, event.target.value)}
         placeholder={placeholder}
-        type={type}
+        required={range !== undefined}
+        type={range === undefined ? "text" : "number"}
         value={form[name]}
       />
       {hint !== undefined ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
@@ -279,7 +299,7 @@ function runRequest(form: RunForm, targetId: string, model: string): Record<stri
     targetId,
     model,
     instruction: form.instruction.trim(),
-    timeBudgetMs: Math.round(Number(form.minutes) * 60_000),
+    timeBudgetMs: Math.round(Number(form.minutes) * MINUTE_MS),
     parallel: Number(form.parallel),
     recording: form.fast ? "fast" : "full",
     targetRoot: form.targetRoot.trim() || null,
@@ -503,8 +523,18 @@ function NewRunForm({
             value={form.instruction}
           />
           <div className="grid grid-cols-2 gap-3">
-            <InputField {...props} label="Time limit (minutes)" name="minutes" type="number" />
-            <InputField {...props} label="Testers at once" name="parallel" type="number" />
+            <InputField
+              {...props}
+              label="Time limit (minutes)"
+              name="minutes"
+              range={MINUTES_RANGE}
+            />
+            <InputField
+              {...props}
+              label="Testers at once"
+              name="parallel"
+              range={PARALLEL_RANGE}
+            />
           </div>
           <SelectField {...props} label="App" name="kind" options={KIND_OPTIONS} />
           <SelectField {...props} label="Approach" name="arms" options={ARM_OPTIONS} />

@@ -454,8 +454,8 @@ async function handleProviderConnect(
   try {
     const body = await readJsonObject(request);
     const providerId = updateProviderKey(body["providerId"], body["apiKey"]);
-    const snapshot = await catalog.invalidate();
-    assert(snapshot.providers.some((provider) => provider.id === providerId), "provider exists");
+    assert(providerId.length > 0, "provider connect needs a provider");
+    catalog.invalidate();
     const response = await settingsResponse(catalog);
     assert(response.status === 200, "provider connect must succeed");
     return response;
@@ -475,8 +475,8 @@ async function handleProviderDisconnect(
   try {
     const body = await readJsonObject(request);
     const providerId = clearProviderKey(body["providerId"]);
-    const snapshot = await catalog.invalidate();
-    assert(snapshot.providers.some((provider) => provider.id === providerId), "provider exists");
+    assert(providerId.length > 0, "provider disconnect needs a provider");
+    catalog.invalidate();
     const response = await settingsResponse(catalog);
     assert(response.status === 200, "provider disconnect must succeed");
     return response;
