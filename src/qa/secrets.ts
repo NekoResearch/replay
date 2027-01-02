@@ -3,12 +3,14 @@ import type { Notebook } from "./notebook.ts";
 
 const SECRETS_MAX = 1_000;
 const SUBSTRING_CHARS_MIN = 4;
+const UNCUT = /^[\w.-]+$/;
 const COMMON_WORDS: ReadonlySet<string> = new Set([
   "admin", "demo", "guest", "login", "pass", "password", "root", "secret", "test", "user",
 ]);
 const BEFORE = "(?<![\\p{L}\\p{N}])|(?<=%[0-9A-Fa-f]{2}|\\\\[bfnrt]|\\\\u[0-9A-Fa-f]{4})";
 const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   "job", "role", "id", "action", "state", "channel", "screenshot", "video", "trace",
+  "timeline",
 ]);
 
 function secretPattern(secret: string, whole: boolean): RegExp {
@@ -54,9 +56,12 @@ export class SecretMask {
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
   }
 
-  hide(text: string): string {
+  hide(text: string, isCutOnly = false): string {
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
-    return [...this.patterns].toSorted(([left], [right]) => right.length - left.length)
+    assert(!UNCUT.global, "a secret test keeps no state");
+    return [...this.patterns]
+      .filter(([secret]) => !isCutOnly || !UNCUT.test(secret))
+      .toSorted(([left], [right]) => right.length - left.length)
       .reduce((shown, [, pattern]) => shown.replace(pattern, "***"), text);
   }
 

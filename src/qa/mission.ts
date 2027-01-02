@@ -77,6 +77,7 @@ export interface MissionOptions {
   readonly schedule: MissionSchedule;
   readonly signal: AbortSignal;
   readonly recording: "full" | "fast";
+  readonly keepsTimeline?: boolean;
   readonly engine: BrowserEngine;
   readonly faults: readonly FaultRule[];
   readonly shell: ((artifactsDir: string) => ShellCapability) | null;
@@ -364,18 +365,18 @@ export class Mission {
     artifactsDir: string,
     signal: AbortSignal,
   ): BrowserDriver | null {
-    const { brief, recording, engine, faults } = this.options;
+    const { brief, recording, keepsTimeline, engine, faults } = this.options;
     if (brief.targetUrl === null) return null;
     const start = new URL(startPath, brief.targetUrl);
     const target = new URL(brief.targetUrl);
     const targetUrl = start.origin === target.origin ? start.toString() : target.toString();
     assert(targetUrl.startsWith("http"), "a browser opens a web address");
     return new BrowserDriver({
-      targetUrl, artifactsDir, recording, engine, faults, signal,
-      ...(login === null ? {} : { storageState: login }),
+      targetUrl, artifactsDir, recording, keepsTimeline: keepsTimeline === true,
+      engine, faults, signal, ...(login === null ? {} : { storageState: login }),
       onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
       onSecret: (secret) => this.rememberSecret(secret),
-      hide: (text) => this.secrets.hide(text),
+      hide: (text, isCutOnly) => this.secrets.hide(text, isCutOnly),
     });
   }
 
@@ -420,11 +421,12 @@ export class Mission {
 
   private async saveRecording(job: Job, browser: BrowserDriver, jobDir: string): Promise<void> {
     assert(jobDir.length > 0, "a recording belongs to a job");
-    const { video, trace } = await browser.close();
+    const { video, trace, timeline } = await browser.close();
     const inJob = (file: string | null): string | null =>
       file === null ? null : `${jobDir}/${file}`;
     this.emit("recording", {
       job: job.id, role: job.role, video: inJob(video), trace: inJob(trace),
+      timeline: inJob(timeline),
     });
   }
 
