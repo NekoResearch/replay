@@ -150,7 +150,7 @@ export class BrowserTimeline {
   private shorten(body: string | null): string | null {
     assert(BODY_CHARS_READ >= BODY_CHARS_MAX, "enough of a body is read to show");
     if (body === null || body.length > BODY_BYTES_MAX) return null;
-    const shown = withoutSecretFields(body).slice(0, BODY_CHARS_READ);
+    const shown = withoutSecretFields(this.hide(body)).slice(0, BODY_CHARS_READ);
     assert(shown.length <= BODY_CHARS_READ, "a body in memory must stay bounded");
     return shown;
   }
