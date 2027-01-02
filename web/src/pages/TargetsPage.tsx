@@ -157,7 +157,7 @@ function TargetsToolbar({
           aria-label="Search targets"
           className="h-9 w-full pl-9"
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search targets by name…"
+          placeholder="Search targets by name or URL…"
           value={search}
         />
       </div>
