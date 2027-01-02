@@ -208,6 +208,14 @@ class SessionRun {
       startShell({ paths, manifest, instance: targetInstance, profile, artifactsDir, backend });
   }
 
+  private commandServices(shell: unknown, profile: VerificationProfile | null): string[] {
+    if (shell === null || profile === null) return [];
+    const { allowedServices, defaultService } = profile.shell;
+    assert(defaultService !== null, "an available shell has a default service");
+    assert(allowedServices.includes(defaultService), "the default service must be allowed");
+    return [defaultService, ...allowedServices.filter((name) => name !== defaultService)];
+  }
+
   private async explore(): Promise<MissionResult> {
     const { store, signal, gate, emit, createModel = createLanguageModel } = this.options;
     const { id, targetRoot, verification, maxTokens, maxCostUsd } = this.record;
@@ -220,11 +228,12 @@ class SessionRun {
       this.record.usage,
     );
     const targetUrl = await this.entryUrl(profile);
+    const shell = this.shell(profile);
     assert(deadlineAtMs > 0, "a mission needs a deadline");
     const mission = new Mission({
       brief: {
         instruction: this.record.instruction, targetUrl, arm: this.record.arm,
-        source: this.record.source,
+        source: this.record.source, services: this.commandServices(shell, profile),
       },
       state: {
         notebook: saved === null ? createNotebook() : recoverNotebook(saved.notebook),
@@ -240,7 +249,7 @@ class SessionRun {
       recording: this.record.recording,
       engine: verification?.driverConfig.browser.engine ?? "chromium",
       faults: faultRulesFor(profile, verification?.driverConfig.faults.plan ?? null),
-      shell: this.shell(profile),
+      shell,
       beforeTurn: (jobSignal) => gate.waitIfPaused(jobSignal),
       onState: (state) => store.writeAgentState(id, state),
       onEvent: (type, data) => this.onMissionEvent(type, data),

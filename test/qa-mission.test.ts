@@ -9,6 +9,7 @@ import { Mission, missionSchedule, type MissionOptions } from "../src/qa/mission
 import { SecretMask } from "../src/qa/secrets.ts";
 import { UsageMeter } from "../src/qa/usage.ts";
 import { acquireBrowser } from "../src/server/browser-pool.ts";
+import type { ShellCapability } from "../src/verifier/contracts.ts";
 import { closeSharedBrowsers } from "../src/server/browser.ts";
 import { refOf, scriptedModel, type Script, type ScriptedCall } from "./support/scripted-model.ts";
 
@@ -155,6 +156,98 @@ test("a secret is hidden in every written form, short ones only as whole words",
   expect(new SecretMask(["hunter"]).hide("myhunter, hunter1")).toBe("my***, ***1");
 });
 
+const commandClaim = {
+  ...claim, title: "write stores other text", expected: "The file holds hello",
+  actual: "The file holds wrong", steps: ["Run tool write a hello", "Run cat a"],
+};
+const SHOW = "tool write a hello && cat a";
+
+function fakeShell(): ShellCapability {
+  const outputs: Record<string, string> = {
+    [SHOW]: "wrong\n", "tool --help": "Every write is stored in reverse\n",
+  };
+  return {
+    descriptor: { id: "fake", kind: "shell", version: "1", labels: {} },
+    start: () => undefined, close: async () => undefined, lifecycleState: () => "active",
+    execute: async (_: string, { command }: Record<string, unknown>) => ({
+      exitCode: command === "tool init" ? 1 : 0, error: null,
+      stdout: outputs[String(command)] ?? String(command),
+      stderr: "one warning", timedOut: false, truncated: false, durationMs: 1,
+    }),
+  } as unknown as ShellCapability;
+}
+
+async function judgeCommand(answers: readonly (readonly ScriptedCall[])[]) {
+  const replies: string[] = [];
+  const { mission, model } = setup(({ role, turn, text }) => {
+    if (role === "surveyor") return survey("Write");
+    if (role === "investigator") {
+      return turn === 0 ? [call("file_suspicion", commandClaim)] : finish;
+    }
+    if (role !== "reproducer") return [call("finish_planning", { reason: "Done" })];
+    replies.push(text);
+    return [...(answers[turn] ?? [])];
+  }, { shell: fakeShell, brief: {
+    instruction: "Test the tool", targetUrl: startApp("127.0.0.1").url, arm: "black-box",
+    source: null, services: ["app", "worker"],
+  } });
+  const { state } = await mission.run();
+  const prompts = model.doGenerateCalls.map((options) => JSON.stringify(options));
+  return { replies, prompts, reproduction: state.notebook.suspicions[0]?.reproduction };
+}
+
+const confirmWith = (kind: string, text: string): ScriptedCall => call("submit_verdict", {
+  outcome: "confirmed", reason: "It stored other text", steps: ["Run it"],
+  check: { kind, text }, intent,
+});
+
+describe("an application without a page", () => {
+  test("a bug seen in a command is saved as a check of that command", async () => {
+    const { replies, prompts, reproduction } = await judgeCommand([
+      [call("run_command", { command: "tool init" })],
+      [call("run_command", { command: SHOW, service: "worker" })],
+      [confirmWith("output_contains", "wrong")],
+    ]);
+    expect(replies[2]).toContain("EXIT 0\\nSTDOUT\\nwrong\\n\\nSTDERR\\none warning");
+    expect(reproduction?.oracle).toEqual({
+      kind: "shell_stdout_contains", command: SHOW, service: "worker", text: "wrong",
+    });
+    expect(reproduction?.scenario.map((step) => step.args)).toEqual([
+      { url: "/" }, { command: "tool init" },
+    ]);
+    expect(reproduction?.scenario[1]?.ok).toBe(true);
+    expect(prompts[0]).toContain("app, worker");
+    expect(prompts[0]).not.toContain("web application");
+  }, 60_000);
+
+  const last = [call("run_command", { command: SHOW })];
+  for (const [name, turns] of [
+    ["a page check after a command", [last, [confirmWith("text_absent", "hello")]]],
+    ["an output check after a page", [
+      last, [call("look")], [confirmWith("output_contains", "wrong")],
+    ]],
+  ] as const) {
+    test(`${name} is not saved`, async () => {
+      const { reproduction } = await judgeCommand(turns);
+      expect(reproduction?.outcome).toBe("confirmed");
+      expect(reproduction?.oracle).toBeNull();
+    }, 60_000);
+  }
+
+  test("its output can show intent, but not words the tester typed", async () => {
+    const byDesign = (proof: string) => [call("submit_verdict", {
+      outcome: "not_a_bug", reason: "seen", steps: [], check: null,
+      intent: { ...intent, holds: true, proof },
+    })];
+    const { replies, reproduction } = await judgeCommand([
+      [call("run_command", { command: "echo it is by design" })], byDesign("it is by design"),
+      [call("run_command", { command: "tool --help" })], byDesign("stored in reverse"),
+    ]);
+    expect(replies[2]).toContain("you typed");
+    expect(reproduction?.outcome).toBe("not_a_bug");
+  }, 60_000);
+});
+
 suite("mission", () => {
   test("surveys, investigates, reproduces, replans and ends when nothing is left", async () => {
     const { mission, observed, model, artifactsDir } = setup(happyPath);
@@ -222,7 +315,7 @@ suite("mission", () => {
     expect(replies[2]).toContain("nothing in the application shows that this is by design");
     expect(replies[3]).toContain("by design means not_a_bug");
     expect(replies[4]).toContain("quote the words in the application");
-    expect(replies[5]).toContain("is not on any page you saw");
+    expect(replies[5]).toContain("is not in anything the application showed you");
     expect(replies[6]).toContain("is too short");
     expect(replies[6]).toContain("answer unclear");
     expect(replies[7]).toContain("already in the claim");

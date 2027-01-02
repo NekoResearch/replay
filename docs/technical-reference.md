@@ -407,7 +407,7 @@ Event types are `session.status`, `target.binding`, `mission`, `job`, `notebook`
 ### Agent tools
 
 - Browser: `look`, `click`, `type`, `select`, `hover`, `drag`, `upload`, `press`, `navigate`, `history`, `scroll`, `resize`, `wait`, `tab` and `dialog`. Elements are addressed by the refs in the latest page state. Actions time out after 10 seconds.
-- Shell: `run_command`, when the profile enables a shell. A black-box session gets it only when `driverConfig.shell.enabled` is `true`. Commands are 1 to 2,000 characters. A job may run 500 commands.
+- Shell: `run_command`, when the profile enables a shell. A black-box session gets it only when `driverConfig.shell.enabled` is `true`. Testers are told the allowed services, the default first. The answer holds the exit code, stdout and stderr under their own headings. Commands are 1 to 2,000 characters. A job may run 500 commands.
 - Source, white-box only: `search_source` returns up to 60 matches, `read_source` up to 400 lines. Only files tracked by Git can be read. Paths outside the repository, `.git` and binary files are rejected.
 - Role tools: `add_charters` and `finish_survey` for the surveyor, `file_suspicion`, `propose_charter` and `finish_charter` for investigators, `submit_verdict` for reproducers, `finish_planning` for the planner.
 

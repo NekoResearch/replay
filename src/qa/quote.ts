@@ -29,18 +29,24 @@ function wordsCount(text: string): number {
 
 export function quoteProblem(
   quote: string,
-  pages: readonly string[],
+  seen: readonly string[],
   claim: string,
+  typed: readonly string[],
 ): string | null {
-  assert(pages.length > 0, "a job always sees its first page");
+  assert(seen.length > 0, "a job always sees its first page");
   assert(claim.length > 0, "a quote is weighed against a claim");
   const words = plainWords(quote);
   if (wordsCount(quote) < QUOTE_WORDS_MIN) {
     return `"${quote}" is too short to show intent: quote at least ${QUOTE_WORDS_MIN} words`;
   }
-  const isSeen = pages.some((page) =>
-    page.includes(words) || (!/\s/.test(quote) && page.includes(words.trim())));
-  if (!isSeen) return `"${quote}" is not on any page you saw: copy it exactly as the page shows it`;
+  const isSeen = seen.some((part) =>
+    part.includes(words) || (!/\s/.test(quote) && part.includes(words.trim())));
+  if (!isSeen) {
+    return `"${quote}" is not in anything the application showed you: copy it exactly`;
+  }
+  if (typed.some((text) => plainWords(text).includes(words))) {
+    return `"${quote}" is text that you typed, so it shows nothing about intent`;
+  }
   return plainWords(claim).includes(words)
     ? `"${quote}" is already in the claim, so it shows nothing about intent` : null;
 }

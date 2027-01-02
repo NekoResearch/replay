@@ -138,7 +138,7 @@ flowchart LR
 4. **Investigate and reproduce.** A pool of workers shares one queue. Each job has its own browser context. Reproductions run before new charters. A reproducer sees the claim, not the reasoning behind it. It starts with the login from the survey, unless the claim says it must start signed out. It must test in the application whether the behaviour is by design before it confirms or dismisses it.
 5. **Replan.** When the queue is short, a planner reads the notebook and adds charters or ends the run.
 6. **Checks.** For `bootstrap`, `commit` and `pr`, the first session also runs `runCheck` beside the exploration, on its own instance. It evaluates the claims in `verify.json` and the saved regressions without a model.
-7. **Report.** One model call groups duplicates. The session record lists confirmed, unverified and dismissed findings, each with the reason. Findings with a typed check that held at the end of the reproduction are saved as regressions.
+7. **Report.** One model call groups duplicates. The session record lists confirmed, unverified and dismissed findings, each with the reason. Findings with a typed check that held at the end of the reproduction are saved as regressions. The check must read what the reproducer saw last: the page, or the output of its last command.
 
 Every suspicion ends in one of three lists:
 
@@ -146,7 +146,7 @@ Every suspicion ends in one of three lists:
 | --- | --- | --- |
 | `confirmed` | It happened again in a new browser context, and no test showed it is by design. | Confirmed |
 | `not_reproduced` | The steps were followed and the behaviour did not appear. | Dismissed |
-| `not_a_bug` | The application shows the behaviour is by design, in at least three words that the reproducer quoted from a page it saw and that are not in the claim. | Dismissed |
+| `not_a_bug` | The application shows the behaviour is by design, in at least three words that the reproducer quoted from a page or command output it saw, that it did not type itself and that are not in the claim. | Dismissed |
 | `blocked`, or no answer before the deadline | It could not be tested, or the reproducer answered `unclear`: it saw the behaviour and tested it, but could not tell whether it is wrong. The reason says which. | Unverified |
 
 The notebook is the only shared state. It changes through pure functions in `src/qa/notebook.ts` and is saved after every change, so a server restart continues the session. The model never decides the verdict: `failed` means a confirmed defect or a failed check, `passed` needs passing checks, `blocked` means the target could not be tested, and everything else is `inconclusive`.

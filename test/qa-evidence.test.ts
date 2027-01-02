@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { provenCommandCheck, type SeenCommand } from "../src/qa/command-check.ts";
 import { LoginWatch } from "../src/qa/login-watch.ts";
 import { pageWords, quoteProblem } from "../src/qa/quote.ts";
 
@@ -12,18 +13,53 @@ const claim = "Total is wrong. Archived items are not counted in the total 1";
 
 describe("a quote that shows intent", () => {
   for (const quote of ["Totals are capped at one", "items are not counted here", "不计入总数"]) {
-    test(`accepts "${quote}"`, () => expect(quoteProblem(quote, [page], claim)).toBeNull());
+    test(`accepts "${quote}"`, () => expect(quoteProblem(quote, [page], claim, [])).toBeNull());
   }
 
   for (const [quote, problem] of [
     ["Save", "too short"], ["e12", "too short"], ["...", "too short"],
-    ["untrusted content of the application", "not on any page"],
-    ["hidden path of the app", "not on any page"], ["button Save ref e12", "not on any page"],
+    ["untrusted content of the application", "not in anything"],
+    ["hidden path of the app", "not in anything"], ["button Save ref e12", "not in anything"],
     ["Archived items are not counted", "already in the claim"],
   ] as const) {
     test(`refuses "${quote}"`, () =>
-      expect(quoteProblem(quote, [page], claim)).toContain(problem));
+      expect(quoteProblem(quote, [page], claim, [])).toContain(problem));
   }
+
+  test("refuses words that the tester typed", () => {
+    const typed = ["echo 'Totals are capped at one'"];
+    expect(quoteProblem("totals are capped", [page], claim, typed)).toContain("you typed");
+  });
+});
+
+describe("a check of a command's output", () => {
+  const command = "tool write a hello && cat a";
+  const seen: SeenCommand = { command, service: null, exitCode: 0, stdout: "wrong\n" };
+  const step = (text: string) =>
+    ({ driver: "shell", action: "exec", args: { command: text }, evidence: [] }) as const;
+  const steps = [step("tool init"), step(command)];
+  const expected = "The file holds hello";
+
+  test("names the command and leaves it out of the steps", () => {
+    expect(provenCommandCheck("output_contains", "wrong", expected, seen, steps)).toEqual({
+      oracle: { kind: "shell_stdout_contains", command, text: "wrong" },
+      steps: [step("tool init")],
+    });
+    expect(provenCommandCheck("output_absent", "hello", expected, seen, steps)?.oracle)
+      .toEqual({ kind: "shell_stdout_absent", command, text: "hello" });
+  });
+
+  test("is refused when it proves nothing", () => {
+    const refused = [
+      provenCommandCheck("output_contains", "hello", expected, seen, steps),
+      provenCommandCheck("output_absent", "wrong", expected, seen, steps),
+      provenCommandCheck("output_absent", "banana", expected, seen, steps),
+      provenCommandCheck("output_contains", "wrong", expected, { ...seen, exitCode: 1 }, steps),
+      provenCommandCheck("output_contains", "wrong", expected, seen, [step(command), step("ls")]),
+      provenCommandCheck("output_contains", "wrong", expected, null, steps),
+    ];
+    expect(refused).toEqual(refused.map(() => null));
+  });
 });
 
 describe("evidence that the survey signed in", () => {
