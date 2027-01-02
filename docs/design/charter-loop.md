@@ -61,7 +61,8 @@ survey ──> charters ──> investigators (N in parallel) ──> suspicions
    done in the application to test it, and whether it held. Only the application counts as proof,
    not knowledge of the product. The verdict schema refuses an answer that has no test or that
    contradicts it. `not_a_bug` must also quote the application: at least three words, found in the
-   titles, labels or text of the last 40 page states, and not already in the claim. Refs, roles and
+   titles, labels or text of the last 40 page states or command outputs, not already in the claim, and
+   not typed by the reproducer itself, for example with `echo`. Refs, roles and
    our own wording do not match. This proves the words were there, not that they explain the
    behaviour. If the test settles nothing, the claim is confirmed when it is wrong for a reasonable
    user, and `unclear` when
@@ -102,7 +103,12 @@ can read the code.
 
 `replay check` stays model-free. It replays authored claims and saved regressions from a fresh
 target with typed oracles. A confirmed finding becomes a regression only when the reproducer
-states a typed check that is true at the end of its own steps. Nothing is saved when the job typed
+states a typed check that is true at the end of its own steps, about the last thing it saw. Page
+checks count only when that was a page. `output_contains` and `output_absent` read the stdout of the
+last command, which must exit 0. They are saved as `shell_stdout_contains` or `shell_stdout_absent`,
+and the replay runs that command once, as the check. `output_absent` needs text that the claim
+expected, as any other missing text proves nothing. An earlier command is replayed even when it exited
+non-zero, because it may still have prepared something; one that was refused or timed out is not. Nothing is saved when the job typed
 into a password-like field, or when its steps or check contain a secret typed by any job. Stored regressions that use
 a removed oracle are dropped when the file is read.
 

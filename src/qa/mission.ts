@@ -48,6 +48,7 @@ import {
   type RolePrompt,
   type Verdict,
 } from "./roles.ts";
+import { provenCommandCheck, type ProvenCheck } from "./command-check.ts";
 import { LoginWatch } from "./login-watch.ts";
 import { SecretMask } from "./secrets.ts";
 import { renderPage, sourceTools, Toolbox, type StepEvent } from "./tools.ts";
@@ -364,6 +365,7 @@ export class Mission {
     const toolbox = new Toolbox({
       browser, artifactsDir: options.artifactsDir, jobDir, signal,
       shell: shell === null ? null : () => shell(artifactsDir),
+      services: options.brief.services ?? [],
       source: job.role === "reproducer" ? null : options.brief.source,
       login: job.role === "surveyor" ? new LoginWatch(browser) : null,
       onStep: (step) => this.emitStep(job, step),
@@ -549,17 +551,25 @@ export class Mission {
   private async confirmedOracle(
     browser: BrowserDriver,
     toolbox: Toolbox,
-    oracle: OracleSpec | null,
-  ): Promise<OracleSpec | null> {
-    if (oracle === null || toolbox.typedSecret) return null;
+    check: Verdict["check"],
+    expected: string,
+  ): Promise<ProvenCheck | null> {
+    if (check === null || toolbox.typedSecret) return null;
     if (toolbox.steps.some((step) => step.action === "drag")) return null;
+    const { kind, text } = check;
+    const { lastCommand, steps } = toolbox;
+    if (kind === "output_contains" || kind === "output_absent") {
+      return provenCommandCheck(kind, text, expected, lastCommand, steps);
+    }
+    if (lastCommand !== null) return null;
+    const oracle: OracleSpec = { kind, text };
     const seen = await browser.execute("snapshot", {}, toolbox.steps.length + 1_000);
     assert(oracle.kind.length > 0, "a regression check needs a kind");
     const evaluation = await evaluateOracle(oracle, {
       snapshot: seen.snapshot, detectors: emptyDetectors(),
     });
     assert(evaluation.reason.length > 0, "a check evaluation needs a reason");
-    return evaluation.passed ? oracle : null;
+    return evaluation.passed ? { oracle, steps } : null;
   }
 
   private judge(suspicion: Suspicion, reproduction: Reproduction): void {
@@ -593,18 +603,18 @@ export class Mission {
                   "answer unclear if it does not settle whether this is by design." };
               }
               const reason = verdictReason(verdict);
-              const oracle = outcome === "confirmed" && !signedIn
-                ? await this.confirmedOracle(browser, toolbox, check)
+              const proven = outcome === "confirmed" && !signedIn
+                ? await this.confirmedOracle(browser, toolbox, check, claim.expected)
                 : null;
               const evidence = toolbox.screenshots.slice(-3);
               const { pathname, search, hash } = new URL(browser.targetUrl);
-              const scenario: ScenarioStep[] = oracle === null ? [] : [{
+              const scenario: ScenarioStep[] = proven === null ? [] : [{
                 driver: "browser", action: "navigate",
                 args: { url: `${pathname}${search}${hash}` }, evidence: [],
-              }, ...toolbox.steps];
+              }, ...proven.steps];
               this.judge(claim, {
                 outcome: outcome === "unclear" ? "blocked" : outcome,
-                reason, steps, evidence, scenario, oracle,
+                reason, steps, evidence, scenario, oracle: proven?.oracle ?? null,
               });
               return { text: "Verdict saved.", end: true };
             },
