@@ -3,12 +3,13 @@ import { createInterface } from "node:readline/promises";
 import { CliError } from "./errors.ts";
 import { assert } from "./manifest.ts";
 import { ArmPolicyError, parseDiscoveryArms } from "./core/arms.ts";
+import { TOKENS_MAX } from "./server/session-request.ts";
 import {
   PARALLEL_MAX,
+  PARALLEL_MIN,
   TIME_BUDGET_MAX_MS,
   TIME_BUDGET_MIN_MS,
-  TOKENS_MAX,
-} from "./server/session-request.ts";
+} from "./session-limits.ts";
 
 export { CliError } from "./errors.ts";
 
@@ -479,7 +480,7 @@ function runBody(args: readonly string[]): Record<string, unknown> {
   return {
     targetUrl: url ?? undefined,
     instruction,
-    parallel: integer("--parallel", 1, PARALLEL_MAX),
+    parallel: integer("--parallel", PARALLEL_MIN, PARALLEL_MAX),
     recording: hasFlag(args, "--fast") ? "fast" : "full",
     timeBudgetMs: integer("--time-budget-ms", TIME_BUDGET_MIN_MS, TIME_BUDGET_MAX_MS),
     maxTokens: integer("--max-tokens", 1_000, TOKENS_MAX),

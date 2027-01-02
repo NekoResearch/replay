@@ -832,29 +832,26 @@ export class ModelCatalog {
     const load = this.load()
       .then((snapshot) => {
         assert(snapshot.models.every((model) => model.id.includes("/")), "model id format");
-        this.snapshotCache = snapshot;
-        this.cacheAt = Date.now();
-        this.loading = null;
+        if (this.loading === load) {
+          this.snapshotCache = snapshot;
+          this.cacheAt = Date.now();
+          this.loading = null;
+        }
         return snapshot;
       })
       .catch((error: unknown) => {
-        this.loading = null;
+        if (this.loading === load) this.loading = null;
         throw error;
       });
     this.loading = load;
     return load;
   }
 
-  async invalidate(): Promise<CatalogSnapshot> {
+  invalidate(): void {
     this.snapshotCache = null;
     this.cacheAt = 0;
     this.loading = null;
-    const snapshot = await this.snapshot(true);
-    assert(snapshot.providers.length === PROVIDER_DEFINITIONS.length, "provider count");
-    assert(
-      snapshot.models.length <= PROVIDER_DEFINITIONS.length * MAX_MODELS_PER_PROVIDER,
-      "model bound",
-    );
-    return snapshot;
+    assert(this.snapshotCache === null, "a changed key must drop the old snapshot");
+    assert(this.loading === null, "a changed key must drop the load in flight");
   }
 }

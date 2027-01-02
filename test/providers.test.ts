@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateText } from "ai";
 import { createLanguageModel, ModelCatalog, pricingForModel } from "../src/server/providers.ts";
-import { PROVIDER_IDS, updateProviderKey } from "../src/server/settings.ts";
+import { createHandler } from "../src/server/server.ts";
+import { PROVIDER_IDS, providerKeySource, updateProviderKey } from "../src/server/settings.ts";
+import { SessionStore } from "../src/server/store.ts";
+import { TargetStore } from "../src/server/targets.ts";
 import { isFatalProviderError, rateLimitDelayMs } from "../src/qa/turn-loop.ts";
 import { findReportedCost } from "../src/qa/usage.ts";
 
@@ -14,6 +17,7 @@ const realEnv = { ...process.env };
 const requests: { url: string; key: string | null; body: string }[] = [];
 let windowSpent = false;
 let gatewayDown = false;
+let modelsHeld: Promise<void> | null = null;
 
 const price = { input: "0.0000003", output: "0.0000012", input_cache_read: "0.000000007" };
 const models = [
@@ -50,7 +54,9 @@ beforeAll(() => {
     const url = input instanceof Request ? input.url : String(input);
     const key = new Headers(init?.headers).get("authorization");
     requests.push({ url, key, body: String(init?.body ?? "") });
-    return reply(url);
+    const answer = reply(url);
+    if (modelsHeld !== null) await modelsHeld;
+    return answer;
   };
   globalThis.fetch = Object.assign(fake, { preconnect: realFetch.preconnect });
   updateProviderKey("vercel", "test-key-vercel");
@@ -60,6 +66,55 @@ afterAll(() => {
   globalThis.fetch = realFetch;
   process.env = realEnv;
   rmSync(root, { recursive: true, force: true });
+});
+
+async function askProviders(
+  action: "connect" | "disconnect", body: Record<string, string>,
+): Promise<{ status: number; error: string | null; configured: string[] }> {
+  const handler = createHandler({
+    targets: new TargetStore(join(root, "targets.json")),
+    store: new SessionStore(join(root, "sessions")),
+  });
+  const response = await handler(new Request(`http://127.0.0.1:4174/api/providers/${action}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+  const { settings } = await response.json() as {
+    settings?: { error: string | null; providers: { id: string; configured: boolean }[] };
+  };
+  const configured = (settings?.providers ?? []).filter((provider) => provider.configured);
+  return {
+    status: response.status,
+    error: settings?.error ?? null,
+    configured: configured.map((provider) => provider.id),
+  };
+}
+
+test("adding and removing a provider key succeeds when no gateway is set", async () => {
+  expect(process.env["REPLAY_GATEWAY_URL"]).toBeUndefined();
+  const added = await askProviders("connect", { providerId: "zai", apiKey: "test-key-zai" });
+  expect(added).toEqual({ status: 200, error: null, configured: ["zai", "vercel"] });
+  const removed = await askProviders("disconnect", { providerId: "zai" });
+  expect(removed).toEqual({ status: 200, error: null, configured: ["vercel"] });
+  const refused = await askProviders("connect", { providerId: "zai", apiKey: "short" });
+  expect(refused.status).toBe(400);
+  expect(providerKeySource("zai")).toBe("missing");
+});
+
+test("a model list that was loading when a key changed does not come back", async () => {
+  const held = Promise.withResolvers<void>();
+  const catalog = new ModelCatalog();
+  modelsHeld = held.promise;
+  const older = catalog.snapshot();
+  modelsHeld = null;
+  updateProviderKey("zai", "test-key-zai");
+  catalog.invalidate();
+  const isReady = (snapshot: Awaited<typeof older>): boolean =>
+    snapshot.providers.some((provider) => provider.id === "zai" && provider.configured);
+  expect(isReady(await catalog.snapshot())).toBe(true);
+  held.resolve();
+  expect(isReady(await older)).toBe(false);
+  expect(isReady(await catalog.snapshot())).toBe(true);
+  expect((await askProviders("disconnect", { providerId: "zai" })).status).toBe(200);
 });
 
 test("Vercel lists tool-capable chat models with their cached price", async () => {
@@ -113,6 +168,13 @@ test("a gateway that does not answer is reported, not hidden behind example mode
   process.env["REPLAY_GATEWAY_URL"] = "http://gateway.test/v1";
   gatewayDown = true;
   await expect(new ModelCatalog().snapshot(true)).rejects.toThrow("Replay gateway");
+  const added = await askProviders("connect", { providerId: "zai", apiKey: "test-key-zai" });
+  expect(added.status).toBe(200);
+  expect(added.error).toContain("Replay gateway");
+  expect(providerKeySource("zai")).toBe("settings");
+  const removed = await askProviders("disconnect", { providerId: "zai" });
+  expect(removed.status).toBe(200);
+  expect(providerKeySource("zai")).toBe("missing");
   gatewayDown = false;
   expect((await new ModelCatalog().snapshot(true)).error).toBeNull();
 });

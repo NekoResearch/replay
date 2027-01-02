@@ -2,6 +2,14 @@ import { z } from "zod";
 import { assert } from "../manifest.ts";
 import { carriedNotesSchema, type CarriedNotes } from "../qa/carry.ts";
 import {
+  PARALLEL_DEFAULT,
+  PARALLEL_MAX,
+  PARALLEL_MIN,
+  TIME_BUDGET_DEFAULT_MS,
+  TIME_BUDGET_MAX_MS,
+  TIME_BUDGET_MIN_MS,
+} from "../session-limits.ts";
+import {
   parseVerificationRequest,
   VerificationRequestError,
   type ParsedVerificationRequest,
@@ -16,11 +24,6 @@ export class SessionInputError extends Error {
   }
 }
 
-export const TIME_BUDGET_MIN_MS = 2 * 60_000;
-export const TIME_BUDGET_MAX_MS = 4 * 60 * 60_000;
-export const PARALLEL_MAX = 8;
-const TIME_BUDGET_DEFAULT_MS = 30 * 60_000;
-const PARALLEL_DEFAULT = 4;
 export const TOKENS_MAX = 200_000_000;
 const TOKENS_DEFAULT = 100_000_000;
 const COST_USD_DEFAULT = 250;
@@ -41,7 +44,7 @@ const requestSchema = z.object({
   timeBudgetMs: z.number().int().min(TIME_BUDGET_MIN_MS).max(TIME_BUDGET_MAX_MS).nullish(),
   maxTokens: z.number().int().min(1_000).max(TOKENS_MAX).nullish(),
   maxCostUsd: z.number().positive().max(1_000).nullish(),
-  parallel: z.number().int().min(1).max(PARALLEL_MAX).nullish(),
+  parallel: z.number().int().min(PARALLEL_MIN).max(PARALLEL_MAX).nullish(),
   targetRoot: optionalText(500),
   targetInstance: optionalText(32).refine(
     (value) => value === null || /^[a-z0-9][a-z0-9-]*$/.test(value),

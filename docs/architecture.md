@@ -107,11 +107,13 @@ The server owns four stores:
 
 ### Model catalog and providers
 
-`src/server/providers.ts` defines the supported providers: OpenAI, Anthropic, Google, OpenCode, OpenRouter, Vercel AI Gateway and Z.AI. Each provider has a default model and a short static fallback list. When a provider key exists, the server fetches the live model list, with a bounded response size and timeout, and caches the result for five minutes. A provider key can come from the settings file or from an environment variable. Settings take precedence.
+`src/server/providers.ts` defines the supported providers: OpenAI, Anthropic, Google, OpenCode, OpenRouter, Vercel AI Gateway and Z.AI. Each provider has a default model and a short static fallback list. When a provider key exists, the server fetches the live model list, with a bounded response size and timeout, and caches the result for five minutes. A provider key can come from the settings file or from an environment variable. Settings take precedence. Saving or removing a key drops the cached catalog. If the next load fails, the key change still succeeds and the response carries the load error.
 
 Models use the string form `provider/model`, with an optional `#variant` suffix. The catalog resolves the selected model to a provider and constructs a Vercel AI SDK `LanguageModel` in the same process. Web runs do not require OpenCode or another external agent runtime. The HTTP API and the `replay` CLI are the integration surface for external coding agents.
 
 ### A session run
+
+The limits and defaults for time and parallel testers live in `src/session-limits.ts`, which the web form, the CLI and the server share.
 
 A session runs the charter loop. The design, its evidence and its limits are in [design/charter-loop.md](design/charter-loop.md).
 
