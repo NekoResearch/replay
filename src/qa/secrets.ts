@@ -3,6 +3,7 @@ import type { Notebook } from "./notebook.ts";
 
 const SECRETS_MAX = 1_000;
 const SUBSTRING_CHARS_MIN = 4;
+const UNCUT = /^[\w.-]+$/;
 const COMMON_WORDS: ReadonlySet<string> = new Set([
   "admin", "demo", "guest", "login", "pass", "password", "root", "secret", "test", "user",
 ]);
@@ -55,9 +56,12 @@ export class SecretMask {
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
   }
 
-  hide(text: string): string {
+  hide(text: string, isCutOnly = false): string {
     assert(this.patterns.size <= SECRETS_MAX, "remembered secrets must stay bounded");
-    return [...this.patterns].toSorted(([left], [right]) => right.length - left.length)
+    assert(!UNCUT.global, "a secret test keeps no state");
+    return [...this.patterns]
+      .filter(([secret]) => !isCutOnly || !UNCUT.test(secret))
+      .toSorted(([left], [right]) => right.length - left.length)
       .reduce((shown, [, pattern]) => shown.replace(pattern, "***"), text);
   }
 

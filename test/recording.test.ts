@@ -8,7 +8,7 @@ import { Recorder } from "../src/qa/recording.ts";
 import { reproduceClaim } from "../src/qa/reproduce.ts";
 import { closeSharedBrowsers, keepPrivate } from "../src/server/browser.ts";
 import { SecretMask } from "../src/qa/secrets.ts";
-import { withoutSecretFields } from "../src/server/secret-fields.ts";
+import { withoutSecretFields, withoutSecrets } from "../src/server/secret-fields.ts";
 import { refOf, scriptedModel, type Script } from "./support/scripted-model.ts";
 
 const MODEL = "opencode/deepseek-v4.1-flash";
@@ -172,21 +172,59 @@ test("keys of well-known services are hidden without a name", () => {
 test("ordinary text that only sounds secret stays readable", () => {
   for (const text of ["Basic information here", "sk-button-primary-large-rounded",
     '{"errors":{"password":["is too short","needs a number too"]}}',
-    '{"missing":["password","email"]}', '{"session":{"page":2,"user":"ann"}}',
-    '{"tokenCount":12,"secretary":"Ann"}', "The secretary: Ann"]) {
+    '{"missing":["password","email"]}', '{"tokenCount":12,"secretary":"Ann"}',
+    "The secretary: Ann", "{page: 2, token: undefined}"]) {
     expect(withoutSecretFields(text)).toBe(text);
   }
-  expect(withoutSecretFields('{"session":{"token":"abc"},"password":["abc"]}'))
-    .toBe('{"session":{"token":"***"},"password":"***"}');
+});
+
+test("a secret with a plain name inside a secret object stays hidden", () => {
+  for (const [text, shown] of [
+    ['{"session":{"id":"k3jq9vx2m8ab7c","userId":"u1"}}', '{"session":"***"}'],
+    ['{"otp":{"code":"493817"}}', '{"otp":"***"}'],
+    ['{"auth":{"key":"Zq8kLmWp3xTn"}}', '{"auth":"***"}'],
+    ['{"password":["correct horse battery staple"]}', '{"password":"***"}'],
+    ['{"recoveryTokens":["apple pear plum grape"]}', '{"recoveryTokens":"***"}'],
+    ['{"secretArn":"abc"}', '{"secretArn":"***"}'],
+    ['[["user","b"],["password","x"],["remember",true]]',
+      '[["user","b"],["password","***"],["remember",true]]'],
+    ['{"args":["--password","x"]}', '{"args":["--password","***"]}'],
+    ["sent Bearer my-static-token", "sent Bearer ***"],
+    ["{token: abcdef, page: 2}", "{token: ***, page: 2}"],
+    ["{pin: 1234}", "{pin: ***}"],
+    ["DB_PASS=abc", "DB_PASS=***"],
+    ["user%5Bpin%5D=1234&page=2", "user%5Bpin%5D=***&page=2"],
+  ] as const) expect(withoutSecretFields(text)).toBe(shown);
 });
 
 test("a known password is hidden whole in a form that is sent", async () => {
   const typed = "abc'defghijk";
   const mask = new SecretMask([typed]);
   const body = `user=a&note=${encodeURIComponent(typed)}&password=${encodeURIComponent(typed)}`;
-  const shown = withoutSecretFields(mask.hide(body));
-  expect(shown).not.toContain("defghijk");
-  expect(withoutSecretFields(body.replace(/&note=[^&]*/, ""))).toBe("user=a&password=***");
+  expect(withoutSecrets(body, (text, isCutOnly) => mask.hide(text, isCutOnly)))
+    .toBe("user=a&note=***&password=***");
+  expect(withoutSecrets(`tried password=${typed} twice`, (text, isCutOnly) =>
+    mask.hide(text, isCutOnly))).toBe("tried password=*** twice");
+});
+
+test("a typed password that is also a field name does not uncover other secrets", () => {
+  const shownWith = (typed: string, text: string): string => {
+    const mask = new SecretMask([typed]);
+    return withoutSecrets(text, (part, isCutOnly) => mask.hide(part, isCutOnly));
+  };
+  for (const [typed, text] of [
+    ["password", '{"users":[{"name":"bob","password":"OTHER"},{"password_hash":"OTHER"}]}'],
+    ["password", "username=admin&password=password&new_password=OTHER"],
+    ["password", '{"fields":[{"name":"password","value":"OTHER"}]}'],
+    ["password", '<input name="password" value="OTHER">'],
+    ["password", "<password>OTHER</password>"],
+    ["password", "login failed, password: OTHER1234"],
+    ["secret", '{"client_secret":"OTHER","secret":"OTHER"}'],
+    ["token", "GET /?access_token=OTHER&token=OTHER"],
+    ["1234", '{"id":12345,"fields":[{"name":"token","value":"OTHER"}]}'],
+  ] as const) expect([text, shownWith(typed, text)]).toEqual([text,
+    expect.not.stringContaining("OTHER")]);
+  expect(shownWith("hunter22", '{"note":"my hunter22","n":1}')).toBe('{"note":"my ***","n":1}');
 });
 
 test("a file that cannot be made private does not stop the browser from closing", () => {

@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assert, isRecord } from "../manifest.ts";
 import type { Timeline } from "../server/browser-timeline.ts";
-import { withoutSecretFields } from "../server/secret-fields.ts";
+import { type Hide, withoutSecrets } from "../server/secret-fields.ts";
 
 export interface RecordedStep {
   readonly atMs: number;
@@ -54,14 +54,14 @@ export class Recorder {
     });
   }
 
-  save(hide: (text: string) => string): Recording | null {
+  save(hide: Hide): Recording | null {
     if (this.files === null) return null;
     const { video, trace, timeline } = this.files;
     const read: unknown = JSON.parse(readFileSync(join(this.artifactsDir, timeline), "utf8"));
     assert(isRecord(read), "a timeline is an object");
     const { startedAtMs, endedAtMs, network, console } = read as unknown as Timeline;
     const from = (atMs: number): number => Math.max(0, atMs - startedAtMs);
-    const clean = (text: string): string => withoutSecretFields(hide(text));
+    const clean = (text: string): string => withoutSecrets(text, hide);
     const document = {
       version: 1, startedAtMs, durationMs: from(endedAtMs),
       steps: this.steps.map((step) => ({

@@ -37,6 +37,7 @@ import { acquireBrowser } from "./browser-pool.ts";
 import { unchangedForMs, watchPages } from "./browser-render.ts";
 import { BrowserSignals, type BrowserLogEntry } from "./browser-signals.ts";
 import { BrowserTimeline } from "./browser-timeline.ts";
+import type { Hide } from "./secret-fields.ts";
 import { watchSharedWorkers } from "./browser-workers.ts";
 import { chromiumStatus } from "./chromium.ts";
 
@@ -57,7 +58,7 @@ export interface BrowserOptions {
   readonly signal?: AbortSignal;
   readonly onLog?: (entry: BrowserLogEntry) => void;
   readonly onSecret?: (secret: string) => void;
-  readonly hide?: (text: string) => string;
+  readonly hide?: Hide;
 }
 
 type SettleEnd = "settled" | "changing" | "loading";
@@ -222,7 +223,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });
-      const hide = this.options.hide ?? ((text: string): string => text);
+      const hide: Hide = this.options.hide ?? ((text) => text);
       if (this.options.keepsTimeline === true) {
         this.timeline = new BrowserTimeline(this.context, Date.now(), hide);
       }

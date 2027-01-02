@@ -1,7 +1,7 @@
 import { renameSync, writeFileSync } from "node:fs";
 import type { BrowserContext, ConsoleMessage, Page, Request } from "playwright-core";
 import { assert } from "../manifest.ts";
-import { withoutSecretFields } from "./secret-fields.ts";
+import { type Hide, withoutSecrets } from "./secret-fields.ts";
 
 export interface NetworkEntry {
   readonly atMs: number;
@@ -55,7 +55,7 @@ export class BrowserTimeline {
   constructor(
     context: BrowserContext,
     private readonly startedAtMs: number,
-    private readonly hide: (text: string) => string,
+    private readonly hide: Hide,
   ) {
     assert(startedAtMs > 0, "a timeline needs a start");
     assert(typeof hide === "function", "a timeline hides secrets");
@@ -150,14 +150,14 @@ export class BrowserTimeline {
   private shorten(body: string | null): string | null {
     assert(BODY_CHARS_READ >= BODY_CHARS_MAX, "enough of a body is read to show");
     if (body === null || body.length > BODY_BYTES_MAX) return null;
-    const shown = withoutSecretFields(this.hide(body)).slice(0, BODY_CHARS_READ);
+    const shown = withoutSecrets(body, this.hide).slice(0, BODY_CHARS_READ);
     assert(shown.length <= BODY_CHARS_READ, "a body in memory must stay bounded");
     return shown;
   }
 
   private clean(text: string, charsMax: number): string {
     assert(charsMax > 0, "kept text needs a limit");
-    const shown = withoutSecretFields(this.hide(text)).slice(0, charsMax);
+    const shown = withoutSecrets(text, this.hide).slice(0, charsMax);
     assert(shown.length <= charsMax, "kept text must stay bounded");
     return shown;
   }
