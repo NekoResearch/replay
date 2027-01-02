@@ -3,10 +3,13 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Browser } from "playwright-core";
 import type { BrowserSnapshot } from "../src/core/browser-snapshot.ts";
 import { EgressProxy, isLocalHost } from "../src/server/browser-egress.ts";
 import { BrowserSignals } from "../src/server/browser-signals.ts";
 import { describeRef } from "../src/server/browser-elements.ts";
+import { acquireBrowser } from "../src/server/browser-pool.ts";
+import { watchSharedWorkers } from "../src/server/browser-workers.ts";
 import { BrowserDriver, closeSharedBrowsers } from "../src/server/browser.ts";
 import { BrowserLostError } from "../src/verifier/contracts.ts";
 
@@ -38,6 +41,48 @@ const PAGES: Readonly<Record<string, string>> = {
   "/flash-tab": `<button onclick="for (let n = 0; n < 8; n += 1) window.open('/twins').close()">
     Flash</button>`,
   "/slow": "<h1>Slow page</h1><a href=https://example.invalid/ target=_blank>Outside</a>",
+  "/live": `<button onclick="fetch('/reply').then(()=>{out.textContent='saved'})">Save</button>
+    <button onclick="fetch('/hang')">Stall</button><p id="out"></p>
+    <script>const out=document.getElementById("out");
+    fetch(location.search.slice(1)).catch(()=>undefined)</script>`,
+  "/autosave": `<input aria-label=Name oninput="setTimeout(()=>fetch('/save')
+    .then(()=>{out.textContent='autosaved'}),200)"><button>Other</button><p id="out"></p>
+    <script>const out=document.getElementById("out")</script>`,
+  "/loading": `<button>Other</button><p id="out">loading</p><script>fetch('/wait7')
+    .then(()=>{document.getElementById("out").textContent='loaded'})</script>`,
+  "/chat": `<button onclick="ask('/answer')">Ask</button>
+    <button onclick="ask('/stream')">Endless</button><p id="out"></p>
+    <script>const out=document.getElementById("out");
+    async function ask(path){out.textContent='thinking ';const reply=await fetch(path);
+    const reader=reply.body.getReader();for(;;){const part=await reader.read();
+    if(part.done)break;out.append(new TextDecoder().decode(part.value))}}</script>`,
+  "/stream-script": `<h1>Ready</h1><script src="/stream"></script>`,
+  "/frames": `<button onclick="const inner=document.createElement('iframe');
+    inner.src='/second';inner.onload=()=>fetch('/stream');
+    document.body.append(inner)">Embed</button>`,
+  "/popup": `<button onclick="window.tab=window.open('/live?/hang')">Open</button>
+    <button onclick="window.tab.close()">Nothing</button>`,
+  "/polls": `<h1>Polls</h1><script>const poll=()=>fetch('/quick').then(()=>setTimeout(poll,50));
+    poll()</script>`,
+  "/bad-host": `<h1>Ready</h1><button onclick="location='http://xn--a/p'">Leave</button>
+    <script>fetch("http://xn--a/p").catch(()=>0)</script>`,
+  "/hung-script": `<h1>Ready</h1><script async src="/hang"></script>`,
+  "/patched": `<h1>Patched</h1><script>window.setTimeout=()=>0;performance.now=()=>1;
+    Object.defineProperty(globalThis,Symbol.for("replay.unchangedForMs"),{value:1});</script>`,
+  "/natives": `<p id="out"></p><script>out.textContent=[
+    SharedWorker.prototype.constructor===SharedWorker,
+    Object.getOwnPropertyNames(globalThis).some((name)=>/replay/i.test(name))].join()</script>`,
+  "/shared": `<h1>Shared</h1><script>new SharedWorker("/worker.js#main")</script>`,
+  "/draws": `<button onclick="draw(0)">Draw</button>
+    <button onclick="const code=document.createElement('script');code.src='/late.js';
+    document.head.append(code)">Load</button>
+    <button onclick="import('/late.js')">Import</button>
+    <button onclick="setTimeout(()=>{const end=performance.now()+900;
+    while(performance.now()<end);
+    setTimeout(()=>{out.textContent='computed'},150)},100)">Busy</button>
+    <button onclick="setInterval(()=>{out.textContent=String(performance.now())},40)">Tick</button>
+    <p id="out"></p><script>const out=document.getElementById("out");
+    function draw(row){out.append("row"+row+" ");if(row<5)setTimeout(draw,200,row+1)}</script>`,
   "/pin": "<input type=password aria-label=Pin><input aria-label=Name>",
   "/drag": `<div id="a" draggable="true" role="button" aria-label="Card">Card</div>
     <div role="region" aria-label="Done" style="height:80px;border:1px solid"
@@ -68,6 +113,36 @@ beforeAll(() => {
     fetch: async (request) => {
       const path = new URL(request.url).pathname;
       if (path === "/slow") await Bun.sleep(900);
+      if (path === "/reply") return Bun.sleep(700).then(() => new Response("ok"));
+      if (path === "/worker.js") {
+        return new Response("1", { headers: { "content-type": "text/javascript" } });
+      }
+      if (path === "/late.js") {
+        await Bun.sleep(700);
+        return new Response("document.getElementById(\"out\").textContent='code ran'", {
+          headers: { "content-type": "text/javascript" },
+        });
+      }
+      if (path === "/hang") return Bun.sleep(9_000).then(() => new Response("late"));
+      if (path === "/quick") return Bun.sleep(150).then(() => new Response("ok"));
+      if (path === "/save") return Bun.sleep(1_500).then(() => new Response("ok"));
+      if (path === "/wait7") return Bun.sleep(7_000).then(() => new Response("ok"));
+      if (path === "/answer") {
+        return new Response(new ReadableStream({
+          start: async (stream) => {
+            for (const word of ["one ", "two ", "three"]) {
+              await Bun.sleep(900);
+              stream.enqueue(new TextEncoder().encode(word));
+            }
+            stream.close();
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (path === "/stream") {
+        return new Response(new ReadableStream({
+          start: (stream) => stream.enqueue(new TextEncoder().encode(": open\n\n")),
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
       if (path === "/echo" && server.upgrade(request, { data: undefined })) return undefined;
       if (path === "/export.csv") {
         return new Response("a,b", {
@@ -337,6 +412,209 @@ describe("recorded steps", () => {
     });
     expect(describeRef(tree, "e9")).toBeNull();
   });
+});
+
+describe("waiting for a page to settle", () => {
+  test("an action waits for its own request, not for the live stream of the page", () =>
+    withBrowser("/live?/stream", async (browser, first) => {
+      const saved = await browser.execute("click", { ref: refOf(first, "Save") }, 1);
+      expect(saved.snapshot?.text).toContain("saved");
+      expect(saved.durationMs).toBeGreaterThanOrEqual(700);
+      expect(saved.durationMs).toBeLessThan(4_000);
+      expect(saved.signals).toEqual([]);
+    }), 20_000);
+
+  test("opening a page with a live stream does not wait for the stream", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/live?/stream" }, 1);
+      expect(opened.durationMs).toBeLessThan(4_000);
+      expect(opened.signals).toEqual([]);
+    }), 20_000);
+
+  test("an action waits for a save that the action before it caused", () =>
+    withBrowser("/autosave", async (browser, first) => {
+      const typed = await browser.execute("type", { ref: refOf(first, "Name"), text: "a" }, 1);
+      await Bun.sleep(300);
+      const next = await browser.execute("click", { ref: refOf(typed.snapshot, "Other") }, 2);
+      expect(next.snapshot?.text).toContain("autosaved");
+    }), 20_000);
+
+  test("an action waits for page data that is still loading, and hears of it once", () =>
+    withBrowser("/loading", async (browser, first) => {
+      expect(first.text).toContain("loading");
+      const next = await browser.execute("click", { ref: refOf(first, "Other") }, 1);
+      expect(next.snapshot?.text).toContain("loaded");
+      expect(next.signals).toHaveLength(1);
+    }), 20_000);
+
+  test("an answer that streams in is read to its end", () =>
+    withBrowser("/chat", async (browser, first) => {
+      const asked = await browser.execute("click", { ref: refOf(first, "Ask") }, 1);
+      expect(asked.snapshot?.text).toContain("thinking one two three");
+      expect(asked.signals).toEqual([]);
+    }), 20_000);
+
+  test("an answer that is still streaming is announced, not called stuck", () =>
+    withBrowser("/chat", async (browser, first) => {
+      const asked = await browser.execute("click", { ref: refOf(first, "Endless") }, 1);
+      expect(asked.signals.join()).toContain("still streaming");
+      expect(browser.detectors().stuckLoading).toEqual([]);
+    }), 20_000);
+
+  test("a script that never loads holds a page briefly and is not called stuck", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/hung-script" }, 1);
+      expect(opened.snapshot?.text).toContain("Ready");
+      expect(opened.durationMs).toBeLessThan(4_000);
+      expect(browser.detectors().stuckLoading).toEqual([]);
+    }), 20_000);
+
+  test("a script that answers as an event stream does not break the driver", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/stream-script" }, 1);
+      expect(opened.snapshot?.text).toContain("Ready");
+      expect(browser.detectors().stuckLoading).toEqual([]);
+    }), 30_000);
+
+  test("a request to an address that cannot be parsed does not break the driver", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/bad-host" }, 1);
+      expect(opened.snapshot?.text).toContain("Ready");
+      expect(opened.signals.join()).toContain("request failed: GET http://xn--a/p");
+      expect(browser.detectors().requestFailures).toEqual([]);
+      const left = await browser.execute("click", { ref: refOf(opened.snapshot, "Leave") }, 2);
+      expect(left.durationMs).toBeLessThan(4_000);
+      expect(left.signals.join()).toContain("was blocked: xn--a");
+      const back = await browser.execute("back", {}, 3);
+      expect(back.snapshot?.text).toContain("Ready");
+    }), 20_000);
+
+  test("a frame that loads does not turn an answer into a live stream", () =>
+    withBrowser("/frames", async (browser, first) => {
+      const embedded = await browser.execute("click", { ref: refOf(first, "Embed") }, 1);
+      expect(embedded.signals.join()).toContain("still streaming");
+    }), 20_000);
+
+  test("a page that polls is not called stuck, and is announced once", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/polls" }, 1);
+      const next = await browser.execute("snapshot", {}, 2);
+      expect(opened.signals.join()).toContain("still loading data");
+      expect(next.signals).toEqual([]);
+      expect(browser.detectors().stuckLoading).toEqual([]);
+    }), 30_000);
+
+  test("a closed tab takes its requests with it", () =>
+    withBrowser("/popup", async (browser, first) => {
+      await browser.execute("click", { ref: refOf(first, "Open") }, 1);
+      expect(browser.signals.requests.size).toBeGreaterThan(0);
+      await browser.page().close();
+      expect(browser.signals.requests.size).toBe(0);
+    }), 20_000);
+
+  test("a page that replaces its clock and timers cannot slow an action down", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/patched" }, 1);
+      expect(opened.durationMs).toBeLessThan(4_000);
+      expect(browser.detectors().stuckLoading).toEqual([]);
+    }), 20_000);
+
+  test("a page sees its own unmodified globals", () =>
+    withBrowser("/natives", async (_, first) => expect(first.text).toBe("true,false")), 20_000);
+
+  for (const [button, text] of [
+    ["Draw", "row5"], ["Load", "code ran"], ["Import", "code ran"], ["Busy", "computed"],
+  ] as const) {
+    test(`an action waits until the page has finished: ${button}`, () =>
+      withBrowser("/draws", async (browser, first) => {
+        const done = await browser.execute("click", { ref: refOf(first, button) }, 1);
+        expect(done.snapshot?.text).toContain(text);
+        expect(done.signals).toEqual([]);
+      }), 20_000);
+  }
+
+  test("a shared worker does not hold up a page", () =>
+    withBrowser("/draws", async (browser) => {
+      const opened = await browser.execute("navigate", { url: "/shared" }, 1);
+      expect(opened.snapshot?.text).toContain("Shared");
+      expect(opened.durationMs).toBeLessThan(1_900);
+      expect(opened.signals).toEqual([]);
+    }), 20_000);
+
+  test("a page that never stops changing does not hold an action for long", () =>
+    withBrowser("/draws", async (browser, first) => {
+      const ticking = await browser.execute("click", { ref: refOf(first, "Tick") }, 1);
+      expect(ticking.durationMs).toBeLessThan(4_000);
+      expect(ticking.signals.join()).toContain("still changing");
+      const next = await browser.execute("snapshot", {}, 2);
+      expect(next.signals).toEqual([]);
+    }), 20_000);
+
+  test("a request the action left hanging is still reported", () =>
+    withBrowser("/live?/stream", async (browser, first) => {
+      const stalled = await browser.execute("click", { ref: refOf(first, "Stall") }, 1);
+      expect(stalled.signals.join()).toContain("requests were still running");
+      const next = await browser.execute("snapshot", {}, 2);
+      expect(next.signals).toEqual([]);
+    }), 20_000);
+});
+
+describe("watching shared workers", () => {
+  const watched = (failing: string | null) => {
+    const calls: string[] = [];
+    const step = async (name: string) => {
+      calls.push(name);
+      if (name === failing) throw new Error(`${name} failed`);
+    };
+    const session = { on: () => undefined, send: () => step("send"), detach: () => step("detach") };
+    const browser = {
+      isConnected: () => true, browserType: () => ({ name: () => "chromium" }),
+      newBrowserCDPSession: async () => { await step("open"); return session; },
+    } as unknown as Browser;
+    return { calls, browser };
+  };
+
+  for (const [failing, expected] of [
+    [null, ["open", "send", "detach"]], ["open", ["open"]], ["send", ["open", "send", "detach"]],
+  ] as const) {
+    test(`a watch always ends cleanly, failing at ${failing}`, async () => {
+      const { calls, browser } = watched(failing);
+      const stop = await watchSharedWorkers(browser, () => undefined);
+      await stop();
+      expect(calls).toEqual([...expected]);
+    });
+  }
+
+  for (const when of ["during the launch", "after the launch"]) {
+    test(`the browser session is closed by a driver stopped ${when}`, async () => {
+      const shared = await acquireBrowser("chromium");
+      const open = shared.newBrowserCDPSession.bind(shared);
+      const controller = new AbortController();
+      let detached = 0;
+      shared.newBrowserCDPSession = async () => {
+        const session = await open();
+        const detach = session.detach.bind(session);
+        session.detach = async () => { detached += 1; await detach(); };
+        if (when === "during the launch") {
+          controller.abort();
+          await Bun.sleep(200);
+        }
+        return session;
+      };
+      try {
+        const browser = new BrowserDriver({
+          targetUrl: `http://127.0.0.1:${server.port}/twins`, recording: "fast",
+          artifactsDir: mkdtempSync(join(root, "watch-")), signal: controller.signal,
+        });
+        await browser.launch().catch(() => undefined);
+        await browser.close();
+        await Bun.sleep(300);
+        expect(detached).toBe(1);
+      } finally {
+        shared.newBrowserCDPSession = open;
+      }
+    }, 20_000);
+  }
 });
 
 describe("signals and recording", () => {

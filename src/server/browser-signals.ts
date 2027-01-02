@@ -1,6 +1,7 @@
 import type { Page, Request, Response } from "playwright-core";
 import { assert } from "../manifest.ts";
 import type { BrowserDetectors } from "../verifier/oracle.ts";
+import { OpenRequests } from "./browser-requests.ts";
 
 export type BrowserLogChannel =
   | "console" | "network" | "pageerror" | "blocked" | "fault" | "dialog";
@@ -23,15 +24,33 @@ const FRESH_NOTES_MAX = 4;
 const LOGS_MAX = 2_000;
 const DETAIL_CHARS_MAX = 400;
 const DATA_REQUEST_TYPES: ReadonlySet<string> = new Set(["fetch", "xhr", "document"]);
+const WORKERS_MAX = 50;
+const STREAM_TYPE = "text/event-stream";
 const RESOURCE_ERROR_PATTERN = /^Failed to load resource: /;
+
+export function isFrom(url: string, origin: string): boolean {
+  assert(origin.startsWith("http"), "an address is compared with an HTTP origin");
+  assert(new URL(origin).origin === origin, "an origin has no path");
+  return URL.canParse(url) && new URL(url).origin === origin;
+}
+
+function isPageLoad(request: Request): boolean {
+  assert(request.url().length > 0, "a request has a URL");
+  if (!request.isNavigationRequest()) return false;
+  try {
+    return request.frame().parentFrame() === null;
+  } catch {
+    return true;
+  }
+}
 
 export class BrowserSignals {
   private readonly signals: Signal[] = [];
   private fresh: string[] = [];
   private freshNotes = 0;
   private logsLeft = LOGS_MAX;
-  private readonly inFlight = new Set<Request>();
-  private lastNetworkAtMs = 0;
+  readonly requests = new OpenRequests(() => performance.now());
+  private readonly workerUrls = new Set<string>();
 
   constructor(
     private readonly origin: string,
@@ -62,10 +81,11 @@ export class BrowserSignals {
       this.record("page", `uncaught exception: ${error.message}`);
       this.log("pageerror", { message: this.cut(error.message, 800) });
     });
-    page.on("request", (request) => this.track(request));
-    page.on("requestfinished", (request) => this.release(request));
+    page.on("request", (request) => this.track(request, page));
+    page.on("requestfinished", (request) => this.requests.remove(request));
     page.on("requestfailed", (request) => this.requestFailed(request));
     page.on("response", (response) => this.responseReceived(response));
+    page.on("close", () => this.requests.removePage(page));
   }
 
   log(channel: BrowserLogChannel, data: Record<string, unknown>): void {
@@ -104,10 +124,15 @@ export class BrowserSignals {
     return taken;
   }
 
-  quietForMs(): number {
-    if (this.inFlight.size > 0) return 0;
-    assert(this.lastNetworkAtMs >= 0, "network clock must be non-negative");
-    return performance.now() - this.lastNetworkAtMs;
+  ignoreWorker(url: string): void {
+    assert(typeof url === "string", "a worker is known by its script URL");
+    if (this.workerUrls.size === WORKERS_MAX) {
+      const oldest = this.workerUrls.values().next();
+      if (oldest.done === false) this.workerUrls.delete(oldest.value);
+    }
+    this.workerUrls.add(url);
+    this.requests.removeScript(url);
+    assert(this.workerUrls.size <= WORKERS_MAX, "known workers must stay bounded");
   }
 
   detectors(): BrowserDetectors {
@@ -124,25 +149,22 @@ export class BrowserSignals {
     };
   }
 
-  private track(request: Request): void {
-    if (!DATA_REQUEST_TYPES.has(request.resourceType())) return;
-    if (this.inFlight.size < SIGNALS_MAX) this.inFlight.add(request);
-    this.lastNetworkAtMs = performance.now();
-    assert(this.inFlight.size <= SIGNALS_MAX, "in-flight requests must stay bounded");
-  }
-
-  private release(request: Request): void {
-    if (this.inFlight.delete(request)) this.lastNetworkAtMs = performance.now();
-    assert(!this.inFlight.has(request), "released request must leave the in-flight set");
+  private track(request: Request, page: Page): void {
+    const type = request.resourceType();
+    if (type !== "script" && !DATA_REQUEST_TYPES.has(type)) return;
+    if (type === "script" && this.workerUrls.has(request.url())) return;
+    if (isPageLoad(request)) this.requests.beginPageLoad();
+    this.requests.add(request, type === "script" ? "script" : "data", page, request.url());
+    assert(this.requests.size > 0, "a tracked request is open");
   }
 
   private requestFailed(request: Request): void {
-    this.release(request);
+    this.requests.remove(request);
     if (!DATA_REQUEST_TYPES.has(request.resourceType())) return;
     const failure = request.failure()?.errorText ?? "failed";
     if (/aborted|cancell?ed/i.test(failure)) return;
     const detail = `request failed: ${request.method()} ${request.url()} ${failure}`;
-    if (new URL(request.url()).origin === this.origin) this.record("request", detail);
+    if (isFrom(request.url(), this.origin)) this.record("request", detail);
     else this.note(detail);
     this.log("network", {
       event: "requestfailed",
@@ -155,6 +177,9 @@ export class BrowserSignals {
   private responseReceived(response: Response): void {
     const status = response.status();
     assert(Number.isInteger(status), "response status must be an integer");
+    if (response.headers()["content-type"]?.startsWith(STREAM_TYPE) === true) {
+      this.requests.becomeStream(response.request());
+    }
     if (status < 400) return;
     const request = response.request();
     if (!DATA_REQUEST_TYPES.has(request.resourceType())) return;

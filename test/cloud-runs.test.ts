@@ -104,7 +104,8 @@ const explorer: Script = ({ role }) => {
     call("finish_survey", { surfaces: "Home" }),
   ];
   if (role === "investigator") return [
-    call("file_suspicion", claim), call("finish_charter", { outcome: "Done." }),
+    call("file_suspicion", { ...claim, signedOut: false }),
+    call("finish_charter", { outcome: "Done." }),
   ];
   if (role === "editor") return [call("submit_groups", { groups: [["S1", "S2"]] })];
   return [call("finish_planning", { reason: "Done" })];

@@ -19,7 +19,7 @@ import {
   recordReproduction,
   REPLANS_MAX,
   startCharter,
-  suspicionDraftSchema,
+  filedSuspicionSchema,
   type Charter,
   type CharterDraft,
   type CharterOrigin,
@@ -48,6 +48,7 @@ import {
   type RolePrompt,
   type Verdict,
 } from "./roles.ts";
+import { LoginWatch } from "./login-watch.ts";
 import { SecretMask } from "./secrets.ts";
 import { renderPage, sourceTools, Toolbox, type StepEvent } from "./tools.ts";
 import {
@@ -61,6 +62,7 @@ import {
 export interface MissionState {
   readonly notebook: Notebook;
   readonly login: StorageState | null;
+  readonly signedIn: boolean;
   readonly secrets: readonly string[];
 }
 
@@ -163,6 +165,11 @@ async function isAnswering(url: string): Promise<boolean> {
   }
 }
 
+function claimText(claim: Suspicion): string {
+  assert(claim.title.length > 0, "a claim has a title");
+  return [claim.title, claim.expected, claim.actual, ...claim.steps].join("\n");
+}
+
 export class Mission {
   private state: MissionState;
   private readonly secrets: SecretMask;
@@ -172,7 +179,6 @@ export class Mission {
   private readonly busy = new Set<string>();
   private readonly failures = new Map<string, number>();
   private readonly meters = new Map<string, JobMeter>();
-  private surveySignedIn = false;
   private wake: () => void = () => undefined;
   private halted: { readonly end: MissionEnd; readonly detail: string } | null = null;
   private surveys = 0;
@@ -185,6 +191,7 @@ export class Mission {
     const { parallel, schedule, signal } = options;
     assert(parallel >= 1 && parallel <= 8, "parallel workers must be in [1, 8]");
     assert(schedule.finalizeAtMs <= schedule.deadlineAtMs, "finalising fits the deadline");
+    if (options.state.signedIn) assert(options.state.login !== null, "a login is kept to use it");
     this.state = options.state;
     this.secrets = new SecretMask(options.state.secrets);
     this.windDown = signalAt(schedule.charterStopAtMs);
@@ -358,12 +365,13 @@ export class Mission {
       browser, artifactsDir: options.artifactsDir, jobDir, signal,
       shell: shell === null ? null : () => shell(artifactsDir),
       source: job.role === "reproducer" ? null : options.brief.source,
+      login: job.role === "surveyor" ? new LoginWatch(browser) : null,
       onStep: (step) => this.emitStep(job, step),
     });
     try {
       const first: BrowserSnapshot = await browser.launch();
       const page = renderPage(first, null);
-      toolbox.remember(page);
+      toolbox.remember(first);
       await body(browser, toolbox, `CURRENT PAGE\n${page}`);
       this.unhealthyProbes = 0;
     } finally {
@@ -439,8 +447,8 @@ export class Mission {
     const path = this.options.brief.targetUrl;
     await this.withBrowser(job, null, path, signal, async (browser, toolbox, page) => {
       const saveLogin = async (): Promise<void> => {
-        this.state = { ...this.state, login: await browser.storageState() };
-        this.surveySignedIn = toolbox.typedSecret;
+        const login = await browser.storageState();
+        this.state = { ...this.state, login, signedIn: toolbox.signedIn };
       };
       const end = await this.loop(job, surveyorPrompt(this.options.brief, page, wanted), {
         ...toolbox.tools(),
@@ -469,7 +477,7 @@ export class Mission {
     assert(charter.id.length > 0, "a suspicion tool needs a charter");
     return {
       description: "File a defect you have seen. Someone else will verify it from the steps.",
-      schema: suspicionDraftSchema,
+      schema: filedSuspicionSchema,
       run: async (draft: SuspicionDraft) => {
         const { notebook, suspicion, duplicate } = addSuspicion(
           this.notebook, charter.id, draft, toolbox.screenshots.slice(-2),
@@ -563,8 +571,9 @@ export class Mission {
 
   private async reproduce(job: Job, claim: Suspicion): Promise<void> {
     const signal = this.jobSignal("reproducer");
-    const login = this.surveySignedIn && claim.signedOut !== true ? this.state.login : null;
+    const login = this.state.signedIn && claim.signedOut !== true ? this.state.login : null;
     const signedIn = login !== null;
+    assert(claim.reproduction === null, "a claim is judged once");
     const start = claim.startPath;
     let end: TurnLoopEnd | null = null;
     try {
@@ -577,10 +586,11 @@ export class Mission {
             schema: verdictSchema,
             run: async (verdict: Verdict) => {
               const { outcome, steps, check, intent } = verdict;
-              const proof = intent?.proof ?? null;
-              if (outcome === "not_a_bug" && (proof === null || !toolbox.hasSeen(proof))) {
-                return { text: `Error: "${proof}" is not on any page you saw. Copy a shorter ` +
-                  "piece exactly as the page shows it, or confirm the claim." };
+              const problem = outcome === "not_a_bug"
+                ? toolbox.quoteProblem(intent?.proof ?? "", claimText(claim)) : null;
+              if (problem !== null) {
+                return { text: `Error: ${problem}. Quote other words of the application, or ` +
+                  "answer unclear if it does not settle whether this is by design." };
               }
               const reason = verdictReason(verdict);
               const oracle = outcome === "confirmed" && !signedIn
@@ -592,7 +602,10 @@ export class Mission {
                 driver: "browser", action: "navigate",
                 args: { url: `${pathname}${search}${hash}` }, evidence: [],
               }, ...toolbox.steps];
-              this.judge(claim, { outcome, reason, steps, evidence, scenario, oracle });
+              this.judge(claim, {
+                outcome: outcome === "unclear" ? "blocked" : outcome,
+                reason, steps, evidence, scenario, oracle,
+              });
               return { text: "Verdict saved.", end: true };
             },
           },

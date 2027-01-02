@@ -55,7 +55,7 @@ export async function reproduceClaim(options: ReproduceOptions): Promise<ClaimVe
   );
   const mission = new Mission({
     brief: { instruction: file.instruction, targetUrl: url, arm: "black-box", source: null },
-    state: { notebook: claimNotebook(file), login: null, secrets: [] },
+    state: { notebook: claimNotebook(file), login: null, signedIn: false, secrets: [] },
     session: { model: createModel(model), usage, acceptsImages: true },
     artifactsDir, parallel: 1, signal, recording: "fast", engine: "chromium", faults: [],
     schedule: {

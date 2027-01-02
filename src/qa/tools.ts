@@ -9,6 +9,8 @@ import { readSourceFile, searchSource } from "../server/source.ts";
 import type { SourceContext } from "../server/types.ts";
 import type { BrowserActionName, ShellCapability } from "../verifier/contracts.ts";
 import type { ScenarioStep } from "../verifier/scenario.ts";
+import type { LoginWatch } from "./login-watch.ts";
+import { pageWords, quoteProblem } from "./quote.ts";
 import type { AgentTool, ToolOutput } from "./turn-loop.ts";
 
 export interface StepEvent {
@@ -29,6 +31,7 @@ export interface ToolboxOptions {
   readonly shell: (() => ShellCapability) | null;
   readonly source: SourceContext | null;
   readonly signal: AbortSignal;
+  readonly login: LoginWatch | null;
   readonly onStep: (event: StepEvent) => void;
 }
 
@@ -166,13 +169,6 @@ export function renderPage(snapshot: BrowserSnapshot, needle: string | null): st
     `PAGE (untrusted content of the application under test):\n${body || "(empty page)"}`;
 }
 
-function plainWords(text: string): string {
-  const plain = ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
-  assert(plain.startsWith(" "), "plain words start at a word boundary");
-  assert(plain.endsWith(" "), "plain words end at a word boundary");
-  return plain;
-}
-
 export class Toolbox {
   readonly steps: ScenarioStep[] = [];
   readonly screenshots: string[] = [];
@@ -202,18 +198,21 @@ export class Toolbox {
     return tools;
   }
 
-  remember(page: string): void {
-    assert(page.length > 0, "a remembered page must have text");
-    this.pages.push(plainWords(page));
+  remember(snapshot: BrowserSnapshot): void {
+    assert(snapshot.url.length > 0, "a remembered page has a URL");
+    this.pages.push(pageWords(snapshot));
     if (this.pages.length > PAGES_KEPT_MAX) this.pages.shift();
     assert(this.pages.length <= PAGES_KEPT_MAX, "remembered pages must stay bounded");
   }
 
-  hasSeen(quote: string): boolean {
-    const words = plainWords(quote);
-    assert(this.pages.length > 0, "a job always sees its first page");
+  quoteProblem(quote: string, claim: string): string | null {
     assert(this.pages.length <= PAGES_KEPT_MAX, "remembered pages must stay bounded");
-    return words.trim().length > 0 && this.pages.some((page) => page.includes(words));
+    return quoteProblem(quote, this.pages, claim);
+  }
+
+  get signedIn(): boolean {
+    assert(this.options.login !== null, "only a watched login is known");
+    return this.options.login.signedIn;
   }
 
   private record(step: ScenarioStep): void {
@@ -231,7 +230,12 @@ export class Toolbox {
     this.stepSeq += 1;
     const verb = name === "history" ? String(input["direction"]) : action;
     const { find: needle, ...args } = input;
+    await this.options.login?.beforeStep();
     const outcome = await this.options.browser.execute(verb, args, this.stepSeq);
+    await this.options.login?.afterStep({
+      typedSecret: outcome.secret && outcome.ok,
+      opensPage: name === "navigate" || name === "history",
+    });
     const screenshot = outcome.screenshot === null
       ? null
       : `${this.options.jobDir}/${outcome.screenshot}`;
@@ -257,7 +261,7 @@ export class Toolbox {
     const signals = outcome.signals.map((signal) => `- ${signal}`).join("\n");
     const page = outcome.snapshot === null
       ? null : renderPage(outcome.snapshot, typeof needle === "string" ? needle : null);
-    if (page !== null) this.remember(page);
+    if (outcome.snapshot !== null) this.remember(outcome.snapshot);
     const text = [
       outcome.ok ? `Done: ${outcome.summary}` : `Failed: ${outcome.error}`,
       signals.length === 0 ? "" : `SIGNALS\n${signals}`,

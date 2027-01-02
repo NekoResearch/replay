@@ -62,7 +62,8 @@ export function readMissionState(store: SessionStore, id: string): MissionState 
   assert(Array.isArray(notebook.suspicions), "a stored notebook needs suspicions");
   assert(id.length > 0, "a stored notebook belongs to a session");
   const secrets = Array.isArray(raw?.secrets) ? raw.secrets : [];
-  return { notebook, login: raw?.login ?? null, secrets };
+  const login = raw?.login ?? null;
+  return { notebook, login, signedIn: login !== null && raw?.signedIn === true, secrets };
 }
 
 export function candidateReport(report: QaReport): SessionCandidateReport {
@@ -228,6 +229,7 @@ class SessionRun {
       state: {
         notebook: saved === null ? createNotebook() : recoverNotebook(saved.notebook),
         login: this.lease === null ? saved?.login ?? null : null,
+        signedIn: this.lease === null && saved?.signedIn === true,
         secrets: saved?.secrets ?? [],
       },
       session: { model: createModel(this.record.model, id), usage, acceptsImages: true },

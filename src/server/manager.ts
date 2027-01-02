@@ -333,7 +333,9 @@ export class SessionManager {
       this.store.create(record);
       if (input.notes !== null) {
         const notebook = carryNotebook(input.notes);
-        this.store.writeAgentState(record.id, { notebook, login: null, secrets: [] });
+        this.store.writeAgentState(record.id, {
+          notebook, login: null, signedIn: false, secrets: [],
+        });
       }
       this.queued.set(record.id, record);
     }

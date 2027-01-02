@@ -119,7 +119,7 @@ const findOneDefect: Script = ({ role }) => {
     return [
       call("file_suspicion", {
         title: "Total is wrong", severity: "major", expected: "2", actual: "1",
-        steps: ["Open the home page"], startPath: "/",
+        steps: ["Open the home page"], startPath: "/", signedOut: false,
       }),
       call("finish_charter", { outcome: "Total is wrong." }),
     ];

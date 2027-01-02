@@ -41,7 +41,7 @@ export const finishCharterSchema = z.object({
     .describe("Which scenarios you ran, what worked, and what you could not check"),
 });
 function intentProblem(
-  outcome: "confirmed" | "not_a_bug",
+  outcome: "confirmed" | "not_a_bug" | "unclear",
   intent: z.infer<typeof intentSchema> | null,
 ): string | null {
   assert(outcome.length > 0, "an intent is judged for an outcome");
@@ -51,15 +51,18 @@ function intentProblem(
   assert(intent.test.length > 0, "an intent needs a test");
   if (intent.holds === (outcome === "not_a_bug")) {
     return intent.holds && intent.proof === null
-      ? "quote the words in the application that show it is by design, or confirm the claim" : null;
+      ? "quote the words in the application that show it is by design, or answer unclear" : null;
   }
   return intent.holds
     ? "by design means not_a_bug; if users lose work without warning, set holds to false instead"
-    : "nothing in the application shows that this is by design, so it is confirmed";
+    : "nothing in the application shows that this is by design, so answer confirmed, or unclear " +
+      "if you cannot tell whether it is wrong";
 }
 
-export function verdictReason({ reason, intent }: Verdict): string {
-  assert(reason.length > 0, "a verdict needs a reason");
+export function verdictReason({ outcome, reason: seen, intent }: Verdict): string {
+  assert(seen.length > 0, "a verdict needs a reason");
+  const reason = outcome === "unclear"
+    ? `Seen, but it is unclear whether it is a defect: ${seen}` : seen;
   if (intent === null) return reason;
   assert(intent.test.length > 0, "an intent needs a test");
   const proof = intent.holds ? `\nThe application shows: "${intent.proof}"` : "";
@@ -73,11 +76,12 @@ const intentSchema = z.object({
     .describe("What you did in the application to test that reason, and what it showed"),
   holds: z.boolean().describe("True only if the application itself showed that it is by design"),
   proof: z.string().trim().min(1).max(200).nullable().default(null).describe(
-    "Needed when holds is true: a short piece copied exactly from a page you saw that shows it",
+    "Needed when holds is true: three or more words copied exactly from a page you saw that " +
+      "explain it. Words of the claim itself do not count",
   ),
 });
 export const verdictSchema = z.object({
-  outcome: z.enum(["confirmed", "not_reproduced", "not_a_bug", "blocked"]),
+  outcome: z.enum(["confirmed", "not_reproduced", "not_a_bug", "unclear", "blocked"]),
   reason: z.string().trim().min(1).max(800).describe("What you saw that supports this outcome"),
   steps: z.array(z.string().trim().min(1).max(400)).max(30)
     .describe("Shortest steps that show the problem from a fresh browser, with exact data"),
@@ -86,9 +90,9 @@ export const verdictSchema = z.object({
     text: z.string().min(1).max(300),
   }).nullable().describe("A check true on the current page only because of the bug, or null"),
   intent: intentSchema.nullable()
-    .describe("Required for confirmed and not_a_bug, otherwise null"),
+    .describe("Required for confirmed, not_a_bug and unclear, otherwise null"),
 }).superRefine(({ outcome, intent }, context) => {
-  if (outcome !== "confirmed" && outcome !== "not_a_bug") return;
+  if (outcome === "not_reproduced" || outcome === "blocked") return;
   const problem = intentProblem(outcome, intent);
   if (problem !== null) context.addIssue({ code: "custom", path: ["intent"], message: problem });
 });
@@ -130,9 +134,9 @@ It is by design only if the application shows it, through what it says or a visi
 can quote those words from the page. The claimed behaviour is not proof of itself: that the
 application accepted something, or did it without an error, shows nothing about intent. Neither
 does knowing the product or others like it, or that it does the same elsewhere. If the test
-settles nothing, it is not by design. It is always a
-defect when users lose work without warning, when two places disagree about the same fact, or when
-a raw error or broken page appears.`;
+settles nothing, it is not by design: confirm it if it is wrong for a reasonable user, and answer
+unclear if you cannot tell. It is always a defect when users lose work without warning, when two
+places disagree about the same fact, or when a raw error or broken page appears.`;
 
 const DEFECT_ADVICE = `A defect is behaviour that contradicts what the application says, what it
 does elsewhere, or what any user of such a product would expect. When something surprises you, do
@@ -238,6 +242,7 @@ see yourself.
 - not_reproduced: you did the steps, or the step that completes the action, and the claimed
   behaviour did not happen. Never use it for behaviour you saw
 - not_a_bug: the behaviour is real, and the application showed you that it is by design
+- unclear: you saw the behaviour and tested whether it is by design, but cannot tell if it is wrong
 - blocked: something outside the claim stopped you from trying
 
 ${INTENT_ADVICE}
