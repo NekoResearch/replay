@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -49,6 +49,7 @@ export interface BrowserOptions {
   readonly targetUrl: string;
   readonly artifactsDir: string;
   readonly recording: "full" | "fast";
+  readonly keepsTimeline?: boolean;
   readonly engine?: BrowserEngine;
   readonly faults?: readonly FaultRule[];
   readonly refMode?: "snapshot" | "position";
@@ -210,9 +211,10 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     if (this.options.recording === "full") {
       await this.context.addInitScript({ content: CURSOR_OVERLAY_SCRIPT });
       await this.context.tracing.start({ screenshots: true, snapshots: true });
-      this.timeline = new BrowserTimeline(
-        this.context, Date.now(), this.options.hide ?? ((text) => text),
-      );
+      const hide = this.options.hide ?? ((text: string): string => text);
+      if (this.options.keepsTimeline === true) {
+        this.timeline = new BrowserTimeline(this.context, Date.now(), hide);
+      }
     }
     await watchPages(this.context);
     if (this.engine === "chromium") {
@@ -645,6 +647,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
       const path = join(this.options.artifactsDir, "video.webm");
       await video.saveAs(path).catch(() => undefined);
       savedVideo = existsSync(path) ? "video.webm" : null;
+      if (savedVideo !== null) chmodSync(path, 0o600);
     }
     if (this.videoDir !== null) rmSync(this.videoDir, { recursive: true, force: true });
     assert(this.lifecycle.current === "closed", "closed browser must be in the closed state");
@@ -669,6 +672,7 @@ export class BrowserDriver implements BrowserCapability, ActionHost {
     const stopped = context.tracing.stop({ path: partial }).catch(() => undefined);
     await Promise.race([stopped, new Promise((done) => setTimeout(done, CLOSE_TIMEOUT_MS))]);
     if (!existsSync(partial)) return null;
+    chmodSync(partial, 0o600);
     renameSync(partial, path);
     assert(existsSync(path), "saved trace must exist");
     return "trace.zip";

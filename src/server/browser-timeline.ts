@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import type { BrowserContext, ConsoleMessage, Page, Request } from "playwright-core";
 import { assert } from "../manifest.ts";
 import { withoutSecretFields } from "./secret-fields.ts";
@@ -14,6 +14,8 @@ export interface NetworkEntry {
   readonly requestBody: string | null;
   readonly responseBody: string | null;
 }
+
+type KeptEntry = Omit<NetworkEntry, "responseBody"> & { responseBody: string | null };
 
 export interface ConsoleEntry {
   readonly atMs: number;
@@ -36,12 +38,15 @@ const TEXT_CHARS_MAX = 2_000;
 const BODY_CHARS_MAX = 4_000;
 const BODY_CHARS_READ = 16_000;
 const BODY_BYTES_MAX = 256 * 1024;
+const PACKED_BYTES_MAX = 64 * 1024;
+const READING_MAX = 20;
 const BODY_WAIT_MS = 2_000;
+const UNANSWERED = "no answer before the recording ended";
 const DATA_TYPES: ReadonlySet<string> = new Set(["document", "fetch", "xhr"]);
 const TEXT_BODY = /json|text\/|xml|x-www-form-urlencoded|graphql/i;
 
 export class BrowserTimeline {
-  private readonly network: NetworkEntry[] = [];
+  private readonly network: KeptEntry[] = [];
   private readonly console: ConsoleEntry[] = [];
   private readonly starts = new Map<Request, number>();
   private readonly opened = new WeakMap<Page, number>();
@@ -108,17 +113,38 @@ export class BrowserTimeline {
     const isData = DATA_TYPES.has(request.resourceType());
     if (!isData && status !== null && status < 400) return;
     const type = response?.headers()["content-type"] ?? "";
+    const entry = this.entryOf(request, atMs, endedAtMs, status, null);
+    this.keep(this.network, entry);
     const isRead = request.resourceType() !== "document" && TEXT_BODY.test(type) &&
-      (await request.sizes()).responseBodySize <= BODY_BYTES_MAX;
-    const body = isRead ? await response?.text().catch(() => null) ?? null : null;
-    assert(endedAtMs >= atMs || endedAtMs > 0, "a request ends");
+      this.reading.size <= READING_MAX;
+    if (response === null || !isRead) return;
+    const bytesMax = "content-encoding" in response.headers() ? PACKED_BYTES_MAX : BODY_BYTES_MAX;
+    if ((await request.sizes()).responseBodySize > bytesMax) return;
+    entry.responseBody = this.shorten(await response.text());
+    assert(endedAtMs > 0, "only an ended request has a body");
+  }
+
+  private entryOf(
+    request: Request, atMs: number, endedAtMs: number, status: number | null,
+    failure: string | null,
+  ): KeptEntry {
+    assert(atMs > 0 && endedAtMs > 0, "a request has a start and an end");
     assert(request.method().length > 0, "a request has a method");
-    this.keep(this.network, {
+    return {
       atMs, durationMs: Math.max(0, endedAtMs - atMs), method: request.method(),
       url: request.url(), type: request.resourceType(), status,
-      failure: request.failure()?.errorText ?? null,
-      requestBody: this.shorten(request.postData()), responseBody: this.shorten(body),
-    });
+      failure: failure ?? request.failure()?.errorText ?? null,
+      requestBody: this.shorten(request.postData()), responseBody: null,
+    };
+  }
+
+  private unanswered(nowMs: number): KeptEntry[] {
+    assert(this.starts.size <= PENDING_MAX, "waiting requests must stay bounded");
+    const waiting = [...this.starts].filter(([request]) =>
+      /^https?:/.test(request.url()) && DATA_TYPES.has(request.resourceType()));
+    assert(waiting.length <= this.starts.size, "only waiting requests are unanswered");
+    return waiting.map(([request, atMs]) =>
+      this.entryOf(request, atMs, nowMs, null, UNANSWERED));
   }
 
   private shorten(body: string | null): string | null {
@@ -143,10 +169,13 @@ export class BrowserTimeline {
     ]);
     const body = (text: string | null): string | null =>
       text === null ? null : this.clean(text, BODY_CHARS_MAX);
+    const endedAtMs = Date.now();
+    const network = [...this.network, ...this.unanswered(endedAtMs)]
+      .toSorted((left, right) => left.atMs - right.atMs).slice(-ENTRIES_MAX);
     const startedAtMs = (page === null ? null : this.opened.get(page)) ?? this.startedAtMs;
     const timeline: Timeline = {
-      startedAtMs, endedAtMs: Date.now(),
-      network: this.network.toSorted((left, right) => left.atMs - right.atMs).map((entry) => ({
+      startedAtMs, endedAtMs,
+      network: network.map((entry) => ({
         ...entry, url: this.clean(entry.url, URL_CHARS_MAX),
         requestBody: body(entry.requestBody), responseBody: body(entry.responseBody),
       })),
@@ -157,6 +186,7 @@ export class BrowserTimeline {
     };
     assert(timeline.network.length <= ENTRIES_MAX, "saved requests must stay bounded");
     assert(timeline.console.length <= ENTRIES_MAX, "saved console lines must stay bounded");
-    writeFileSync(path, JSON.stringify(timeline), { mode: 0o600 });
+    writeFileSync(`${path}.partial`, JSON.stringify(timeline), { mode: 0o600 });
+    renameSync(`${path}.partial`, path);
   }
 }

@@ -75,6 +75,7 @@ export interface MissionOptions {
   readonly schedule: MissionSchedule;
   readonly signal: AbortSignal;
   readonly recording: "full" | "fast";
+  readonly keepsTimeline?: boolean;
   readonly engine: BrowserEngine;
   readonly faults: readonly FaultRule[];
   readonly shell: ((artifactsDir: string) => ShellCapability) | null;
@@ -355,6 +356,7 @@ export class Mission {
     assert(jobDir.length > 0, "a job needs an artifacts directory");
     const browser = new BrowserDriver({
       targetUrl, artifactsDir, recording: options.recording, engine: options.engine,
+      keepsTimeline: options.keepsTimeline === true,
       faults: options.faults, signal, ...(login === null ? {} : { storageState: login }),
       onLog: (entry) => this.emit("log", { ...entry, job: job.id }),
       onSecret: (secret) => this.rememberSecret(secret),

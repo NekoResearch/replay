@@ -614,6 +614,13 @@ async function runReproduce(flags: Flags, rest: string[]): Promise<void> {
     });
     if (boolFlag(flags, "json")) printJson(verdict);
     else printLine(`${verdict.outcome}: ${verdict.reason}`);
+    if (verdict.recordingError !== null) {
+      process.stderr.write(`The recording was not saved: ${verdict.recordingError}\n`);
+    }
+    if (verdict.recording !== null) {
+      process.stderr.write(`Recording saved in ${artifactsDir}. ` +
+        "The trace and video are not masked and can hold passwords and cookies.\n");
+    }
   } finally {
     await closeSharedBrowsers();
   }

@@ -638,7 +638,7 @@ describe("signals and recording", () => {
     });
     await browser.launch();
     expect(await browser.close()).toEqual({
-      video: "video.webm", trace: "trace.zip", timeline: "timeline.json",
+      video: "video.webm", trace: "trace.zip", timeline: null,
     });
     expect(existsSync(join(artifactsDir, "steps/0000.jpg"))).toBe(true);
     expect(readFileSync(join(artifactsDir, "trace.zip")).byteLength).toBeGreaterThan(1_000);

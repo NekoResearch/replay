@@ -27,6 +27,7 @@ export interface ClaimVerdict {
   readonly evidence: readonly string[];
   readonly costUsd: number | null;
   readonly recording: Recording | null;
+  readonly recordingError: string | null;
 }
 
 export interface ReproduceOptions {
@@ -48,12 +49,27 @@ function claimNotebook(file: ClaimFile): Notebook {
   };
 }
 
+function saveRecording(
+  recorder: Recorder, hide: (text: string) => string, isRecorded: boolean,
+): Pick<ClaimVerdict, "recording" | "recordingError"> {
+  assert(typeof hide === "function", "a recording hides secrets");
+  if (!isRecorded) return { recording: null, recordingError: null };
+  try {
+    const recording = recorder.save(hide);
+    assert(recording === null || recording.timeline.length > 0, "a recording has a timeline");
+    return { recording, recordingError: recording === null ? "The browser saved none" : null };
+  } catch (error) {
+    return { recording: null, recordingError: hide(String(error)).slice(0, 300) };
+  }
+}
+
 export async function reproduceClaim(options: ReproduceOptions): Promise<ClaimVerdict> {
   const { file, url, model, artifactsDir, signal, createModel = createLanguageModel } = options;
   assert(url.startsWith("http"), "a claim is tried on a web address");
   mkdirSync(artifactsDir, { recursive: true });
   const deadlineAtMs = Date.now() + TIME_BUDGET_MS;
   const recorder = new Recorder(artifactsDir);
+  const isRecorded = options.isRecorded === true;
   const usage = new UsageMeter(
     pricingForModel(model), { tokens: TOKENS_MAX, costUsd: COST_USD_MAX },
   );
@@ -62,7 +78,7 @@ export async function reproduceClaim(options: ReproduceOptions): Promise<ClaimVe
     state: { notebook: claimNotebook(file), login: null, signedIn: false, secrets: [] },
     session: { model: createModel(model), usage, acceptsImages: true },
     artifactsDir, parallel: 1, signal, engine: "chromium", faults: [],
-    recording: options.isRecorded === true ? "full" : "fast",
+    recording: isRecorded ? "full" : "fast", keepsTimeline: isRecorded,
     schedule: {
       surveyMs: TIME_BUDGET_MS, charterStopAtMs: deadlineAtMs, finalizeAtMs: deadlineAtMs,
       deadlineAtMs,
@@ -80,6 +96,7 @@ export async function reproduceClaim(options: ReproduceOptions): Promise<ClaimVe
     outcome: found?.outcome ?? "blocked",
     reason: found?.reason ?? `Not verified: ${detail ?? "time ran out"}`,
     steps: found?.steps ?? [], evidence: found?.evidence ?? [],
-    costUsd: usage.totals().costUsd, recording: recorder.save((text) => mask.hide(text)),
+    costUsd: usage.totals().costUsd,
+    ...saveRecording(recorder, (text) => mask.hide(text), isRecorded),
   };
 }
